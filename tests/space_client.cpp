@@ -8,12 +8,11 @@ int main(int argc, char** argv) {
     if (argc != 3) return 2;
     try {
         chunkstore::SpaceClient client(argv[1], argv[2]);
-        const auto blob = client.allocate_blob();
-        auto first = client.allocate_chunks(blob.seq_id(), blob.start_cursor(), 2);
-        if (first.chunks.front().route().pg().id() != blob.start_cursor()) throw std::runtime_error("SDK lost initial cursor");
+        auto first = client.create_blob(2);
+        if (first.chunks.front().route().pg().id() != first.start_cursor) throw std::runtime_error("SDK lost initial cursor");
         if (!first.next_cursor || first.chunks.size() != 2) throw std::runtime_error("missing sparse batch");
-        auto second = client.allocate_chunks(blob.seq_id(), *first.next_cursor, 1);
-        if (second.chunks.front().decoded_id().seq_id != blob.seq_id() ||
+        auto second = client.allocate_chunks(first.seq_id, *first.next_cursor, 1);
+        if (second.chunks.front().decoded_id().seq_id != first.seq_id ||
             chunkstore::hash_chunk_index(second.chunks.front().decoded_id().index) <= chunkstore::hash_chunk_index(first.chunks.back().decoded_id().index)) {
             throw std::runtime_error("Blob sequence binding or continuation failed");
         }
@@ -43,7 +42,7 @@ int main(int argc, char** argv) {
         // Many handles on the same three servers need at most six ordered
         // replica clients. Reuse survives releasing each allocation batch.
         for (int i = 0; i < 2; ++i) {
-            auto warm = client.allocate_chunks(blob.seq_id(), blob.start_cursor(), 401);
+            auto warm = client.allocate_chunks(first.seq_id, first.start_cursor, 401);
             if (warm.chunks.size() != 401) throw std::runtime_error("incomplete pooled batch");
         }
         const auto stats = client.replica_pool_stats();

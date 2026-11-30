@@ -112,6 +112,16 @@ FMaster 默认每 2 秒探测一次，单次 RPC 超时 1 秒，10 秒未成功�
 
 盘状态为 `DISK_UNKNOWN`、`DISK_HEALTHY`、`DISK_ERROR` 或 `DISK_STALE`。未完成探测时为 UNKNOWN，路径访问失败为 ERROR，节点离线后历史容量附带 STALE 标记与原观测时间。配置启用状态与运行状态分别记录，禁用的节点也会被探测。FMaster 重启后重新探测所有节点。
 
+## FHA 分片一致性基础模块
+
+FHA 通过独立 meta space 的五副本 PaxosChunk 选定 Manifest ID，Manifest 可追加引用日志和 checkpoint。FMaster 用 `--fha-config=PATH` 启用静态 Blob 分桶、分片工作线程及默认 KV 状态机：leader 的 `Propose` 先取得日志 3/5 持久化确认，再 apply 到 FSM 后回复；follower 只读追尾日志并顺序 apply。`CreateBlob`、`AllocateBlobs`、`AllocateChunks` 已通过原子 Batch Set 保存序号游标、Blob 元数据和准确 Chunk ID，支持 follower 追尾、checkpoint、重启与主备切换恢复。
+
+主节点默认每 100 ms 追加日志心跳，连续 1 s 无进度后 follower 触发自动选主。Prepare/Accept 由普通条件写实现；接管通过多数派封存旧 Manifest 和日志隔离旧主，完成恢复与 FSM apply 后才能提交。旧的任意字节日志模式须显式设置 `kv_fsm: false`，同一 shard 的所有节点配置一致，没有自动数据迁移。配置、C++ FSM 接口及故障语义见 [FHA 说明](docs/fha.md)。
+
+`fmaster_cli` 新增 `blob-get` 和 `blob-chunks`，默认在 leader 上建立多数派心跳读取屏障；`--stale` 可查看 follower 已应用的数据。分配支持稳定 `--request-id` 去重，创建可指定 `--shard`。`fha_cli set/get/snapshot` 仍提供通用 KV 控制，其中 `get` 始终是允许陈旧结果的本地读取。CLI/SDK 没有自动主节点发现、重定向或重试。
+
+**Space/PG 配置、拓扑和恢复调度尚未接入 FHA 复制。** 主备必须具有相同 Space 身份、规格和兼容的 PG/拓扑配置，当前 FHA 模式禁止 PG 解绑。已有旧式 Blob 序号预留的目录不能直接切换 FHA；`FSPACE05` 持久化模式标记防止回退旧分配器。checkpoint 当前限单个最大 8 MiB Chunk，目录增长后的分片快照、记录回收和在线布局迁移尚未实现。
+
 ## Space 与 PG
 
 FMaster 为全集群管理固定的 10,000,000 个逻辑 PG。每个 PG 独占绑定一个 Space，Space 创建时自动领取 200 个全局空闲 PG，后续由运维通过绑定与解绑命令调整。Space 独立配置副本数、Chunk 大小和 `placement_policy`。
@@ -122,9 +132,12 @@ Chunk ID 为 `seq_id:48 | space_id:8 | index:64`，共 120 位。PG 由固定的
 ./build/fmaster_cli 10.0.0.10:8090 space-create logs 3 67108864 --placement=single-dc
 ./build/fmaster_cli 10.0.0.10:8090 pg-pool 0 500
 ./build/fmaster_cli 10.0.0.10:8090 pg-bind logs 7000000 200
-./build/fmaster_cli 10.0.0.10:8090 blob-allocate logs 1
-./build/fmaster_cli 10.0.0.10:8090 allocate logs SEQ_ID START_CURSOR 10
+./build/fmaster_cli 10.0.0.10:8090 blob-create logs 10
+# 后续沿用返回的 Blob seq_id 和 next_cursor 继续分配。
+./build/fmaster_cli 10.0.0.10:8090 allocate logs SEQ_ID NEXT_CURSOR 10
 ```
+
+`CreateBlob(space, preallocate_chunks)` 一次 RPC 申请 Blob 序号和首批 Chunk ID/路由，数量为 1..1024，省略时为 1。SDK 使用 `SpaceClient(master, space).create_blob(count, request_id, shard_id)`，后两个参数可省略；实际文件通过返回的 Chunk 句柄调用 `create()` 创建。FHA 中省略续分配游标会继续 Blob 已保存的 next_cursor，旧批次按相同游标和数量重试仍返回原 ID。`get_blob()` 和 `list_blob_chunks()` 查询已分配元数据，不确认 FServer 文件存在。
 
 索引通过可逆哈希直接生成，使用 `next_cursor` 分批分配；index 本身不保证递增。默认起点按 Blob 分散到已绑定 PG，避免小 Blob 集中在第一个 PG。`SpaceClient` 根据路由执行多副本读写，并缓存最多 256 套副本客户端供不同 Chunk 复用。元数据、独占绑定、分配游标与 SDK 用法见 [Space 与 PG 说明](docs/spaces.md)。
 

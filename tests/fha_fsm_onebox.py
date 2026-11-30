@@ -1,0 +1,225 @@
+"""Real leader propose/apply and follower replay with five durable metadata voters."""
+
+import base64
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+
+from fmaster import BUILD, Process, endpoint
+
+
+def verify(root):
+    addresses = [endpoint() for _ in range(7)]
+    voters, masters, paused = [], [], set()
+    for i in range(5):
+        disk = root / f"disk-{i}"
+        disk.mkdir()
+        voters.append(Process([BUILD / "chunk_server", disk, addresses[i], "--append-sync=none"],
+                              addresses[i], root / f"voter-{i}.log"))
+    for i in range(2):
+        data = root / f"master-{i}"
+        data.mkdir()
+        config = root / f"master-{i}.pbtxt"
+        # Deliberately omit kv_fsm: the normal configuration enables the KV FSM.
+        config.write_text("\n".join([
+            f'node_id: "fsm-master-{i}"', "bucket_count: 16", "capacity: 16384",
+            "heartbeat_interval_ms: 100", "election_timeout_ms: 1000",
+            *(f"meta_endpoints: {json.dumps(value)}" for value in addresses[:5]),
+            'shards { id: 1 root_chunk_id: "fsm-root" buckets { begin: 0 end: 16 } }',
+        ]))
+        masters.append(Process([BUILD / "fmaster", f"--data-dir={data}", f"--listen={addresses[5+i]}",
+                                f"--fha-config={config}"], addresses[5+i], root / f"master-{i}.log"))
+
+    def cli(peer, command, *args, success=True):
+        result = subprocess.run([BUILD / "fha_cli", addresses[5+peer], command, *map(str, args)],
+                                capture_output=True, timeout=15)
+        assert (result.returncode == 0) == success, (peer, command, args, result.stdout, result.stderr)
+        return json.loads(result.stdout) if success else result.stderr
+
+    observed_states = {}
+
+    def status(peer):
+        result = cli(peer, "status", 1)["shard"]
+        observed_states[peer] = result
+        return result
+
+    def eventually(predicate, description, timeout=12):
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            last = predicate()
+            if last:
+                return last
+            time.sleep(.04)
+        raise AssertionError(f"{description} timed out: {last}; last states={observed_states}")
+
+    def sole_primary():
+        states = [status(i) for i in range(2)]
+        leaders = [i for i, state in enumerate(states) if state["leader"]]
+        return (leaders[0], states) if len(leaders) == 1 else None
+
+    def get(peer, key):
+        result = cli(peer, "get", 1, key)
+        value = base64.b64decode(result.get("value", ""), validate=True).decode()
+        return result["found"], value, int(result["last_applied"])
+
+    def has_value(peer, key, value, lsn):
+        # LocalGet may refuse reads before startup replay has initialized the FSM.
+        if int(status(peer)["last_applied"]) < lsn:
+            return False
+        found, actual, applied = get(peer, key)
+        return found and actual == value and applied >= lsn
+
+    def check_value(peer, key, value, lsn):
+        result = get(peer, key)
+        assert result[0] and result[1] == value and result[2] >= lsn, (peer, key, result, value, lsn)
+
+    def set_value(peer, key, value, lsn):
+        result = cli(peer, "set", 1, key, value)
+        assert int(result["lsn"]) == lsn, result
+        # Success includes leader apply, so a following local read needs no wait.
+        check_value(peer, key, value, lsn)
+
+    def pause(process):
+        os.kill(process.process.pid, signal.SIGSTOP)
+        paused.add(process.process.pid)
+
+    def resume(process):
+        os.kill(process.process.pid, signal.SIGCONT)
+        paused.discard(process.process.pid)
+
+    key = "blob/元数据\nkey"
+    value = "first\nvalue\t\u00ff"
+    try:
+        for process in voters + masters:
+            process.start()
+        cli(0, "bootstrap", 1)
+        leader, states = eventually(sole_primary, "initial automatic election")
+        follower = 1 - leader
+        assert states[leader]["fsm_enabled"]
+        assert get(leader, "absent") == (False, "", 0)
+        set_value(leader, key, value, 1)
+        eventually(lambda: has_value(follower, key, value, 1), "follower first apply")
+        set_value(leader, key, "", 2)
+        eventually(lambda: has_value(follower, key, "", 2), "empty overwrite replication")
+        assert not get(follower, "absent")[0]
+
+        # A follower cannot append, and opaque interfaces cannot bypass Set validation.
+        cli(follower, "set", 1, "rejected", "follower", success=False)
+        cli(leader, "append", 1, "opaque-operation", success=False)
+        cli(leader, "checkpoint", 1, "opaque-snapshot", success=False)
+        assert int(status(leader)["last_applied"]) == 2
+
+        # Repeated overwrites roll logs while leaving the checkpoint small.
+        for lsn in range(3, 11):
+            value = f"operation-{lsn}-" + "x" * 2200
+            set_value(leader, key, value, lsn)
+        eventually(lambda: has_value(follower, key, value, 10), "rolled logs apply")
+        assert int(status(follower)["observed_log_sequence"]) >= 2
+        assert int(cli(leader, "snapshot", 1)["lsn"]) == 10
+        set_value(leader, "after-checkpoint", "committed", 11)
+        eventually(lambda: has_value(follower, "after-checkpoint", "committed", 11), "checkpoint suffix apply")
+
+        # Restarting the follower discards all in-memory KV data. Its read-only
+        # replay must recover both checkpoint state and the post-checkpoint Set.
+        manifest = status(leader)["manifest_id"]
+        masters[follower].stop(kill=True)
+        masters[follower].start()
+        eventually(lambda: has_value(follower, "after-checkpoint", "committed", 11), "restarted follower restore")
+        check_value(follower, key, value, 11)
+        assert status(leader)["manifest_id"] == manifest
+
+        # A stopped process cannot send heartbeats. Its follower must restore
+        # before becoming writable and the resumed process must be fenced.
+        previous_slot = int(status(leader)["slot"])
+        pause(masters[leader])
+        eventually(lambda: status(follower)["leader"], "automatic FSM takeover")
+        assert int(status(follower)["slot"]) > previous_slot
+        check_value(follower, key, value, 11)
+        check_value(follower, "after-checkpoint", "committed", 11)
+        set_value(follower, "takeover", "new-primary", 12)
+        resume(masters[leader])
+        eventually(lambda: not status(leader)["leader"], "old primary fencing")
+        cli(leader, "set", 1, "rejected", "old-primary", success=False)
+        leader, follower = follower, leader
+        eventually(lambda: has_value(follower, "takeover", "new-primary", 12), "old primary follows new log")
+
+        # Paused voters exercise actual RPC timeouts instead of connection
+        # refusal. A surviving majority must keep both heartbeats and full FSM
+        # tail/replay progressing without unnecessary elections.
+        pause(voters[0])
+        pause(voters[1])
+        stable = status(leader)["manifest_id"]
+        set_value(leader, "three-voters", "durable", 13)
+        eventually(lambda: has_value(follower, "three-voters", "durable", 13), "3/5 follower apply")
+        until = time.monotonic() + 2.2
+        while time.monotonic() < until:
+            assert status(leader)["manifest_id"] == stable
+            assert not status(follower)["leader"]
+            time.sleep(.08)
+
+        # Explicit takeover must copy the inherited checkpoint and suffix while
+        # both masters remain alive and two voters continue timing out.
+        recovered = cli(follower, "campaign", 1)
+        assert int(recovered["recovery"]["last_lsn"]) == 13, recovered
+        assert recovered["shard"]["manifest_id"] != stable, recovered
+        assert int(recovered["shard"]["last_applied"]) == 13, recovered
+        leader, follower = follower, leader
+        eventually(lambda: not status(follower)["leader"], "slow-voter takeover fencing")
+        check_value(leader, key, value, 13)
+        check_value(leader, "three-voters", "durable", 13)
+        set_value(leader, "slow-takeover", "applied", 14)
+        eventually(lambda: has_value(follower, "slow-takeover", "applied", 14), "3/5 new-generation follower apply")
+        stable = status(leader)["manifest_id"]
+        until = time.monotonic() + 1.2
+        while time.monotonic() < until:
+            assert status(leader)["manifest_id"] == stable
+            assert not status(follower)["leader"]
+            time.sleep(.08)
+
+        # An unsuccessful write must not be speculatively applied locally. Later
+        # election recovery may adopt its uncertain suffix, which is permitted.
+        pause(voters[2])
+        cli(leader, "set", 1, "uncertain", "maybe-recovered", success=False)
+        assert not get(leader, "uncertain")[0]
+        assert int(status(leader)["last_applied"]) == 14
+
+        # Kill all processes, discard master memory and replay persisted history.
+        for process in masters + voters:
+            process.stop(kill=True)
+            # SIGKILL terminates a paused process directly. Never retain its PID
+            # for the later cleanup SIGCONT after starting replacement processes.
+            paused.discard(process.process.pid)
+        for process in voters + masters:
+            process.start()
+        leader, _ = eventually(sole_primary, "full cluster restart")
+        follower = 1 - leader
+        for name, expected in ((key, value), ("after-checkpoint", "committed"),
+                               ("takeover", "new-primary"), ("three-voters", "durable"),
+                               ("slow-takeover", "applied")):
+            check_value(leader, name, expected, 14)
+            eventually(lambda name=name, expected=expected: has_value(follower, name, expected, 14),
+                       "restarted follower committed state")
+        last_lsn = int(status(leader)["last_applied"])
+        assert last_lsn in (14, 15), last_lsn
+        set_value(leader, "after-restart", "works", last_lsn + 1)
+        eventually(lambda: has_value(follower, "after-restart", "works", last_lsn + 1), "post-restart replication")
+        assert not get(leader, "rejected")[0]
+        print("PASS FHA FSM onebox: quorum propose/apply, follower Set replay, rollover, checkpoint, takeover, 3/5, restart")
+    finally:
+        for pid in list(paused):
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        for process in masters + voters:
+            process.stop()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="fstore-fha-fsm-") as directory:
+        verify(Path(directory))

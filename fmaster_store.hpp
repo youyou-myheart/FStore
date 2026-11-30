@@ -3,9 +3,11 @@
 #include "fmaster.pb.h"
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
+#include <string>
 
 namespace chunkstore::master {
 namespace wire = ::fstore::master::v1;
@@ -46,7 +48,23 @@ public:
     void list_pgs(const wire::ListPGsRequest&, wire::ListPGsResponse&) const;
     void allocate_chunks(const wire::AllocateChunksRequest&, wire::AllocateChunksResponse&);
     void allocate_blobs(const wire::AllocateBlobsRequest&, wire::AllocateBlobsResponse&);
+    void create_blob(const wire::CreateBlobRequest&, wire::CreateBlobResponse&);
     void locate_chunk(const wire::LocateChunkRequest&, wire::LocateChunkResponse&) const;
+    // FHA owns sequence allocation and persisted Blob/Chunk membership. These
+    // methods only validate current local Space/PG configuration and plan routes;
+    // they never reserve a sequence, update cursors, or persist metadata.
+    void plan_blob(const std::string& space, std::uint64_t seq_id, std::uint32_t chunk_count,
+                   wire::CreateBlobResponse&) const;
+    void plan_blob_chunks(const wire::AllocateChunksRequest&, std::uint32_t expected_space_id,
+                          wire::AllocateChunksResponse&) const;
+    // Caller must first prove this Chunk belongs to the persisted FHA Blob.
+    void locate_allocated_chunk(const wire::LocateChunkRequest&, std::uint32_t expected_space_id,
+                                wire::LocateChunkResponse&) const;
+    std::uint64_t legacy_blob_sequence_high_water() const;
+    // Durable, idempotent startup mode switch, retained even when a later start
+    // omits FHA configuration. Existing legacy reservations require an external
+    // migration; their historical Blob/Chunk records cannot be inferred.
+    void enable_fha_blob_catalog();
     void list_recoveries(const wire::ListRecoveriesRequest&, wire::ListRecoveriesResponse&) const;
     void plan_recoveries(std::uint64_t now_ms, std::uint64_t grace_ms = 600000, std::uint32_t scan_limit = 256);
     void advance_recovery(std::uint64_t id, wire::RecoveryPhase expected, wire::RecoveryPhase next,

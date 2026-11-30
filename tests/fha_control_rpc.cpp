@@ -1,0 +1,464 @@
+#include "fha_control.hpp"
+#include "fha_storage_rpc.hpp"
+#include "fmaster_fixture.hpp"
+#include "chunk_id.hpp"
+#include "unit.hpp"
+
+#include <brpc/channel.h>
+#include <brpc/closure_guard.h>
+#include <brpc/controller.h>
+#include <brpc/server.h>
+#include <butil/endpoint.h>
+#include <google/protobuf/text_format.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <memory>
+#include <thread>
+#include <vector>
+#include <unistd.h>
+
+namespace fha = chunkstore::fha;
+namespace control = fstore::fha::control::v1;
+namespace wire = fstore::fha::v1;
+namespace master = chunkstore::master;
+namespace master_wire = fstore::master::v1;
+using unit::check;
+namespace {
+struct Directory {
+    std::filesystem::path path;
+    Directory() {
+        char pattern[] = "/tmp/fstore-fha-control-rpc-XXXXXX";
+        if (!::mkdtemp(pattern)) throw std::runtime_error("mkdtemp failed");
+        path = pattern;
+    }
+    ~Directory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+};
+
+struct MetaNode {
+    fha::MetaService service;
+    brpc::Server server;
+    std::string endpoint;
+    explicit MetaNode(const std::filesystem::path& path) : service(path) {
+        check(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add metadata service failed");
+        check(server.Start("127.0.0.1:0", nullptr) == 0, "start metadata service failed");
+        endpoint = butil::endpoint2str(server.listen_address()).c_str();
+    }
+    void stop() { server.Stop(0); server.Join(); }
+    ~MetaNode() { stop(); }
+};
+
+// Exercise the same borrowed owner dispatch from an actual bRPC handler. A
+// direct C++ call from the test thread cannot expose bthread OS-worker migration.
+class BlobRpc final : public master_wire::FMasterService {
+public:
+    explicit BlobRpc(fha::ControlService& control) : control_(control) {}
+    void CreateBlob(google::protobuf::RpcController*, const master_wire::CreateBlobRequest* request,
+                    master_wire::CreateBlobResponse* response, google::protobuf::Closure* done) override {
+        brpc::ClosureGuard guard(done);
+        try {
+            control_.create_blob(*request, *response);
+            response->mutable_status()->set_code(master_wire::OK);
+        } catch (const master::Error& error) {
+            response->mutable_status()->set_code(error.code());
+            response->mutable_status()->set_message(error.what());
+        } catch (const std::invalid_argument& error) {
+            response->mutable_status()->set_code(master_wire::INVALID_ARGUMENT);
+            response->mutable_status()->set_message(error.what());
+        } catch (const std::exception& error) {
+            response->mutable_status()->set_code(master_wire::STORAGE_ERROR);
+            response->mutable_status()->set_message(error.what());
+        }
+    }
+private:
+    fha::ControlService& control_;
+};
+
+struct Master {
+    std::unique_ptr<fha::ControlService> service;
+    std::unique_ptr<BlobRpc> blob_service;
+    brpc::Server server;
+    brpc::Channel channel;
+    control::FhaService_Stub stub{&channel};
+    master_wire::FMasterService_Stub blob_stub{&channel};
+
+    Master(const std::filesystem::path& path, const control::Config& config, master::Store* store = nullptr) {
+        std::string text;
+        check(google::protobuf::TextFormat::PrintToString(config, &text), "encode control config failed");
+        { std::ofstream file(path); file << text; check(bool(file), "write control config failed"); }
+        service = std::make_unique<fha::ControlService>(path, store);
+        check(server.AddService(service.get(), brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add control service failed");
+        if (store) {
+            blob_service = std::make_unique<BlobRpc>(*service);
+            check(server.AddService(blob_service.get(), brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add Blob service failed");
+        }
+        check(server.Start("127.0.0.1:0", nullptr) == 0, "start control service failed");
+        brpc::ChannelOptions options;
+        options.protocol = brpc::PROTOCOL_BAIDU_STD;
+        options.timeout_ms = 10000; options.max_retry = 0;
+        const std::string endpoint = butil::endpoint2str(server.listen_address()).c_str();
+        check(channel.Init(endpoint.c_str(), &options) == 0, "control channel failed");
+    }
+    ~Master() { server.Stop(0); server.Join(); }
+
+    template<class Request, class Response>
+    Response call(void (control::FhaService_Stub::*method)(google::protobuf::RpcController*, const Request*,
+                  Response*, google::protobuf::Closure*), const Request& request, wire::Code expected = wire::OK) {
+        brpc::Controller controller;
+        Response response;
+        (stub.*method)(&controller, &request, &response, nullptr);
+        if (controller.Failed()) throw std::runtime_error("control RPC transport failed: " + controller.ErrorText());
+        check(response.has_status(), "control RPC omitted status");
+        if (response.status().code() != expected) {
+            throw std::runtime_error("expected " + wire::Code_Name(expected) + ", got " +
+                wire::Code_Name(response.status().code()) + ": " + response.status().message());
+        }
+        if (expected != wire::OK) check(!response.status().message().empty(), "error response omitted explanation");
+        return response;
+    }
+    control::StatusResponse status(std::uint32_t id = 1) {
+        control::ShardRequest request; request.set_shard_id(id);
+        return call(&control::FhaService_Stub::Status, request);
+    }
+    void bootstrap(std::uint32_t id = 1) {
+        control::ShardRequest request; request.set_shard_id(id);
+        const auto response = call(&control::FhaService_Stub::Bootstrap, request);
+        check(response.has_shard() && response.shard().shard_id() == id, "bootstrap omitted shard identity");
+    }
+    control::CampaignResponse campaign(std::uint32_t id = 1) {
+        control::ShardRequest request; request.set_shard_id(id);
+        return call(&control::FhaService_Stub::Campaign, request);
+    }
+    control::DataResponse set(std::string_view key, std::string_view value, std::uint32_t id = 1,
+                              wire::Code expected = wire::OK) {
+        control::ProposeRequest request; request.set_shard_id(id);
+        request.set_key(key.data(), key.size()); request.set_value(value.data(), value.size());
+        return call(&control::FhaService_Stub::Propose, request, expected);
+    }
+    control::LocalGetResponse get(std::string_view key, std::uint32_t id = 1, wire::Code expected = wire::OK) {
+        control::LocalGetRequest request; request.set_shard_id(id); request.set_key(key.data(), key.size());
+        return call(&control::FhaService_Stub::LocalGet, request, expected);
+    }
+    control::DataResponse snapshot(std::uint32_t id = 1, wire::Code expected = wire::OK) {
+        control::ShardRequest request; request.set_shard_id(id);
+        return call(&control::FhaService_Stub::Snapshot, request, expected);
+    }
+    master_wire::CreateBlobResponse create_rpc(const master_wire::CreateBlobRequest& request,
+                                               master_wire::Code expected = master_wire::OK) {
+        brpc::Controller controller;
+        master_wire::CreateBlobResponse response;
+        blob_stub.CreateBlob(&controller, &request, &response, nullptr);
+        if (controller.Failed()) throw std::runtime_error("Blob RPC transport failed: " + controller.ErrorText());
+        check(response.has_status(), "Blob RPC omitted status");
+        if (response.status().code() != expected) throw std::runtime_error("unexpected Blob RPC status: " + response.status().message());
+        if (expected != master_wire::OK) check(!response.status().message().empty(), "Blob RPC error omitted explanation");
+        return response;
+    }
+};
+
+struct Cluster {
+    Directory directory;
+    std::vector<std::unique_ptr<MetaNode>> nodes;
+    Cluster() {
+        for (unsigned i = 0; i < 5; ++i) nodes.push_back(std::make_unique<MetaNode>(directory.path / std::to_string(i)));
+    }
+    std::unique_ptr<Master> master(const std::string& node, bool kv = true, master::Store* store = nullptr) {
+        control::Config config;
+        config.set_node_id(node); config.set_bucket_count(16); config.set_capacity(16384);
+        config.set_rpc_timeout_ms(50); config.set_automatic_election(false); config.set_kv_fsm(kv);
+        config.set_heartbeat_interval_ms(100); config.set_election_timeout_ms(1000);
+        for (const auto& voter : nodes) config.add_meta_endpoints(voter->endpoint);
+        for (unsigned i = 0; i < 2; ++i) {
+            auto* shard = config.add_shards(); shard->set_id(i + 1); shard->set_root_chunk_id("root-" + std::to_string(i + 1));
+            auto* range = shard->add_buckets(); range->set_begin(i * 8); range->set_end((i + 1) * 8);
+        }
+        return std::make_unique<Master>(directory.path / (node + ".pbtxt"), config, store);
+    }
+};
+
+void startup_routing_and_error_contract() {
+    Cluster cluster;
+    auto master = cluster.master("typed");
+    const auto initial = master->status();
+    check(initial.has_shard() && initial.shard().shard_id() == 1 && initial.shard().node_id() == "typed" &&
+          initial.shard().fsm_enabled() && !initial.shard().leader() && !initial.shard().automatic_election() &&
+          initial.shard().last_applied() == 0, "initial control status is wrong");
+    master->get("absent", 1, wire::UNAVAILABLE);
+    master->set("key", "value", 1, wire::CONFLICT);
+    master->snapshot(1, wire::CONFLICT);
+
+    control::ShardRequest missing; missing.set_shard_id(99);
+    master->call(&control::FhaService_Stub::Status, missing, wire::NOT_FOUND);
+    master->call(&control::FhaService_Stub::Bootstrap, missing, wire::NOT_FOUND);
+    master->call(&control::FhaService_Stub::Campaign, missing, wire::NOT_FOUND);
+    master->get("key", 99, wire::NOT_FOUND); master->set("key", "value", 99, wire::NOT_FOUND);
+    master->snapshot(99, wire::NOT_FOUND);
+    for (const auto seq : {std::uint64_t{0}, chunkstore::ChunkId::max_sequence + 1, UINT64_MAX}) {
+        control::RouteBlobRequest request; request.set_seq_id(seq);
+        master->call(&control::FhaService_Stub::RouteBlob, request, wire::INVALID_ARGUMENT);
+    }
+    for (const auto seq : {std::uint64_t{1}, std::uint64_t{42}, chunkstore::ChunkId::max_sequence}) {
+        control::RouteBlobRequest request; request.set_seq_id(seq);
+        const auto response = master->call(&control::FhaService_Stub::RouteBlob, request);
+        const auto bucket = chunkstore::hash_chunk_index(seq) % 16;
+        check(response.seq_id() == seq && response.bucket() == bucket && response.shard_id() == (bucket < 8 ? 1 : 2),
+              "route response does not match fixed bucket mapping");
+    }
+
+    master->bootstrap();
+    const auto elected = master->campaign();
+    check(elected.shard().leader() && elected.shard().last_applied() == 0 && elected.has_recovery() &&
+          elected.recovery().last_lsn() == 0, "empty campaign did not initialize FSM");
+    control::ShardRequest first; first.set_shard_id(1);
+    master->call(&control::FhaService_Stub::Bootstrap, first, wire::CONFLICT);
+    const auto absent = master->get("absent");
+    check(!absent.found() && absent.value().empty() && absent.last_applied() == 0, "missing key differs from not-ready state");
+
+    control::DataRequest opaque; opaque.set_shard_id(1); opaque.set_data("opaque");
+    master->call(&control::FhaService_Stub::Append, opaque, wire::CONFLICT);
+    master->call(&control::FhaService_Stub::Checkpoint, opaque, wire::CONFLICT);
+    master->set("fmaster/blob/1", "reserved", 1, wire::INVALID_ARGUMENT);
+    master->set("key", std::string(16384, 'x'), 1, wire::INVALID_ARGUMENT);
+    const std::string too_large(fha::max_chunk_bytes + 1, 'x');
+    master->set(too_large, "", 1, wire::INVALID_ARGUMENT);
+    master->get(too_large, 1, wire::INVALID_ARGUMENT);
+    opaque.set_data(too_large);
+    master->call(&control::FhaService_Stub::Append, opaque, wire::INVALID_ARGUMENT);
+    master->call(&control::FhaService_Stub::Checkpoint, opaque, wire::INVALID_ARGUMENT);
+    const auto unchanged = master->status();
+    check(unchanged.shard().leader() && unchanged.shard().last_lsn() == 0 && unchanged.shard().last_applied() == 0,
+          "input rejection changed leader or consumed a log sequence");
+    check(master->snapshot().lsn() == 0, "empty snapshot changed business LSN");
+}
+
+void binary_kv_tail_snapshot_and_shard_isolation() {
+    Cluster cluster;
+    auto a = cluster.master("a");
+    a->bootstrap(1); a->bootstrap(2); a->campaign(1); a->campaign(2);
+    auto b = cluster.master("b");
+    const std::string key("key\0suffix", 10);
+    const std::string first("value\0\xff", 7), second("new\0value", 9);
+    check(a->set(key, first).lsn() == 1 && a->set("", "").lsn() == 2 && a->set(key, second).lsn() == 3,
+          "Set did not return contiguous committed-and-applied LSNs");
+    check(a->snapshot().lsn() == 3 && a->set("after", "snapshot").lsn() == 4,
+          "snapshot consumed an LSN or post-checkpoint append was lost");
+    check(a->set(key, "other-shard", 2).lsn() == 1, "shard LSNs are not independent");
+    const auto local = a->get(key);
+    check(local.found() && local.value() == second && local.last_applied() == 4, "leader did not apply binary Set before reply");
+    const auto separate = a->get(key, 2);
+    check(separate.found() && separate.value() == "other-shard" && separate.last_applied() == 1,
+          "same key leaked across shards");
+    const auto empty = a->get("");
+    check(empty.found() && empty.value().empty() && empty.last_applied() == 4, "empty value or key was treated as absent");
+    b->set(key, "forbidden", 1, wire::CONFLICT);
+    b->snapshot(1, wire::CONFLICT);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool caught_up = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto state = b->status();
+        if (state.shard().last_applied() >= 4) {
+            const auto read = b->get(key);
+            check(read.found() && read.value() == second && read.last_applied() == 4,
+                  "follower applied position does not match KV contents");
+            check(!state.shard().leader() && state.shard().automatic_campaign_attempts() == 0,
+                  "follower performed an election to answer local read");
+            caught_up = true; break;
+        }
+        std::this_thread::yield();
+    }
+    check(caught_up, "follower did not tail and apply committed log within bounded retry window");
+    check(b->get("").found() && b->get("after").value() == "snapshot", "follower lost checkpoint or suffix state");
+    const auto recovery = b->campaign();
+    check(recovery.shard().leader() && recovery.shard().last_applied() == 4 && recovery.recovery().has_checkpoint() &&
+          recovery.recovery().checkpoint_lsn() == 3 && recovery.recovery().entries_size() == 1 &&
+          recovery.recovery().entries(0).lsn() == 4, "campaign reply did not expose restored checkpoint and suffix");
+    check(b->set(key, "after-takeover").lsn() == 5 && b->snapshot().lsn() == 5,
+          "takeover did not preserve proposal sequence");
+
+    auto restarted = cluster.master("fresh-instance");
+    const auto rebuilt = restarted->campaign();
+    check(rebuilt.shard().last_applied() == 5 && rebuilt.recovery().checkpoint_lsn() == 5,
+          "fresh process state did not restore snapshot before campaign returned");
+    check(restarted->get(key).value() == "after-takeover" && restarted->get("after").value() == "snapshot" &&
+          restarted->get("").found(), "fresh FSM does not match checkpoint contents");
+    const auto missing = restarted->get("not-present");
+    check(!missing.found() && missing.last_applied() == 5, "missing-key response omitted applied position");
+    check(a->get(key, 2).value() == "other-shard", "shard-one takeover altered shard two");
+}
+
+void opaque_mode_and_quorum_failure_contract() {
+    Cluster cluster;
+    auto a = cluster.master("opaque-a", false);
+    a->bootstrap(); a->campaign();
+    check(!a->status().shard().fsm_enabled(), "explicit legacy mode enabled FSM");
+    a->set("key", "value", 1, wire::CONFLICT);
+    a->get("key", 1, wire::CONFLICT); a->snapshot(1, wire::CONFLICT);
+    control::DataRequest request; request.set_shard_id(1); request.set_data("first");
+    check(a->call(&control::FhaService_Stub::Append, request).lsn() == 1, "legacy append did not advance LSN");
+    request.set_data("opaque-snapshot");
+    check(a->call(&control::FhaService_Stub::Checkpoint, request).lsn() == 1, "legacy checkpoint changed LSN");
+    request.set_data("second");
+    check(a->call(&control::FhaService_Stub::Append, request).lsn() == 2, "legacy suffix append failed");
+    auto b = cluster.master("opaque-b", false);
+    const auto recovered = b->campaign();
+    check(!recovered.shard().fsm_enabled() && recovered.shard().last_applied() == 0 && recovered.shard().last_lsn() == 2 &&
+          recovered.recovery().checkpoint_data() == "opaque-snapshot" && recovered.recovery().checkpoint_lsn() == 1 &&
+          recovered.recovery().entries_size() == 1 && recovered.recovery().entries(0).lsn() == 2 &&
+          recovered.recovery().entries(0).data() == "second", "legacy recovery changed opaque payloads or advertised FSM apply");
+    request.set_data("third");
+    check(b->call(&control::FhaService_Stub::Append, request).lsn() == 3, "legacy takeover cannot append");
+    for (unsigned i = 0; i < 3; ++i) cluster.nodes[i]->stop();
+    request.set_data("must-not-confirm");
+    brpc::Controller controller; control::DataResponse failed;
+    b->stub.Append(&controller, &request, &failed, nullptr);
+    check(!controller.Failed() && failed.has_status() &&
+          (failed.status().code() == wire::UNAVAILABLE || failed.status().code() == wire::CONFLICT) &&
+          failed.lsn() == 0 && !failed.status().message().empty(),
+          "loss of majority returned successful or malformed mutation response");
+    const auto after = b->status();
+    check(!after.shard().leader() && after.shard().last_lsn() == 3,
+          "failed quorum append remained primary or advanced confirmed LSN");
+}
+
+void blob_owner_dispatch_routing_and_catalog_guards() {
+    Cluster cluster;
+    master::Store store(cluster.directory.path / "blob-store");
+    for (unsigned i = 1; i <= 3; ++i) fmaster_test::node(store, i, "a");
+    master_wire::SpaceResponse space;
+    store.create_space(fmaster_test::creation("logs", master_wire::PlacementPolicy::SINGLE_DATACENTER), space);
+    auto node = cluster.master("blob-master", true, &store);
+    master_wire::CreateBlobRequest create;
+    create.set_space("logs"); create.set_preallocate_chunks(2);
+    master_wire::CreateBlobResponse response;
+    response.mutable_blob()->set_seq_id(123);
+    const auto untouched = response.SerializeAsString();
+    check(unit::expect<master::Error>([&] { node->service->create_blob(create, response); }).code() == master_wire::CONFLICT,
+          "Blob creation without any local primary was not rejected");
+    check(response.SerializeAsString() == untouched, "failed owner selection changed caller response");
+    node->bootstrap(1); node->bootstrap(2); node->campaign(2);
+    node->service->create_blob(create, response);
+    const auto sequence = response.blob().seq_id();
+    check(response.has_status() && response.status().code() == master_wire::OK && response.blob().shard_id() == 2 &&
+          response.chunks_size() == 2 && chunkstore::hash_chunk_index(sequence) % 16 >= 8,
+          "default selection did not use the local primary's Blob bucket range");
+    const auto first_chunk = response.chunks(0).chunk_id();
+    const auto shard_two_lsn = node->status(2).shard().last_applied();
+    create.set_shard_id(1);
+    const auto nonleader = unit::expect<master::Error>([&] { node->service->create_blob(create, response); });
+    check(nonleader.code() == master_wire::CONFLICT && std::string(nonleader.what()).find("shard 1") != std::string::npos &&
+          node->status(2).shard().last_applied() == shard_two_lsn,
+          "explicit follower selection rerouted or omitted shard identity");
+    create.set_shard_id(99);
+    check(unit::expect<master::Error>([&] { node->service->create_blob(create, response); }).code() == master_wire::NOT_FOUND,
+          "unknown requested shard did not return NOT_FOUND");
+    create.clear_shard_id(); create.set_request_id("invalid token");
+    unit::expect<std::invalid_argument>([&] { node->service->create_blob(create, response); });
+
+    for (unsigned n = 0;; ++n) {
+        const auto token = "retry-" + std::to_string(n);
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const unsigned char byte : token) hash = (hash ^ byte) * 1099511628211ULL;
+        if (chunkstore::hash_chunk_index(hash) % 16 < 8) { create.set_request_id(token); break; }
+    }
+    check(unit::expect<master::Error>([&] { node->service->create_blob(create, response); }).code() == master_wire::CONFLICT,
+          "request identity routing fell back to a different leader");
+    node->campaign(1);
+    node->service->create_blob(create, response);
+    const auto deduplicated = response.SerializeAsString();
+    const auto shard_one_lsn = node->status(1).shard().last_applied();
+    check(response.blob().shard_id() == 1 && chunkstore::hash_chunk_index(response.blob().seq_id()) % 16 < 8,
+          "request identity selected wrong owner after campaign");
+    node->service->create_blob(create, response);
+    check(response.SerializeAsString() == deduplicated && node->status(1).shard().last_applied() == shard_one_lsn,
+          "same request identity created a second Blob or consumed a business LSN");
+
+    master_wire::GetBlobRequest get; get.set_seq_id(sequence); get.set_space("logs");
+    master_wire::GetBlobResponse found;
+    node->service->get_blob(get, found);
+    check(found.blob().seq_id() == sequence && found.blob().chunk_count() == 2 && found.leader(),
+          "known sequence did not dispatch to its persisted owner");
+    master_wire::ListBlobChunksRequest list;
+    list.set_seq_id(sequence); list.set_space("logs"); list.set_limit(1);
+    master_wire::ListBlobChunksResponse listed;
+    node->service->list_blob_chunks(list, listed);
+    check(listed.chunk_ids_size() == 1 && listed.chunk_ids(0) == first_chunk && listed.has_next_after_cursor(),
+          "owner returned incorrect paginated Chunk inventory");
+    list.set_after_cursor(listed.next_after_cursor());
+    node->service->list_blob_chunks(list, listed);
+    check(listed.chunk_ids_size() == 1 && listed.chunk_ids(0) != first_chunk,
+          "exclusive pagination repeated the first Chunk");
+
+    master_wire::AllocateChunksRequest allocate;
+    allocate.set_name("logs"); allocate.set_seq_id(sequence); allocate.set_count(1);
+    master_wire::AllocateChunksResponse added;
+    node->service->allocate_chunks(allocate, added);
+    check(added.chunks_size() == 1 && added.chunks(0).chunk_id() != first_chunk,
+          "continuation allocation did not use persisted Blob cursor");
+    master_wire::LocateChunkRequest locate;
+    locate.set_name("logs"); locate.set_chunk_id(added.chunks(0).chunk_id());
+    master_wire::LocateChunkResponse located;
+    node->service->locate_chunk(locate, located);
+    check(located.chunk().chunk_id() == added.chunks(0).chunk_id(), "Chunk ID did not route through its Blob's owner");
+    node->service->get_blob(get, found);
+    check(found.blob().chunk_count() == 3, "continuation did not update replicated Blob metadata");
+    get.set_seq_id(0);
+    unit::expect<std::invalid_argument>([&] { node->service->get_blob(get, found); });
+
+    master::Store opaque_store(cluster.directory.path / "opaque-blob-store");
+    auto opaque = cluster.master("opaque-blob-master", false, &opaque_store);
+    create.clear_request_id(); create.clear_shard_id();
+    check(unit::expect<master::Error>([&] { opaque->service->create_blob(create, response); }).code() == master_wire::CONFLICT,
+          "configured opaque FHA silently fell through to local Blob allocation");
+}
+
+void bthread_error_release_keeps_serving_requests() {
+    Cluster cluster;
+    master::Store store(cluster.directory.path / "bthread-error-store");
+    for (unsigned i = 1; i <= 3; ++i) fmaster_test::node(store, i, "a");
+    master_wire::SpaceResponse space;
+    store.create_space(fmaster_test::creation("logs", master_wire::PlacementPolicy::SINGLE_DATACENTER), space);
+    auto node = cluster.master("bthread-errors", true, &store);
+    node->bootstrap(1); node->campaign(1);
+    master_wire::CreateBlobRequest original;
+    original.set_space("logs"); original.set_preallocate_chunks(1);
+    original.set_shard_id(1); original.set_request_id("stable-retry");
+    const auto created = node->create_rpc(original);
+    const auto applied = node->status(1).shard().last_applied();
+    std::vector<std::future<void>> callers;
+    for (unsigned i = 0; i < 4; ++i) {
+        callers.push_back(std::async(std::launch::async, [&] {
+            auto conflict = original;
+            conflict.set_preallocate_chunks(2);
+            for (unsigned attempt = 0; attempt < 16; ++attempt) {
+                const auto failed = node->create_rpc(conflict, master_wire::CONFLICT);
+                check(!failed.has_blob() && failed.chunks_size() == 0 &&
+                      failed.status().message().find("shard 1") != std::string::npos,
+                      "owner error leaked partial response or lost shard context");
+                const auto retry = node->create_rpc(original);
+                check(retry.blob().seq_id() == created.blob().seq_id() && retry.chunks_size() == 1 &&
+                      retry.chunks(0).chunk_id() == created.chunks(0).chunk_id(),
+                      "healthy retry after owner exception returned another allocation");
+            }
+        }));
+    }
+    for (auto& caller : callers) caller.get();
+    const auto state = node->status(1);
+    check(state.shard().leader() && state.shard().last_applied() == applied,
+          "rejected requests or exact retries changed leadership or consumed LSNs");
+    auto fresh = original; fresh.set_request_id("after-errors");
+    const auto next = node->create_rpc(fresh);
+    check(next.blob().seq_id() != created.blob().seq_id() && node->status(1).shard().last_applied() == applied + 1,
+          "server could not commit a fresh operation after repeated owner errors");
+}
+} // namespace
+
+int main() {
+    return unit::run({{"startup_routing_and_error_contract", startup_routing_and_error_contract},
+        {"binary_kv_tail_snapshot_and_shard_isolation", binary_kv_tail_snapshot_and_shard_isolation},
+        {"opaque_mode_and_quorum_failure_contract", opaque_mode_and_quorum_failure_contract},
+        {"blob_owner_dispatch_routing_and_catalog_guards", blob_owner_dispatch_routing_and_catalog_guards},
+        {"bthread_error_release_keeps_serving_requests", bthread_error_release_keeps_serving_requests}});
+}

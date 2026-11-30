@@ -53,17 +53,31 @@ void validate_blobs(const master::wire::AllocateBlobsResponse& response, std::ui
     }
 }
 
-std::vector<ValidatedRoute> validate_chunk_batch(const master::wire::AllocateChunksResponse& response,
-    std::string_view space, std::uint64_t sequence, std::optional<std::uint64_t> start, std::uint32_t count) {
-    if (response.chunks_size() != static_cast<int>(count)) throw master::RpcError(EPROTO, "incomplete chunk allocation");
+namespace {
+void validate_blob_metadata(const master::wire::Blob& blob, std::string_view space, std::uint64_t sequence) {
+    if (!sequence || sequence > ChunkId::max_sequence || blob.seq_id() != sequence || blob.space_name() != space ||
+        space.empty() || blob.space_id() > 255 || blob.start_cursor() >= global_pg_count || !blob.revision() ||
+        !blob.has_spec() || !blob.spec().replicas() || blob.spec().replicas() > 16 || !blob.spec().chunk_size() ||
+        blob.spec().chunk_size() > static_cast<std::uint64_t>(INT64_MAX) ||
+        (blob.has_next_cursor() && (blob.next_cursor() < blob.start_cursor() ||
+         (blob.chunk_count() && blob.next_cursor() == blob.start_cursor())))) {
+        throw master::RpcError(EPROTO, "invalid persisted Blob metadata");
+    }
+}
+
+std::vector<ValidatedRoute> validate_batch(const google::protobuf::RepeatedPtrField<master::wire::ChunkRoute>& chunks,
+    std::optional<std::uint64_t> next, std::string_view space, std::uint64_t sequence,
+    std::optional<std::uint64_t> start, std::uint32_t count) {
+    if (chunks.size() != static_cast<int>(count)) throw master::RpcError(EPROTO, "incomplete chunk allocation");
     std::vector<ValidatedRoute> result;
     result.reserve(count);
     std::uint64_t previous = start.value_or(0);
     bool exhausted = false;
-    for (const auto& route : response.chunks()) {
+    for (const auto& route : chunks) {
         if (route.space().name() != space) throw master::RpcError(EPROTO, "unexpected space in allocation");
+        if (route.pg().recovering()) throw master::RpcError(EPROTO, "allocation targets a recovering PG");
         auto validated = validate_route(route);
-        if (!same_space(route.space(), response.chunks(0).space())) {
+        if (!same_space(route.space(), chunks.Get(0).space())) {
             throw master::RpcError(EPROTO, "inconsistent Space specification in allocation");
         }
         const auto cursor = hash_chunk_index(validated.id.index);
@@ -74,8 +88,76 @@ std::vector<ValidatedRoute> validate_chunk_batch(const master::wire::AllocateChu
         previous = exhausted ? cursor : cursor + 1;
         result.push_back(std::move(validated));
     }
-    if (response.has_next_cursor() && (exhausted || response.next_cursor() < previous)) {
+    if (next && (exhausted || *next < previous)) {
         throw master::RpcError(EPROTO, "invalid next allocation cursor");
+    }
+    return result;
+}
+
+} // namespace
+
+void validate_blob_response(const master::wire::GetBlobResponse& response,
+    std::string_view space, std::uint64_t sequence, bool allow_stale) {
+    if (!response.has_blob() || !response.applied_lsn() || (!allow_stale && !response.leader())) {
+        throw master::RpcError(EPROTO, "invalid Blob lookup response or missing primary read barrier");
+    }
+    validate_blob_metadata(response.blob(), space, sequence);
+}
+
+void validate_blob_chunks_response(const master::wire::ListBlobChunksResponse& response,
+    std::string_view space, std::uint64_t sequence, std::optional<std::uint64_t> after,
+    std::uint32_t limit, bool allow_stale) {
+    if (!response.has_blob() || !response.applied_lsn() || (!allow_stale && !response.leader()) ||
+        !limit || limit > 1024 || response.chunk_ids_size() > static_cast<int>(limit) ||
+        static_cast<std::uint64_t>(response.chunk_ids_size()) > response.blob().chunk_count()) {
+        throw master::RpcError(EPROTO, "invalid Blob Chunk page");
+    }
+    const auto& blob = response.blob();
+    validate_blob_metadata(blob, space, sequence);
+    auto previous = after;
+    for (const auto& text : response.chunk_ids()) {
+        ChunkId id{};
+        try { id = ChunkId::parse(text); }
+        catch (const std::invalid_argument&) { throw master::RpcError(EPROTO, "invalid persisted Chunk ID"); }
+        const auto cursor = hash_chunk_index(id.index);
+        if (id.seq_id != sequence || id.space_id != blob.space_id() || cursor < blob.start_cursor() ||
+            (previous && cursor <= *previous) || (blob.has_next_cursor() && cursor >= blob.next_cursor())) {
+            throw master::RpcError(EPROTO, "unexpected Blob or cursor in Chunk page");
+        }
+        previous = cursor;
+    }
+    if (response.has_next_after_cursor() && (response.chunk_ids().empty() || !previous ||
+        response.next_after_cursor() != *previous || *previous == UINT64_MAX ||
+        blob.chunk_count() <= static_cast<std::uint64_t>(response.chunk_ids_size()))) {
+        throw master::RpcError(EPROTO, "invalid Blob Chunk continuation cursor");
+    }
+    if (!after) {
+        const auto expected = std::min<std::uint64_t>(limit, blob.chunk_count());
+        if (static_cast<std::uint64_t>(response.chunk_ids_size()) != expected ||
+            response.has_next_after_cursor() != (expected < blob.chunk_count()) ||
+            (!response.chunk_ids().empty() && hash_chunk_index(ChunkId::parse(response.chunk_ids(0)).index) != blob.start_cursor())) {
+            throw master::RpcError(EPROTO, "incomplete first Blob Chunk page");
+        }
+    }
+}
+
+std::vector<ValidatedRoute> validate_chunk_batch(const master::wire::AllocateChunksResponse& response,
+    std::string_view space, std::uint64_t sequence, std::optional<std::uint64_t> start, std::uint32_t count) {
+    return validate_batch(response.chunks(), response.has_next_cursor() ? std::optional(response.next_cursor()) : std::nullopt,
+                          space, sequence, start, count);
+}
+
+std::vector<ValidatedRoute> validate_created_blob(const master::wire::CreateBlobResponse& response,
+    std::string_view space, std::uint32_t count) {
+    const auto& blob = response.blob();
+    if (!response.has_blob() || !blob.seq_id() || blob.seq_id() > ChunkId::max_sequence ||
+        blob.space_id() > 255 || blob.start_cursor() >= global_pg_count || !count || count > 1024) {
+        throw master::RpcError(EPROTO, "invalid created Blob");
+    }
+    auto result = validate_batch(response.chunks(), response.has_next_cursor() ? std::optional(response.next_cursor()) : std::nullopt,
+                                space, blob.seq_id(), blob.start_cursor(), count);
+    if (result.front().id.space_id != blob.space_id() || hash_chunk_index(result.front().id.index) != blob.start_cursor()) {
+        throw master::RpcError(EPROTO, "created Blob and initial Chunk routes do not match");
     }
     return result;
 }

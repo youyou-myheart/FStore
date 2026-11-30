@@ -1,0 +1,105 @@
+syntax = "proto3";
+package fstore.fha.control.v1;
+option cc_generic_services = true;
+
+import "fha_storage.proto";
+
+// Bootstrap membership is static in this version. Every peer of a shard must
+// use the same five voters, root ID, capacity and bucket map.
+message BucketRange { uint32 begin = 1; uint32 end = 2; }
+message ShardConfig {
+  uint32 id = 1;
+  string root_chunk_id = 2;
+  repeated BucketRange buckets = 3;
+}
+message Config {
+  string node_id = 1;
+  uint32 bucket_count = 2;
+  repeated string meta_endpoints = 3;
+  repeated ShardConfig shards = 4;
+  optional uint64 capacity = 5;
+  optional uint32 rpc_timeout_ms = 6;
+  optional uint32 heartbeat_interval_ms = 7; // Default 100.
+  optional uint32 election_timeout_ms = 8; // Default 1000; at least 3 heartbeats.
+  optional bool automatic_election = 9; // Default true; false keeps manual campaigns.
+  optional bool kv_fsm = 10; // Default true. False is the legacy opaque journal mode.
+}
+
+message ShardRequest { uint32 shard_id = 1; }
+message ShardStatus {
+  uint32 shard_id = 1;
+  string node_id = 2;
+  // Local role observation, not a linearizable leadership/read guarantee.
+  bool leader = 3;
+  uint64 slot = 4;
+  uint64 last_lsn = 5;
+  string manifest_id = 6;
+  bool automatic_election = 7;
+  uint32 heartbeat_interval_ms = 8;
+  uint32 election_timeout_ms = 9;
+  bool has_observed_progress = 10;
+  uint64 observed_slot = 11;
+  string observed_manifest_id = 12;
+  uint64 observed_log_sequence = 13;
+  string observed_log_id = 14;
+  uint64 observed_log_length = 15;
+  bool observed_log_sealed = 16;
+  uint64 time_since_progress_ms = 17;
+  // Failure-detection window only. It does NOT authorize local linearizable reads.
+  uint64 lease_remaining_ms = 18;
+  string last_error = 19;
+  uint64 automatic_campaign_attempts = 20;
+  uint64 automatic_campaign_successes = 21;
+  uint64 last_applied = 22;
+  bool fsm_enabled = 23;
+}
+message StatusResponse { fstore.fha.v1.Status status = 1; ShardStatus shard = 2; }
+message LogEntry { uint64 lsn = 1; bytes data = 2; }
+message Recovery {
+  bool has_checkpoint = 1;
+  uint64 checkpoint_lsn = 2;
+  bytes checkpoint_data = 3;
+  repeated LogEntry entries = 4;
+  uint64 last_lsn = 5;
+}
+message CampaignResponse {
+  fstore.fha.v1.Status status = 1;
+  ShardStatus shard = 2;
+  Recovery recovery = 3;
+}
+message DataRequest { uint32 shard_id = 1; bytes data = 2; }
+message DataResponse { fstore.fha.v1.Status status = 1; uint64 lsn = 2; }
+// Binary keys and values are allowed. Success means quorum-durable log plus
+// local leader FSM apply. A failed/ambiguous RPC may still be adopted on recovery.
+message ProposeRequest { uint32 shard_id = 1; bytes key = 2; bytes value = 3; }
+message LocalGetRequest { uint32 shard_id = 1; bytes key = 2; }
+message LocalGetResponse {
+  fstore.fha.v1.Status status = 1;
+  bool found = 2;
+  bytes value = 3;
+  uint64 last_applied = 4;
+}
+message RouteBlobRequest { uint64 seq_id = 1; }
+message RouteBlobResponse {
+  fstore.fha.v1.Status status = 1;
+  uint64 seq_id = 2;
+  uint32 bucket = 3;
+  uint32 shard_id = 4;
+}
+
+// Explicit FHA foundation controls. Existing FMaster business APIs do not
+// silently acquire replicated semantics by enabling this service.
+service FhaService {
+  // Explicit empty-cluster initialization; never used to repair a lost voter.
+  rpc Bootstrap(ShardRequest) returns (StatusResponse);
+  rpc Campaign(ShardRequest) returns (CampaignResponse);
+  rpc Status(ShardRequest) returns (StatusResponse);
+  rpc Propose(ProposeRequest) returns (DataResponse);
+  // Reads the local FSM, including on followers. May be stale; no read lease.
+  rpc LocalGet(LocalGetRequest) returns (LocalGetResponse);
+  rpc Snapshot(ShardRequest) returns (DataResponse);
+  // Opaque APIs require kv_fsm:false. They cannot bypass typed FSM validation.
+  rpc Append(DataRequest) returns (DataResponse);
+  rpc Checkpoint(DataRequest) returns (DataResponse);
+  rpc RouteBlob(RouteBlobRequest) returns (RouteBlobResponse);
+}

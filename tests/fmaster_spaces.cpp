@@ -192,10 +192,18 @@ void verify_limits(const fs::path& root) {
     write_catalog(root / "pool-limit", near_limit, "FSPACE03");
     {
         master::Store store(root / "pool-limit");
-        wire::AllocateBlobsRequest request; request.set_name("all"); request.set_count(2);
+        node(store, 1, "a"); node(store, 2, "a"); node(store, 3, "a");
+        wire::CreateBlobRequest create; create.set_space("all"); create.set_preallocate_chunks(2);
+        wire::CreateBlobResponse created; store.create_blob(create, created);
+        check(created.blob().seq_id() == chunkstore::ChunkId::max_sequence - 1 && created.chunks_size() == 2,
+              "CreateBlob truncated the 48-bit sequence boundary");
+        wire::AllocateBlobsRequest request; request.set_name("all"); request.set_count(1);
         wire::AllocateBlobsResponse response; store.allocate_blobs(request, response);
-        check(response.blobs(1).seq_id() == chunkstore::ChunkId::max_sequence, "48-bit sequence boundary truncated");
+        check(response.blobs(0).seq_id() == chunkstore::ChunkId::max_sequence, "48-bit sequence boundary truncated");
         rejected([&] { store.allocate_blobs(request, response); });
+        const auto before = created.SerializeAsString();
+        rejected([&] { store.create_blob(create, created); });
+        check(created.SerializeAsString() == before, "exhausted CreateBlob returned partial metadata");
     }
     wire::SpaceCatalog legacy; legacy.set_revision(1); legacy.set_next_space_id(1);
     write_catalog(root / "empty-legacy", legacy, "FSPACE02");

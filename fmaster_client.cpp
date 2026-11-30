@@ -191,6 +191,30 @@ wire::AllocateBlobsResponse Client::allocate_blobs(const wire::AllocateBlobsRequ
     return response;
 }
 
+wire::CreateBlobResponse Client::create_blob(const wire::CreateBlobRequest& request) const {
+    wire::CreateBlobResponse response;
+    brpc::Controller controller;
+    impl_->stub.CreateBlob(&controller, &request, &response, nullptr);
+    check_response(controller, response);
+    return response;
+}
+
+wire::GetBlobResponse Client::get_blob(const wire::GetBlobRequest& request) const {
+    wire::GetBlobResponse response;
+    brpc::Controller controller;
+    impl_->stub.GetBlob(&controller, &request, &response, nullptr);
+    check_response(controller, response);
+    return response;
+}
+
+wire::ListBlobChunksResponse Client::list_blob_chunks(const wire::ListBlobChunksRequest& request) const {
+    wire::ListBlobChunksResponse response;
+    brpc::Controller controller;
+    impl_->stub.ListBlobChunks(&controller, &request, &response, nullptr);
+    check_response(controller, response);
+    return response;
+}
+
 wire::AllocateChunksResponse Client::allocate_chunks(const wire::AllocateChunksRequest& request) const {
     wire::AllocateChunksResponse response;
     brpc::Controller controller;

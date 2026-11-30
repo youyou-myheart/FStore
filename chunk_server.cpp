@@ -5,6 +5,7 @@
 #include "chunk_rpc_limits.hpp"
 #include "chunk.pb.h"
 #include "fserver_heartbeat.hpp"
+#include "fha_storage_rpc.hpp"
 
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
@@ -940,6 +941,9 @@ int main(int argc, char** argv) {
         chunkstore::ChunkStore store(argv[1], rate, sync);
         std::cerr << "append-sync=" << (sync == chunkstore::AppendSync::Always ? "always" : "none (page-cache acknowledgement)") << '\n';
         Service service(store, workers, static_cast<unsigned>(concurrency), polling);
+        // Meta-space writes always persist their CAS records before replying,
+        // independently of ordinary Chunk append-sync and PG recovery.
+        chunkstore::fha::MetaService meta_service(std::filesystem::path(argv[1]) / ".meta_space");
         std::unique_ptr<chunkstore::FServerStatusService> heartbeat;
         if (server_id) {
             heartbeat = std::make_unique<chunkstore::FServerStatusService>(
@@ -948,6 +952,9 @@ int main(int argc, char** argv) {
         brpc::FLAGS_max_body_size = (server_id ? 16 * 1024 * 1024 : chunkstore::max_rpc_payload) + 64 * 1024;
         brpc::Server server;
         if (server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
+            return EXIT_FAILURE;
+        }
+        if (server.AddService(&meta_service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
             return EXIT_FAILURE;
         }
         if (heartbeat && server.AddService(heartbeat.get(), brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {

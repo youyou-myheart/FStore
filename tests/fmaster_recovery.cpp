@@ -63,6 +63,11 @@ void grace_restart_and_publication() {
         auto route = groups(store, "logs", 0, 1).pgs(0);
         check(route.recovering() && route.epoch() == 0, "published replacement before copy");
         unit::expect<master::Error>([&] { chunks(store, "logs", sequence, 0, 1); });
+        wire::CreateBlobRequest create; create.set_space("logs"); create.set_preallocate_chunks(2);
+        wire::CreateBlobResponse created;
+        check(unit::expect<master::Error>([&] { store.create_blob(create, created); }).code() == wire::CONFLICT,
+              "CreateBlob allowed creation during PG recovery");
+        check(!created.has_blob() && created.chunks().empty(), "recovering CreateBlob exposed partial allocation");
         store.advance_recovery(job_id, wire::PREPARING, wire::SEALING);
         store.advance_recovery(job_id, wire::SEALING, wire::COPYING);
         const auto cursor = chunkstore::ChunkId{sequence, 0, 0}.str();

@@ -53,8 +53,13 @@ constexpr std::string_view usage =
     "  pg-pool [START=0 [LIMIT=100]]       Global PG ownership and free slots\n"
     "  pgs NAME [START=0 [LIMIT=100]] [--include-inactive]\n"
     "  pg NAME PG_ID\n"
-    "  blob-allocate NAME [COUNT=1]       Allocate globally unique Blob sequences\n"
+    "  blob-create SPACE [CHUNK_COUNT=1]  Create Blob with 1..1024 initial Chunk IDs/routes\n"
+    "       [--shard=N] [--request-id=TOKEN]\n"
+    "  blob-allocate NAME [COUNT=1] [--shard=N] [--request-id=TOKEN]\n"
+    "  blob-get SPACE SEQ_ID [--stale]    Read persisted Blob metadata (FHA mode)\n"
+    "  blob-chunks SPACE SEQ_ID [--after=N] [--limit=N] [--stale]\n"
     "  allocate NAME SEQ_ID [CURSOR=auto [COUNT=1]]  Allocate sparse indices using hash-space cursor\n"
+    "       [--request-id=TOKEN]\n"
     "  locate NAME CHUNK_ID               Resolve an existing ID's PG and replicas\n"
     "\n"
     "Views accept --json. list, validate, probe and space/PG commands return JSON.\n"
@@ -64,10 +69,12 @@ enum class Command {
     List, Status, Servers, Server, Disks, Disk, Capacity, Errors, Config, Validate,
     Probe, Watch, ServerSet, ServerEnable, ServerDisable, ServerRemove,
     DiskSet, DiskEnable, DiskDisable, DiskRemove, Apply,
-    Recoveries, Spaces, Space, SpaceCreate, PGBind, PGUnbind, PGPool, PGs, PG, BlobAllocate, Allocate, Locate
+    Recoveries, Spaces, Space, SpaceCreate, PGBind, PGUnbind, PGPool, PGs, PG, BlobCreate, BlobAllocate,
+    BlobGet, BlobChunks, Allocate, Locate
 };
 enum Option : unsigned { Json = 1, Revision = 2, Online = 4, Enabled = 8, Health = 16, Watch = 32,
-                         Location = 64, SpacePolicy = 128, Inactive = 256 };
+                         Location = 64, SpacePolicy = 128, Inactive = 256,
+                         Shard = 512, RequestId = 1024, Stale = 2048, BlobPage = 4096 };
 struct Specification {
     std::string_view name;
     Command command;
@@ -106,8 +113,11 @@ constexpr std::array specifications{
     Specification{"pg-pool", Command::PGPool, 0, 2, Json},
     Specification{"pgs", Command::PGs, 1, 3, Json | Inactive},
     Specification{"pg", Command::PG, 2, 2, Json},
-    Specification{"blob-allocate", Command::BlobAllocate, 1, 2, Json},
-    Specification{"allocate", Command::Allocate, 2, 4, Json},
+    Specification{"blob-allocate", Command::BlobAllocate, 1, 2, Json | Shard | RequestId},
+    Specification{"blob-create", Command::BlobCreate, 1, 2, Json | Shard | RequestId},
+    Specification{"blob-get", Command::BlobGet, 2, 2, Json | Stale},
+    Specification{"blob-chunks", Command::BlobChunks, 2, 2, Json | Stale | BlobPage},
+    Specification{"allocate", Command::Allocate, 2, 4, Json | RequestId},
     Specification{"locate", Command::Locate, 2, 2, Json}
 };
 
@@ -164,6 +174,11 @@ struct Arguments {
     std::optional<wire::PlacementPolicy::Mode> placement;
     std::optional<std::string> datacenters;
     bool include_inactive = false;
+    std::optional<std::uint32_t> shard_id;
+    std::optional<std::string> request_id;
+    std::optional<std::uint64_t> after_cursor;
+    std::optional<std::uint32_t> page_limit;
+    bool allow_stale = false;
     std::chrono::milliseconds interval{1000};
 };
 
@@ -224,6 +239,25 @@ Arguments parse(int argc, char** argv) {
             if (args.include_inactive) throw std::invalid_argument("repeated --include-inactive option");
             args.include_inactive = true;
             category = Inactive;
+        } else if (value.starts_with("--shard=")) {
+            once(args.shard_id, number32(value.substr(8)), value);
+            category = Shard;
+        } else if (value.starts_with("--request-id=")) {
+            if (value.size() == 13) throw std::invalid_argument("--request-id must not be empty");
+            once(args.request_id, std::string(value.substr(13)), value);
+            category = RequestId;
+        } else if (value == "--stale") {
+            if (args.allow_stale) throw std::invalid_argument("repeated --stale option");
+            args.allow_stale = true;
+            category = Stale;
+        } else if (value.starts_with("--after=")) {
+            once(args.after_cursor, number(value.substr(8), value), value);
+            category = BlobPage;
+        } else if (value.starts_with("--limit=")) {
+            const auto limit = number32(value.substr(8));
+            if (!limit || limit > 1024) throw std::invalid_argument("--limit must be in 1..1024");
+            once(args.page_limit, limit, value);
+            category = BlobPage;
         } else if (value.starts_with("--expected-revision=")) {
             if (i + 1 != argc) throw std::invalid_argument("--expected-revision must be the final argument");
             once(args.revision, number(value.substr(20), value), value);
@@ -617,9 +651,25 @@ void execute(const master::Client& client, const Arguments& args) {
         json(client.list_pgs(request));
         return;
     }
+    if (command == Command::BlobCreate) {
+        wire::CreateBlobRequest request;
+        request.set_space(p[0]);
+        if (args.shard_id) request.set_shard_id(*args.shard_id);
+        if (args.request_id) request.set_request_id(*args.request_id);
+        if (p.size() == 2) {
+            request.set_preallocate_chunks(number32(p[1]));
+            if (!request.preallocate_chunks() || request.preallocate_chunks() > 1024) {
+                throw std::invalid_argument("preallocate_chunks must be in 1..1024");
+            }
+        }
+        json(client.create_blob(request));
+        return;
+    }
     if (command == Command::BlobAllocate) {
         wire::AllocateBlobsRequest request;
         request.set_name(p[0]);
+        if (args.shard_id) request.set_shard_id(*args.shard_id);
+        if (args.request_id) request.set_request_id(*args.request_id);
         if (p.size() == 2) {
             request.set_count(number32(p[1]));
             if (!request.count()) throw std::invalid_argument("allocation count must be positive");
@@ -627,10 +677,27 @@ void execute(const master::Client& client, const Arguments& args) {
         json(client.allocate_blobs(request));
         return;
     }
+    if (command == Command::BlobGet) {
+        wire::GetBlobRequest request;
+        request.set_space(p[0]); request.set_seq_id(number(p[1], "Blob sequence"));
+        request.set_allow_stale(args.allow_stale);
+        json(client.get_blob(request));
+        return;
+    }
+    if (command == Command::BlobChunks) {
+        wire::ListBlobChunksRequest request;
+        request.set_space(p[0]); request.set_seq_id(number(p[1], "Blob sequence"));
+        request.set_allow_stale(args.allow_stale);
+        if (args.after_cursor) request.set_after_cursor(*args.after_cursor);
+        if (args.page_limit) request.set_limit(*args.page_limit);
+        json(client.list_blob_chunks(request));
+        return;
+    }
     if (command == Command::Allocate) {
         wire::AllocateChunksRequest request;
         request.set_name(p[0]);
         request.set_seq_id(number(p[1], "Blob sequence"));
+        if (args.request_id) request.set_request_id(*args.request_id);
         if (p.size() >= 3 && p[2] != "auto") request.set_start_cursor(number(p[2], "allocation cursor"));
         if (p.size() == 4) {
             request.set_count(number32(p[3]));

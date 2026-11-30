@@ -41,8 +41,11 @@ def verify(root):
         return json.loads(result.stdout) if success else result.stderr
 
     def new_chunks(name, count):
-        allocated = cli("blob-allocate", name)["blobs"][0]
-        return cli("allocate", name, allocated["seq_id"], allocated["start_cursor"], count)
+        result = cli("blob-create", name, count)
+        assert len(result["chunks"]) == count
+        assert all(int(c["chunk_id"][:12], 16) == int(result["blob"]["seq_id"]) for c in result["chunks"])
+        assert all(c["space"]["name"] == name and c["space"]["id"] == result["blob"]["space_id"] for c in result["chunks"])
+        return result
 
     def data_cli(address, *args):
         result = subprocess.run([BUILD / "chunk_cli", address, *map(str, args)], capture_output=True, timeout=10)
@@ -82,6 +85,10 @@ def verify(root):
         cli("pg", "logs", 10000000, success=False)
         cli("pgs", "logs", 0, 1001, success=False)
         cli("allocate", "logs", 1, 0, 1025, success=False)
+        cli("blob-create", "logs", 0, success=False)
+        cli("blob-create", "logs", 1025, success=False)
+        cli("blob-create", "missing", 1, success=False)
+        assert len(cli("blob-create", "logs")["chunks"]) == 1
         other = cli("space-create", "other", 3, 65536, "--placement=balanced-dc")
         assert cli("pgs", "other", 0, 1)["pgs"][0]["id"] == 200
         owners = cli("pg-pool", 198, 4)
@@ -131,6 +138,7 @@ def verify(root):
         cli("server-set", "s0", endpoint(), success=False)
         cli("server-disable", "s0")
         cli("allocate", "logs", sample_seq, 0, 1, success=False)
+        cli("blob-create", "logs", 2, success=False)
         cli("server-enable", "s0")
         wait_healthy()
         # Exercise the SDK against all actual replica processes, including size limits.
@@ -150,6 +158,7 @@ def verify(root):
         cli("pg-unbind", "other", 300, 100)
         cli("pg-unbind", "other", 5000000, 100)
         cli("blob-allocate", "other", success=False)
+        cli("blob-create", "other", 1, success=False)
         cli("locate", "other", physical_id, success=False)
         # Real SIGKILL after acknowledged allocations, then recovery from durable metadata.
         master.stop(kill=True)

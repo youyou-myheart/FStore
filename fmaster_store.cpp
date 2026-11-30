@@ -261,11 +261,18 @@ struct Store::Impl {
         if (spaces) {
             const auto& bytes = *spaces;
             if (bytes.size() < 16 || (bytes.substr(0, 8) != "FSPACE01" && bytes.substr(0, 8) != "FSPACE02" &&
-                                     bytes.substr(0, 8) != "FSPACE03" && bytes.substr(0, 8) != "FSPACE04") ||
+                                     bytes.substr(0, 8) != "FSPACE03" && bytes.substr(0, 8) != "FSPACE04" &&
+                                     bytes.substr(0, 8) != "FSPACE05") ||
                 read_u32(std::string_view(bytes).substr(8, 4)) != bytes.size() - 16 ||
                 read_u32(std::string_view(bytes).substr(12, 4)) != butil::crc32c::Value(bytes.data() + 16, bytes.size() - 16) ||
                 !catalog.ParseFromArray(bytes.data() + 16, static_cast<int>(bytes.size() - 16))) {
                 throw Error(wire::STORAGE_ERROR, "invalid space catalog snapshot");
+            }
+            if ((bytes.substr(0, 8) == "FSPACE05") != catalog.fha_blob_catalog()) {
+                throw Error(wire::STORAGE_ERROR, "Space catalog format does not match FHA Blob ownership");
+            }
+            if (catalog.fha_blob_catalog() && catalog.reserved_blob_sequence()) {
+                throw Error(wire::STORAGE_ERROR, "FHA Blob ownership conflicts with legacy sequence reservations");
             }
             if (bytes.substr(0, 8) == "FSPACE01" || bytes.substr(0, 8) == "FSPACE02") {
                 if (!catalog.spaces().empty() || catalog.reserved_blob_sequence()) {
@@ -275,7 +282,7 @@ struct Store::Impl {
             }
             placement::validate_catalog(catalog);
             placement::validate_topology(catalog, topology);
-            if (bytes.substr(0, 8) != "FSPACE04") persist_catalog(catalog);
+            if (bytes.substr(0, 8) != "FSPACE04" && bytes.substr(0, 8) != "FSPACE05") persist_catalog(catalog);
             File snapshot(::open((root / "spaces.pb").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
             sync_file(snapshot.fd);
             sync_file(directory_file->fd);
@@ -284,6 +291,7 @@ struct Store::Impl {
             catalog.set_next_space_id(0);
             persist_catalog(catalog);
         }
+        fha_blob_catalog = catalog.fha_blob_catalog();
         for (const auto& state : catalog.spaces()) {
             // Unused reserved IDs are deliberately skipped after every restart.
             cursors.emplace(state.space().id(), state.blob_sequences().empty() ? 0 : state.blob_sequences().rbegin()->end());
@@ -381,8 +389,9 @@ struct Store::Impl {
     void persist_catalog(const wire::SpaceCatalog& candidate) {
         const auto payload = candidate.SerializeAsString();
         if (payload.size() > max_config_bytes) throw Error(wire::INVALID_ARGUMENT, "space catalog exceeds 16 MiB");
-        // Older masters must reject recovery routes instead of silently ignoring them.
-        std::string bytes = "FSPACE04";
+        // Old binaries must reject FHA-owned catalogs instead of ignoring an
+        // unknown protobuf flag and issuing conflicting legacy sequences.
+        std::string bytes = candidate.fha_blob_catalog() ? "FSPACE05" : "FSPACE04";
         append_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         append_u32(bytes, butil::crc32c::Value(payload.data(), payload.size()));
         bytes += payload;
@@ -421,6 +430,18 @@ struct Store::Impl {
         catalog.Swap(&candidate);
     }
 
+    const wire::SpaceState& read_space(const std::string& name) const {
+        ensure_available();
+        validate_id(name);
+        for (const auto& state : catalog.spaces()) if (state.space().name() == name) return state;
+        throw Error(wire::NOT_FOUND, "space not found: " + name);
+    }
+
+    void require_legacy_blob_allocator() const {
+        ensure_available();
+        if (fha_blob_catalog) throw Error(wire::CONFLICT, "Blob allocation is managed by FHA; use the replicated catalog");
+    }
+
     wire::SpaceState& find_space(const std::string& name) {
         ensure_available();
         validate_id(name);
@@ -440,6 +461,78 @@ struct Store::Impl {
             }
         }
         return false;
+    }
+
+    struct BlobReservation {
+        std::uint64_t first;
+        std::uint64_t* cursor;
+        std::optional<wire::SpaceCatalog> candidate;
+    };
+
+    // Prepare without consuming a sequence. Route validation and all response
+    // allocations must succeed before publishing the reservation and cursor.
+    BlobReservation prepare_blobs(const wire::SpaceState& state, std::uint32_t count) {
+        const auto reserved = state.blob_sequences().empty() ? 0 : state.blob_sequences().rbegin()->end();
+        auto& cursor = cursors.try_emplace(state.space().id(), reserved).first->second;
+        BlobReservation reservation{cursor, &cursor, std::nullopt};
+        if (count <= reserved - cursor) return reservation;
+        const auto global = catalog.reserved_blob_sequence();
+        if (count > ChunkId::max_sequence - global) throw Error(wire::CONFLICT, "Blob sequences exhausted");
+        const auto last = global + std::min<std::uint64_t>(4096, ChunkId::max_sequence - global);
+        reservation.first = global;
+        auto& candidate = reservation.candidate.emplace(catalog);
+        candidate.set_reserved_blob_sequence(last);
+        for (auto& item : *candidate.mutable_spaces()) {
+            if (item.space().id() != state.space().id()) continue;
+            if (!item.blob_sequences().empty() && item.blob_sequences().rbegin()->end() == global) {
+                item.mutable_blob_sequences(item.blob_sequences_size() - 1)->set_end(last);
+            } else {
+                auto* range = item.add_blob_sequences();
+                range->set_begin(global + 1);
+                range->set_end(last);
+            }
+            break;
+        }
+        return reservation;
+    }
+
+    void commit_blobs(BlobReservation& reservation, std::uint32_t count) {
+        if (reservation.candidate) {
+            persist_catalog(*reservation.candidate);
+            catalog.Swap(&*reservation.candidate);
+        }
+        *reservation.cursor = reservation.first + count;
+    }
+
+    std::optional<std::uint64_t> chunk_routes(const wire::SpaceState& state, std::uint64_t sequence,
+        std::uint64_t start, std::uint32_t count, google::protobuf::RepeatedPtrField<wire::ChunkRoute>& chunks) const {
+        std::unordered_map<std::string, bool> available;
+        for (const auto& server : topology.servers()) available.emplace(server.id(), eligible(server));
+        auto cursor = placement::next_cursor(state, start);
+        // Cache repeated PGs within this batch, using one health view.
+        std::unordered_map<std::uint32_t, wire::PlacementGroup> routes;
+        routes.reserve(std::min(count, state.space().bound_pgs()));
+        chunks.Reserve(static_cast<int>(count));
+        for (std::uint32_t offset = 0; offset < count; ++offset) {
+            if (!cursor) throw Error(wire::CONFLICT, "64-bit Chunk allocation cursor exhausted");
+            const auto pg = static_cast<std::uint32_t>(*cursor % placement::pg_count);
+            auto* chunk = chunks.Add();
+            chunk->set_chunk_id(placement::chunk_id(state.space().id(), sequence, unhash_chunk_index(*cursor)));
+            *chunk->mutable_space() = state.space();
+            auto [route, inserted] = routes.try_emplace(pg);
+            if (inserted) {
+                route->second = placement::group(state, pg);
+                if (route->second.recovering()) throw Error(wire::CONFLICT, "PG recovery in progress");
+                for (const auto& replica : route->second.replicas()) {
+                    if (!available.at(replica.server_id())) {
+                        throw Error(wire::CONFLICT, "PG replica is unavailable or administratively disabled: " + replica.server_id());
+                    }
+                }
+            }
+            *chunk->mutable_pg() = route->second;
+            cursor = *cursor == UINT64_MAX ? std::nullopt : placement::next_cursor(state, *cursor + 1);
+        }
+        return cursor;
     }
 
     static void compact_ranges(wire::SpaceState& state) {
@@ -538,6 +631,7 @@ struct Store::Impl {
     std::unordered_map<std::string, LiveServer> live_servers;
     std::unordered_map<std::string, std::uint64_t> changed_revisions;
     bool storage_failed = false;
+    bool fha_blob_catalog = false;
     std::size_t recovery_scan_space = 0;
     std::uint32_t recovery_scan_pg = 0;
 };
@@ -737,6 +831,9 @@ void Store::bind_pgs(const wire::BindPGsRequest& request, wire::SpaceResponse& r
 void Store::unbind_pgs(const wire::BindPGsRequest& request, wire::SpaceResponse& response) {
     std::lock_guard lock(impl_->mutex);
     impl_->check_space_revision(request);
+    if (impl_->fha_blob_catalog) {
+        throw Error(wire::CONFLICT, "FHA Blob allocations may reference these PGs; unbinding requires catalog-aware migration");
+    }
     if (!request.count() || request.start() >= placement::pg_count || request.count() > placement::pg_count - request.start()) {
         throw Error(wire::INVALID_ARGUMENT, "PG interval must be nonempty and within 0..9999999");
     }
@@ -832,92 +929,63 @@ void Store::list_pgs(const wire::ListPGsRequest& request, wire::ListPGsResponse&
 
 void Store::allocate_blobs(const wire::AllocateBlobsRequest& request, wire::AllocateBlobsResponse& response) {
     std::lock_guard lock(impl_->mutex);
+    impl_->require_legacy_blob_allocator();
     const auto& state = impl_->find_space(request.name());
     const auto count = request.count() ? request.count() : 1;
     if (count > 1024) throw Error(wire::INVALID_ARGUMENT, "Blob allocation count must be in 1..1024");
     if (!state.space().bound_pgs()) throw Error(wire::CONFLICT, "space has no bound PGs");
-    const auto space_id = state.space().id();
-    const auto reserved = state.blob_sequences().empty() ? 0 : state.blob_sequences().rbegin()->end();
-    auto& cursor = impl_->cursors.try_emplace(space_id, reserved).first->second;
-    const bool reserve = count > reserved - cursor;
-    auto first = cursor;
-    wire::SpaceCatalog candidate;
-    if (reserve) {
-        const auto global = impl_->catalog.reserved_blob_sequence();
-        if (count > ChunkId::max_sequence - global) throw Error(wire::CONFLICT, "Blob sequences exhausted");
-        const auto last = global + std::min<std::uint64_t>(4096, ChunkId::max_sequence - global);
-        first = global;
-        candidate = impl_->catalog;
-        candidate.set_reserved_blob_sequence(last);
-        for (auto& item : *candidate.mutable_spaces()) {
-            if (item.space().id() != space_id) continue;
-            if (!item.blob_sequences().empty() && item.blob_sequences().rbegin()->end() == global) {
-                item.mutable_blob_sequences(item.blob_sequences_size() - 1)->set_end(last);
-            } else {
-                auto* range = item.add_blob_sequences();
-                range->set_begin(global + 1);
-                range->set_end(last);
-            }
-            break;
-        }
-    }
+    auto reservation = impl_->prepare_blobs(state, count);
     wire::AllocateBlobsResponse result;
     result.mutable_status();
     result.set_revision(impl_->catalog.revision());
     for (std::uint64_t offset = 1; offset <= count; ++offset) {
         auto* blob = result.add_blobs();
-        blob->set_seq_id(first + offset);
-        blob->set_space_id(space_id);
-        blob->set_start_cursor(placement::initial_cursor(state, first + offset));
+        blob->set_seq_id(reservation.first + offset);
+        blob->set_space_id(state.space().id());
+        blob->set_start_cursor(placement::initial_cursor(state, reservation.first + offset));
     }
-    if (reserve) {
-        impl_->persist_catalog(candidate);
-        impl_->catalog.Swap(&candidate);
-    }
-    cursor = first + count;
+    impl_->commit_blobs(reservation, count);
+    response.Swap(&result);
+}
+
+void Store::create_blob(const wire::CreateBlobRequest& request, wire::CreateBlobResponse& response) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->require_legacy_blob_allocator();
+    const auto& state = impl_->find_space(request.space());
+    const auto count = request.has_preallocate_chunks() ? request.preallocate_chunks() : 1;
+    if (!count || count > 1024) throw Error(wire::INVALID_ARGUMENT, "preallocate_chunks must be in 1..1024");
+    if (!state.space().bound_pgs()) throw Error(wire::CONFLICT, "space has no bound PGs");
+    auto reservation = impl_->prepare_blobs(state, 1);
+    wire::CreateBlobResponse result;
+    result.mutable_status();
+    result.set_revision(impl_->catalog.revision());
+    auto* blob = result.mutable_blob();
+    blob->set_seq_id(reservation.first + 1);
+    blob->set_space_id(state.space().id());
+    blob->set_start_cursor(placement::initial_cursor(state, blob->seq_id()));
+    const auto next = impl_->chunk_routes(state, blob->seq_id(), blob->start_cursor(), count, *result.mutable_chunks());
+    if (next) result.set_next_cursor(*next);
+    // No sequence is consumed on invalid routes; successful replies only use
+    // durable sequence ranges. No per-Blob/Chunk manifest is persisted here.
+    impl_->commit_blobs(reservation, 1);
     response.Swap(&result);
 }
 
 void Store::allocate_chunks(const wire::AllocateChunksRequest& request, wire::AllocateChunksResponse& response) {
     std::lock_guard lock(impl_->mutex);
+    impl_->require_legacy_blob_allocator();
     const auto& state = impl_->find_space(request.name());
     const auto count = request.count() ? request.count() : 1;
     if (count > 1024) throw Error(wire::INVALID_ARGUMENT, "chunk count must be in 1..1024");
     if (!state.space().bound_pgs()) throw Error(wire::CONFLICT, "space has no bound PGs");
     if (!placement::owns_blob(state, request.seq_id())) throw Error(wire::NOT_FOUND, "Blob sequence does not belong to this Space");
-    std::unordered_map<std::string, bool> eligible;
-    for (const auto& server : impl_->topology.servers()) eligible.emplace(server.id(), impl_->eligible(server));
     wire::AllocateChunksResponse result;
     result.mutable_status();
     result.set_revision(impl_->catalog.revision());
     const auto start = request.has_start_cursor() ? request.start_cursor() :
         placement::initial_cursor(state, request.seq_id());
-    auto cursor = placement::next_cursor(state, start);
-    // A batch may visit a PG more than once when few PGs are bound. Select and
-    // validate its replicas once per request, retaining a single health view.
-    std::unordered_map<std::uint32_t, wire::PlacementGroup> routes;
-    routes.reserve(std::min(count, state.space().bound_pgs()));
-    for (std::uint32_t offset = 0; offset < count; ++offset) {
-        if (!cursor) throw Error(wire::CONFLICT, "64-bit Chunk allocation cursor exhausted");
-        const auto pg = static_cast<std::uint32_t>(*cursor % placement::pg_count);
-        const auto index = unhash_chunk_index(*cursor);
-        auto* chunk = result.add_chunks();
-        chunk->set_chunk_id(placement::chunk_id(state.space().id(), request.seq_id(), index));
-        *chunk->mutable_space() = state.space();
-        auto [route, inserted] = routes.try_emplace(pg);
-        if (inserted) {
-            route->second = placement::group(state, pg);
-            if (route->second.recovering()) throw Error(wire::CONFLICT, "PG recovery in progress");
-            for (const auto& replica : route->second.replicas()) {
-                if (!eligible.at(replica.server_id())) {
-                    throw Error(wire::CONFLICT, "PG replica is unavailable or administratively disabled: " + replica.server_id());
-                }
-            }
-        }
-        *chunk->mutable_pg() = route->second;
-        cursor = *cursor == UINT64_MAX ? std::nullopt : placement::next_cursor(state, *cursor + 1);
-    }
-    if (cursor) result.set_next_cursor(*cursor);
+    const auto next = impl_->chunk_routes(state, request.seq_id(), start, count, *result.mutable_chunks());
+    if (next) result.set_next_cursor(*next);
     response.Swap(&result);
 }
 
@@ -935,6 +1003,90 @@ void Store::locate_chunk(const wire::LocateChunkRequest& request, wire::LocateCh
     chunk->set_chunk_id(request.chunk_id());
     *chunk->mutable_space() = state.space();
     *chunk->mutable_pg() = placement::group(state, id.pg);
+}
+
+void Store::plan_blob(const std::string& space, std::uint64_t seq_id, std::uint32_t chunk_count,
+                      wire::CreateBlobResponse& response) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto& state = impl_->read_space(space);
+    if (!seq_id || seq_id > ChunkId::max_sequence) throw Error(wire::INVALID_ARGUMENT, "Blob sequence must be in 1..2^48-1");
+    if (chunk_count > 1024) throw Error(wire::INVALID_ARGUMENT, "planned chunk count must be in 0..1024");
+    if (!state.space().bound_pgs()) throw Error(wire::CONFLICT, "space has no bound PGs");
+    wire::CreateBlobResponse result;
+    result.mutable_status();
+    result.set_revision(impl_->catalog.revision());
+    auto* blob = result.mutable_blob();
+    blob->set_seq_id(seq_id);
+    blob->set_space_id(state.space().id());
+    blob->set_space_name(state.space().name());
+    *blob->mutable_spec() = state.space().spec();
+    blob->set_start_cursor(placement::initial_cursor(state, seq_id));
+    blob->set_chunk_count(chunk_count);
+    blob->set_revision(1);
+    const std::optional<std::uint64_t> next = chunk_count ?
+        impl_->chunk_routes(state, seq_id, blob->start_cursor(), chunk_count, *result.mutable_chunks()) :
+        std::optional<std::uint64_t>{blob->start_cursor()};
+    if (next) { result.set_next_cursor(*next); blob->set_next_cursor(*next); }
+    response.Swap(&result);
+}
+
+void Store::plan_blob_chunks(const wire::AllocateChunksRequest& request, std::uint32_t expected_space_id,
+                             wire::AllocateChunksResponse& response) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto& state = impl_->read_space(request.name());
+    if (expected_space_id > 255 || !request.seq_id() || request.seq_id() > ChunkId::max_sequence) {
+        throw Error(wire::INVALID_ARGUMENT, "invalid expected Space ID or Blob sequence");
+    }
+    if (state.space().id() != expected_space_id) throw Error(wire::CONFLICT, "local Space ID does not match the FHA Blob catalog");
+    if (!request.has_start_cursor()) throw Error(wire::INVALID_ARGUMENT, "FHA chunk planning requires an explicit persisted cursor");
+    const auto count = request.count() ? request.count() : 1;
+    if (count > 1024) throw Error(wire::INVALID_ARGUMENT, "chunk count must be in 1..1024");
+    if (!state.space().bound_pgs()) throw Error(wire::CONFLICT, "space has no bound PGs");
+    wire::AllocateChunksResponse result;
+    result.mutable_status();
+    result.set_revision(impl_->catalog.revision());
+    const auto next = impl_->chunk_routes(state, request.seq_id(), request.start_cursor(), count, *result.mutable_chunks());
+    if (next) result.set_next_cursor(*next);
+    response.Swap(&result);
+}
+
+void Store::locate_allocated_chunk(const wire::LocateChunkRequest& request, std::uint32_t expected_space_id,
+                                  wire::LocateChunkResponse& response) const {
+    const auto id = placement::decode_id(request.chunk_id());
+    std::lock_guard lock(impl_->mutex);
+    const auto& state = impl_->read_space(request.name());
+    if (expected_space_id > 255) throw Error(wire::INVALID_ARGUMENT, "expected Space ID exceeds 8 bits");
+    if (state.space().id() != expected_space_id) throw Error(wire::CONFLICT, "local Space ID does not match the FHA Blob catalog");
+    if (id.space != state.space().id() || !placement::owns_pg(state, id.pg)) {
+        throw Error(wire::NOT_FOUND, "chunk ID does not belong to this Space's bound PGs");
+    }
+    wire::LocateChunkResponse result;
+    result.mutable_status();
+    result.set_revision(impl_->catalog.revision());
+    auto* chunk = result.mutable_chunk();
+    chunk->set_chunk_id(request.chunk_id());
+    *chunk->mutable_space() = state.space();
+    *chunk->mutable_pg() = placement::group(state, id.pg);
+    response.Swap(&result);
+}
+
+std::uint64_t Store::legacy_blob_sequence_high_water() const {
+    std::lock_guard lock(impl_->mutex);
+    impl_->ensure_available();
+    return impl_->catalog.reserved_blob_sequence();
+}
+
+void Store::enable_fha_blob_catalog() {
+    std::lock_guard lock(impl_->mutex);
+    impl_->ensure_available();
+    if (impl_->catalog.reserved_blob_sequence() != 0) {
+        throw Error(wire::CONFLICT, "legacy Blob reservations exist; explicit migration is required before enabling FHA Blob metadata");
+    }
+    if (impl_->fha_blob_catalog) return;
+    auto candidate = impl_->catalog;
+    candidate.set_fha_blob_catalog(true);
+    impl_->publish_catalog(candidate);
+    impl_->fha_blob_catalog = true;
 }
 
 namespace {

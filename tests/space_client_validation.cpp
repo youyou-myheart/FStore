@@ -132,6 +132,130 @@ void mixed_chunk_specs() {
         rejected([&] { detail::validate_chunk_batch(mixed, "logs", 7, 0, 2); });
     }
 }
+void created_blob_validation() {
+    wire::CreateBlobResponse good;
+    good.mutable_blob()->set_seq_id(7); good.mutable_blob()->set_space_id(3); good.mutable_blob()->set_start_cursor(10);
+    *good.mutable_chunks() = batch().chunks(); good.set_next_cursor(10000011);
+    check(detail::validate_created_blob(good, "logs", 2).size() == 2, "valid CreateBlob response rejected");
+    rejected([&] { detail::validate_created_blob(good, "other", 2); });
+    rejected([&] { detail::validate_created_blob(good, "logs", 1); });
+    using Mutation = std::function<void(wire::CreateBlobResponse&)>;
+    for (const auto& mutate : std::vector<Mutation>{
+             [](auto& r) { r.clear_blob(); }, [](auto& r) { r.mutable_blob()->set_seq_id(0); },
+             [](auto& r) { r.mutable_blob()->set_seq_id(ChunkId::max_sequence + 1); },
+             [](auto& r) { r.mutable_blob()->set_seq_id(8); },
+             [](auto& r) { r.mutable_blob()->set_space_id(256); },
+             [](auto& r) { r.mutable_blob()->set_space_id(4); },
+             [](auto& r) { r.mutable_blob()->set_start_cursor(9); },
+             [](auto& r) { r.mutable_blob()->set_start_cursor(10000000); },
+             [](auto& r) { r.mutable_chunks(1)->mutable_pg()->set_recovering(true); },
+             [](auto& r) { r.mutable_chunks(1)->mutable_space()->mutable_spec()->set_chunk_size(1); },
+             [](auto& r) { *r.mutable_chunks(1) = r.chunks(0); },
+             [](auto& r) { r.set_next_cursor(10); }, [](auto& r) { r.clear_chunks(); }}) {
+        auto broken = good; mutate(broken); rejected([&] { detail::validate_created_blob(broken, "logs", 2); });
+    }
+}
+
+wire::Blob persisted_blob() {
+    wire::Blob result;
+    result.set_seq_id(7); result.set_space_id(3); result.set_space_name("logs");
+    result.set_start_cursor(10); result.set_chunk_count(3); result.set_next_cursor(20000011);
+    result.set_revision(2); result.set_shard_id(4); result.set_created_unix_ms(1234);
+    *result.mutable_spec() = route().space().spec();
+    return result;
+}
+
+void persisted_blob_response_validation() {
+    wire::GetBlobResponse good;
+    *good.mutable_blob() = persisted_blob(); good.set_applied_lsn(5); good.set_leader(true);
+    detail::validate_blob_response(good, "logs", 7, false);
+    auto stale = good; stale.set_leader(false);
+    detail::validate_blob_response(stale, "logs", 7, true);
+    rejected([&] { detail::validate_blob_response(stale, "logs", 7, false); });
+    rejected([&] { detail::validate_blob_response(good, "different-space", 7, false); });
+    rejected([&] { detail::validate_blob_response(good, "logs", 8, false); });
+    using Mutation = std::function<void(wire::GetBlobResponse&)>;
+    for (const auto& mutate : std::vector<Mutation>{
+             [](auto& r) { r.clear_blob(); }, [](auto& r) { r.set_applied_lsn(0); },
+             [](auto& r) { r.mutable_blob()->set_space_id(256); },
+             [](auto& r) { r.mutable_blob()->set_seq_id(0); },
+             [](auto& r) { r.mutable_blob()->set_start_cursor(chunkstore::global_pg_count); },
+             [](auto& r) { r.mutable_blob()->set_revision(0); },
+             [](auto& r) { r.mutable_blob()->clear_spec(); },
+             [](auto& r) { r.mutable_blob()->mutable_spec()->set_replicas(0); },
+             [](auto& r) { r.mutable_blob()->mutable_spec()->set_replicas(17); },
+             [](auto& r) { r.mutable_blob()->mutable_spec()->set_chunk_size(0); },
+             [](auto& r) { r.mutable_blob()->mutable_spec()->set_chunk_size(static_cast<std::uint64_t>(INT64_MAX) + 1); },
+             [](auto& r) { r.mutable_blob()->set_next_cursor(9); },
+             [](auto& r) { r.mutable_blob()->set_next_cursor(10); }}) {
+        auto broken = good; mutate(broken);
+        rejected([&] { detail::validate_blob_response(broken, "logs", 7, false); });
+    }
+    auto empty = good; empty.mutable_blob()->set_chunk_count(0); empty.mutable_blob()->set_next_cursor(10);
+    detail::validate_blob_response(empty, "logs", 7, false);
+    auto exhausted = good; exhausted.mutable_blob()->clear_next_cursor();
+    detail::validate_blob_response(exhausted, "logs", 7, false);
+}
+
+wire::ListBlobChunksResponse persisted_page() {
+    wire::ListBlobChunksResponse result;
+    *result.mutable_blob() = persisted_blob(); result.set_applied_lsn(5); result.set_leader(true);
+    result.add_chunk_ids(route(10).chunk_id()); result.add_chunk_ids(route(10000010).chunk_id());
+    result.set_next_after_cursor(10000010);
+    return result;
+}
+
+void persisted_chunk_pagination_validation() {
+    const auto good = persisted_page();
+    detail::validate_blob_chunks_response(good, "logs", 7, std::nullopt, 2, false);
+    auto next = good; next.clear_chunk_ids(); next.clear_next_after_cursor();
+    next.add_chunk_ids(route(20000010).chunk_id());
+    detail::validate_blob_chunks_response(next, "logs", 7, 10000010, 2, false);
+    auto empty = next; empty.clear_chunk_ids();
+    detail::validate_blob_chunks_response(empty, "logs", 7, UINT64_MAX, 2, false);
+    rejected([&] { detail::validate_blob_chunks_response(empty, "logs", 7, std::nullopt, 2, false); });
+    rejected([&] { detail::validate_blob_chunks_response(good, "logs", 7, std::nullopt, 0, false); });
+    rejected([&] { detail::validate_blob_chunks_response(good, "logs", 7, std::nullopt, 1025, false); });
+    using Mutation = std::function<void(wire::ListBlobChunksResponse&)>;
+    for (const auto& mutate : std::vector<Mutation>{
+             [](auto& r) { r.clear_blob(); }, [](auto& r) { r.set_applied_lsn(0); },
+             [](auto& r) { r.set_leader(false); },
+             [](auto& r) { r.mutable_blob()->set_chunk_count(1); },
+             [](auto& r) { r.set_chunk_ids(1, "bad-id"); },
+             [](auto& r) { r.set_chunk_ids(1, route(10000010, 8).chunk_id()); },
+             [](auto& r) { r.set_chunk_ids(1, route(10000010, 7, 4).chunk_id()); },
+             [](auto& r) { r.mutable_chunk_ids()->SwapElements(0, 1); },
+             [](auto& r) { r.set_chunk_ids(1, r.chunk_ids(0)); },
+             [](auto& r) { r.set_chunk_ids(0, route(9).chunk_id()); },
+             [](auto& r) { r.set_chunk_ids(1, route(20000011).chunk_id()); },
+             [](auto& r) { r.clear_chunk_ids(); },
+             [](auto& r) { r.add_chunk_ids(route(20000010).chunk_id()); },
+             [](auto& r) { r.clear_next_after_cursor(); },
+             [](auto& r) { r.set_next_after_cursor(10); },
+             [](auto& r) { r.set_next_after_cursor(UINT64_MAX); }}) {
+        auto broken = good; mutate(broken);
+        rejected([&] { detail::validate_blob_chunks_response(broken, "logs", 7, std::nullopt, 2, false); });
+    }
+    auto stale = good; stale.set_leader(false);
+    detail::validate_blob_chunks_response(stale, "logs", 7, std::nullopt, 2, true);
+    rejected([&] { detail::validate_blob_chunks_response(next, "logs", 7, 20000010, 2, false); });
+}
+
+void persisted_chunk_empty_and_exhausted_pages() {
+    wire::ListBlobChunksResponse empty;
+    *empty.mutable_blob() = persisted_blob(); empty.set_applied_lsn(1); empty.set_leader(true);
+    empty.mutable_blob()->set_chunk_count(0); empty.mutable_blob()->set_next_cursor(10);
+    detail::validate_blob_chunks_response(empty, "logs", 7, std::nullopt, 1024, false);
+    empty.set_next_after_cursor(10);
+    rejected([&] { detail::validate_blob_chunks_response(empty, "logs", 7, std::nullopt, 1024, false); });
+    auto exhausted = persisted_page(); exhausted.clear_chunk_ids(); exhausted.clear_next_after_cursor();
+    exhausted.mutable_blob()->set_chunk_count(2); exhausted.mutable_blob()->clear_next_cursor();
+    exhausted.add_chunk_ids(route(UINT64_MAX).chunk_id());
+    detail::validate_blob_chunks_response(exhausted, "logs", 7, 10, 2, false);
+    exhausted.set_next_after_cursor(UINT64_MAX);
+    rejected([&] { detail::validate_blob_chunks_response(exhausted, "logs", 7, 10, 2, false); });
+}
+
 void locate_validation() {
     wire::LocateChunkResponse response;
     const auto good = route();
@@ -147,5 +271,10 @@ void locate_validation() {
 int main() {
     return unit::run({{"route_validation", route_validation}, {"blob_boundaries", blob_boundaries},
         {"mixed_blob_spaces", mixed_blob_spaces}, {"batch_progression", batch_progression}, {"cursor_exhaustion", cursor_exhaustion},
-        {"mixed_chunk_spaces", mixed_chunk_spaces}, {"mixed_chunk_specs", mixed_chunk_specs}, {"locate_validation", locate_validation}});
+        {"mixed_chunk_spaces", mixed_chunk_spaces}, {"mixed_chunk_specs", mixed_chunk_specs},
+        {"created_blob_validation", created_blob_validation},
+        {"persisted_blob_response_validation", persisted_blob_response_validation},
+        {"persisted_chunk_pagination_validation", persisted_chunk_pagination_validation},
+        {"persisted_chunk_empty_and_exhausted_pages", persisted_chunk_empty_and_exhausted_pages},
+        {"locate_validation", locate_validation}});
 }

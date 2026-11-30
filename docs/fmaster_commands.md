@@ -104,13 +104,35 @@ Space 使用独立的目录版本号，与节点配置版本分开。下列命�
 | `spaces` / `space NAME` | 列出 Space 或查询规格与绑定数量 |
 | `space-create NAME REPLICAS CHUNK_BYTES` | 创建不可变规格并自动绑定 200 个空闲全局 PG；放置参数为 `--placement=single-dc\|balanced-dc\|distinct-dc`、`--min-datacenters=N`、`--datacenters=DC1,DC2` |
 | `pg-bind NAME START COUNT` | 原子绑定指定全局 PG 区间，拒绝其他 Space 已占用的 PG |
-| `pg-unbind NAME START COUNT` | 释放尚未分配 Blob 的 Space 的指定绑定 |
+| `pg-unbind NAME START COUNT` | 旧模式可释放尚未分配 Blob 的 Space 的绑定；FHA 模式暂时全部禁止 |
 | `pg-pool [START=0 [LIMIT=100]]` | 查看全局 PG 所属 Space、空闲状态与总量 |
 | `pgs NAME [START=0 [LIMIT=100]]` | 按全局编号分页查看该 Space 绑定的 PG，最多 1,000 条，可加 `--include-inactive` |
 | `pg NAME PG_ID` | 查看一个 PG，未绑定时也可查询 |
-| `blob-allocate NAME [COUNT=1]` | 分配全局唯一的 48 位 Blob 序号及分散起点 `start_cursor`，最多 1,024 个 |
-| `allocate NAME SEQ_ID [CURSOR=auto [COUNT=1]]` | 省略游标或用 `auto` 自动分散起点；显式 uint64 游标用于重试和续分配，最多 1,024 个，返回 `next_cursor` |
-| `locate NAME CHUNK_ID` | 查询 ID 的副本路由 |
+| `blob-create SPACE [CHUNK_COUNT=1] [--shard=N] [--request-id=TOKEN]` | 一次申请 Blob 和首批 Chunk ID/路由，数量为 1..1024；FHA 中原子记录 Blob 与准确 ID，不创建 FServer 文件 |
+| `blob-allocate NAME [COUNT=1] [--shard=N] [--request-id=TOKEN]` | 只申请 48 位 Blob 序号及起点，最多 1024 个；FHA 中保存 Chunk 数为 0 的 Blob |
+| `blob-get SPACE SEQ_ID [--stale]` | FHA：查询 Blob 身份、Space 规格、分片、创建时间、Chunk 数、游标及 Blob revision |
+| `blob-chunks SPACE SEQ_ID [--after=N] [--limit=N] [--stale]` | FHA：按 hash(index) 顺序列出准确 Chunk ID，默认 100 个、最多 1024 个 |
+| `allocate NAME SEQ_ID [CURSOR=auto [COUNT=1]] [--request-id=TOKEN]` | 最多分配 1024 个 Chunk；FHA 的 `auto` 继续已保存的 next_cursor，旧模式 `auto` 选择首批起点 |
+| `locate NAME CHUNK_ID` | 查询当前副本路由；FHA 中要求 ID 已登记在对应 Blob 清单 |
+
+`--shard` 和 `--request-id` 的分配语义要求 FHA Blob 目录。显式 shard 将创建请求固定到该分片；未指定 shard 但有 request_id 时，由固定 hash 选择分片。两者均省略时选择本 FMaster 上的一个 leader。已有 seq_id 的请求直接按 Blob 分桶。CLI/SDK 不自动重定向或重试；应连接目标分片当前 leader 所在的 FMaster。
+
+同一 shard 内，完全相同请求使用同一 request_id 重试返回原分配结果；不同操作或参数重用该 ID 会冲突。TOKEN 最长 128 字节，只允许字母、数字和 `_.:-`，重试应保留原字段设置。未指定 request_id 时，超时不表示没有分配，直接重试可能发放新 Blob 或新一批 Chunk。
+
+FHA 的显式 CURSOR 必须是已保存的 next_cursor，或原分配批次的起点。重试原起点时 COUNT 必须相同，PG 扩展后仍返回原准确 ID；其他游标返回冲突。`blob-chunks --after` 是排他的 hash(index) 游标，与分配命令的包含式起点不同；下一页使用回复中的 `next_after_cursor`，没有该字段表示本次查询没有更多记录。
+
+```sh
+./build/fmaster_cli "$master" blob-create logs 10 --shard=1 --request-id=upload-001
+./build/fmaster_cli "$master" blob-get logs SEQ_ID
+./build/fmaster_cli "$master" blob-chunks logs SEQ_ID --limit=100
+./build/fmaster_cli "$master" blob-chunks logs SEQ_ID --after=NEXT_AFTER_CURSOR --limit=100
+./build/fmaster_cli "$master" allocate logs SEQ_ID auto 10 --request-id=upload-001-next
+./build/fmaster_cli 127.0.0.1:8091 blob-get logs SEQ_ID --stale
+```
+
+`blob-get`、`blob-chunks` 默认要求 leader 先写入一次多数派日志心跳作为读取屏障；`locate` 在 FHA 中也执行屏障。`--stale` 只用于两个 Blob 查询，允许 follower 返回已应用的本地状态，回复包含 `applied_lsn` 和本地 `leader` 标记。分页各页独立读取，不保证跨页快照；刚启动尚未恢复的 FSM 不返回空目录冒充查询成功。未启用 FHA 时两个新查询返回错误，原分配行为保持不变。
+
+Blob 的 `chunk_count` 和清单只表示已分配 ID，不能确认 FServer 文件存在。Blob revision 是该 Blob 的更新版本，Space/PG 管理命令仍使用独立的本地配置 revision。启用 FHA 后，所有主备仍须预先保持 Space ID、名称、规格和 PG/拓扑配置一致；这些配置尚未复制。
 
 FServer 的机房通过 `server-set ID ENDPOINT [enabled|disabled] --datacenter=NAME` 登记。已有放置引用的节点不能直接删除或改写地址、机房，启用/禁用仍可操作。完整策略和持久化语义见 [Space 与 PG](spaces.md)。
 

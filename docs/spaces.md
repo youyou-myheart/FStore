@@ -51,11 +51,11 @@ master=127.0.0.1:8090
 `pg-bind NAME START COUNT` 采用半开区间 `[START, START + COUNT)`。已经绑定到同一 Space 的部分保持原样，新空闲部分获得副本映射；只要区间内有任何 PG 属于其他 Space，就整批失败。相同绑定重复执行为无操作，不增加版本。
 
 ```sh
-# 尚未发放 Blob 序号的 Space 可释放不需要的 PG。
+# 未启用 FHA 时，尚未发放 Blob 序号的 Space 可释放不需要的 PG。
 ./build/fmaster_cli "$master" pg-unbind unused 200 100
 ```
 
-`pg-unbind` 支持裁剪或拆分区间。Space 一旦领取过 Blob 序号段，就可能已有数据，本版禁止解绑其 PG；有数据时的解除绑定、转移归属和副本迁移需要后续迁移协议。这个检查与 Blob 序号分配在同一事务锁内执行，避免解绑和分配并发造成路由失效。
+未启用 FHA 时，`pg-unbind` 支持裁剪或拆分区间；Space 一旦领取过 Blob 序号段，就禁止解绑其 PG，检查与序号分配在同一事务锁内执行。启用 FHA Blob 目录后，当前禁止所有 `pg-unbind`，因为本地 Store 不能独立判断各 shard 的已分配 Chunk。解除绑定、转移归属和副本迁移需要后续协调协议。
 
 `space-expand` 已被显式 `pg-bind/pg-unbind` 取代。PG 总数始终保持全局 1,000 万，绑定变化不会修改哈希模数，也不会重新映射已有 Chunk。
 
@@ -90,19 +90,29 @@ Space 规格创建后固定，包含 `replicas`（1..16）、`chunk_size`（1..I
 ## Blob 序号与高效索引分配
 
 ```sh
-./build/fmaster_cli "$master" blob-allocate logs 1
-# 使用返回的 seq_id 与 start_cursor，保存它们以便重试。
-./build/fmaster_cli "$master" allocate logs SEQ_ID START_CURSOR 100
-# 也可按当前绑定自动选择起点。
-./build/fmaster_cli "$master" allocate logs SEQ_ID auto 100
+./build/fmaster_cli "$master" blob-create logs 100
+# 保存返回的 blob、chunks 和 next_cursor；后续在同一 Blob 下继续分配。
+./build/fmaster_cli "$master" allocate logs SEQ_ID NEXT_CURSOR 100
 ./build/fmaster_cli "$master" locate logs CHUNK_ID
 ```
 
-`blob-allocate` 返回全局唯一的 48 位 Blob 序号、Space ID 和首批分配的 `start_cursor`。FMaster 以每段至多 4,096 个序号持久化预留，并记录预留段所属 Space。持久化完成后才返回序号；重启跳过未使用的预留序号，避免重复发放。达到 48 位上限时明确失败，不发生回绕。
+`CreateBlob` 请求包含 `space`（已创建的 Space 名称）和 `preallocate_chunks`（首批 Chunk 数量，1..1024，省略时为 1，显式 0 非法）。一次 RPC 返回 Blob、指定数量的 Chunk ID/副本路由，以及 `next_cursor`。这些 Chunk 采用 Space 的大小、副本数和放置策略；接口只分配 ID 和路由，实际文件由 SDK 后续调用 `SpaceChunk::create()` 创建。
+
+启用 `--fha-config` 且使用默认 `kv_fsm: true` 时，Blob 分配通过所属 shard 的 FHA leader 提交。一次 Batch Set 原子保存该 shard 的 seq_id 游标、Blob 元数据、准确的逐 Chunk ID、分配批次和可选的重试记录。Blob 元数据包含 `space_id`、`space_name`、`spec`、`shard_id`、`created_unix_ms`、`start_cursor`、`next_cursor`、`chunk_count` 和独立 `revision`。日志达到 3/5 持久化并 apply 后才返回成功，follower 追尾应用；重启或换主通过 checkpoint 和日志重建相同目录。
+
+FHA 使用固定的 `hash_chunk_index(seq_id) % bucket_count` 将 Blob 分配给 shard。各 shard 持久保存自己的递增候选游标，只发放落入本 shard 独占桶的序号，因而在 48 位全局空间中互不重复；seq_id 可以跳号，不额外占用 shard 位。布局标识随数据持久化，不能直接修改桶归属来迁移已有 Blob。达到 48 位上限时明确失败。
+
+`CreateBlob` 和 `AllocateBlobs` 可以用 `shard_id` 指定分片。省略 shard、提供 `request_id` 时，按 request_id 的固定 FNV-1a 64 位值再经 `hash_chunk_index` 选桶；两者都省略时选择当前 FMaster 上的一个本地 leader。续分配和查询直接由 seq_id 路由。SDK 不自动发现主节点、重定向或重试，调用方须连接相应 shard 的 leader。
+
+三个分配接口均支持可选 `request_id`：同一 shard 内，完全相同请求重试返回原结果，ID 被不同操作或参数复用则冲突。重试保持原请求字段设置，包括可选字段是否显式指定。ID 最长 128 字节，只允许字母、数字及 `_.:-`。去重结果与分配一起提交，换主后仍保留；创建未传 ID 时，结果不确定的重试仍可能创建新 Blob。
+
+`blob-allocate NAME [COUNT]` / `AllocateBlobs` 保留为只申请 Blob 序号的接口。在 FHA 模式下，它会记录 `chunk_count=0` 的 Blob，`next_cursor` 为首次分配起点；后续使用 `AllocateChunks`。新建且需要首批 Chunk 时使用 `CreateBlob`。两个接口单次最多 1024 个 Blob 或首批 Chunk。
+
+未启用 FHA 时，保留原本地分配行为：整批路由检查通过后才提交序号预留，以至多 4096 个序号为一段持久化，重启跳过未使用的预留序号。没有逐 Blob/Chunk 清单、持久化续分配游标或 request_id 去重；不能依赖新字段获得 FHA 语义。两种模式都不会在路由预规划失败时返回部分批次。
 
 默认起点用 `hash(seq_id) % bound_pgs` 选中已绑定 PG 的一个序号，再转换为实际全局 PG 编号。这样只有一个 Chunk 的小 Blob 也会分散到所有绑定 PG，非连续区间不会集中到区间起点。这个步骤只选择 index；Chunk ID 的路由公式仍然是 `hash(index) % 10,000,000`。
 
-省略 CURSOR 或指定 `auto` 时，按当前绑定重新计算起点；显式传入 `0` 仍表示从哈希空间零开始。需要跨绑定变更保持首个 Chunk 稳定时，传入并保存 `blob-allocate` 返回的 `start_cursor`。续分配必须使用上一批返回的 `next_cursor`。
+FHA 模式下，`allocate` 省略 CURSOR 或使用 `auto` 时从已持久化的 `next_cursor` 继续；同一 Blob 的请求在 shard 线程串行分配。显式游标必须等于当前 next_cursor，或者是以前成功批次的起点；后一种情况要求数量与原批一致，并返回原 ID。任意跳转、不同批大小重用旧游标会冲突。未启用 FHA 时，省略游标仍按当前绑定重新计算首批起点，续分配必须显式传入上一批 next_cursor。
 
 `allocate NAME SEQ_ID CURSOR COUNT` 使用 **hash(index) 空间中的 uint64 游标**，并不把游标当成 index：
 
@@ -113,9 +123,27 @@ Space 规格创建后固定，包含 `replicas`（1..16）、`chunk_size`（1..I
 
 这避免了只绑定 200 个 PG 时平均约五万次试算才能找到一个合法 index。分配成本取决于请求数量和绑定区间数，无需扫描一千万个 PG。单次最多 1,024 个 Chunk。同一批内重复访问同一 PG 时，只计算和检查一次副本路由。
 
-index 本身不保证递增。调用方保存 Blob 序号、返回的完整 ID 和 `next_cursor`，业务块顺序由业务记录关联。同一 Blob 的并发调用需要分配互不重叠的游标区间。追加 PG 绑定后游标仍单调前进，因此后续分配不会重复先前的 index。没有 `next_cursor` 表示已经耗尽 uint64 哈希空间；不足以满足请求数量时整批失败。
+index 本身不保证递增。调用方保存 Blob 序号、返回的完整 ID 和 `next_cursor`，业务块顺序由业务记录关联。FHA 自动续分配使用目录中的单调游标；旧模式的并发调用则需要调用方安排互不重叠的游标区间。追加 PG 绑定后，继续使用已有 next_cursor 不会重复先前 index。没有 `next_cursor` 表示耗尽 uint64 哈希空间；不足以满足请求数量时整批失败。
 
-相同序号、游标和绑定集合可以重复规划同一批索引，但绑定集合改变后结果可能不同。实际创建或写入重试应使用已保存的完整 Chunk ID。FMaster 不保存逐 Blob/Chunk 的存在性记录，路由查询成功不代表文件已创建，文件存在性由 FServer 判断。
+FHA 保存准确 ID，因此即使 PG 绑定增加，按旧批次游标和原数量重试，返回的 ID 仍保持一致，副本路由按当前本地配置刷新。未启用 FHA 时，同一游标只在绑定集合相同时保证重复规划结果一致。实际创建或写入重试应使用已保存的完整 Chunk ID。
+
+## 查询 Blob 和 Chunk 清单
+
+下列查询要求 FHA Blob 目录；旧模式返回不支持该目录的错误。默认读取在 leader 上执行一次多数派心跳屏障，再返回已应用状态。`--stale` 允许读取 follower 本地结果，可能落后，并返回 `applied_lsn`；尚未恢复完成或 apply 失败的 FSM 不提供读取。
+
+```sh
+./build/fmaster_cli "$master" blob-create logs 100 --shard=1 --request-id=upload-001
+./build/fmaster_cli "$master" blob-get logs SEQ_ID
+./build/fmaster_cli "$master" blob-chunks logs SEQ_ID --limit=100
+# 把上一页的 next_after_cursor 用作下一页的排他游标。
+./build/fmaster_cli "$master" blob-chunks logs SEQ_ID --after=NEXT_AFTER_CURSOR --limit=100
+./build/fmaster_cli 127.0.0.1:8091 blob-get logs SEQ_ID --stale
+./build/fmaster_cli "$master" allocate logs SEQ_ID auto 10 --request-id=upload-001-next
+```
+
+`GetBlob` 返回已保存的 Blob、`applied_lsn` 和本地 `leader` 状态。`ListBlobChunks` 按 `hash(index)` 递增返回完整 ID，默认每页 100 个、最多 1024 个；`after_cursor` 是排他的哈希空间游标，不是 Chunk index。只有还有后续结果时返回 `next_after_cursor`，每页分别建立读取点，不固定多页快照。
+
+FHA 的 `LocateChunk` 要求完整 ID 已登记在对应 Blob 清单中，再根据 Space/PG 返回当前路由；不能只拼出合法格式的 ID 就认为它已分配。目录记录的是**已分配 ID**，`blob-get`、`blob-chunks` 或 `locate` 成功都不代表 FServer 文件已创建，文件存在性仍由 FServer 判断。
 
 ## C++ SDK
 
@@ -123,22 +151,28 @@ index 本身不保证递增。调用方保存 Blob 序号、返回的完整 ID �
 #include "space_client.hpp"
 
 chunkstore::SpaceClient client("127.0.0.1:8090", "logs");
-auto blob = client.allocate_blob();
-auto batch = client.allocate_chunks(blob.seq_id(), blob.start_cursor(), 2);
-auto& chunk = batch.chunks.front();
+auto blob = client.create_blob(2, "upload-001", 1); // FHA：指定 shard 1 和稳定重试 ID。
+auto& chunk = blob.chunks.front();
 // 持久保存 Blob 序号、start_cursor、完整 Chunk ID 与 next_cursor。
 chunk.create();
 chunk.append(0, std::string_view("hello"), 1000);
 chunk.freeze(5);
 
-if (batch.next_cursor) {
-    auto next = client.allocate_chunks(blob.seq_id(), *batch.next_cursor, 2);
+if (blob.next_cursor) {
+    auto next = client.allocate_chunks(blob.seq_id, *blob.next_cursor, 2, "upload-001-next");
+}
+auto metadata = client.get_blob(blob.seq_id); // 默认 leader 读取屏障。
+auto page = client.list_blob_chunks(blob.seq_id, std::nullopt, 100);
+if (page.has_next_after_cursor()) {
+    auto next_page = client.list_blob_chunks(blob.seq_id, page.next_after_cursor(), 100);
 }
 auto reopened = client.open_chunk(chunk.id());
 auto bytes = reopened.read(0, 5);
 ```
 
-句柄持有可复用的副本客户端，后续追加、读取、冻结直接访问 FServer。`allocate_chunk()` 和 `allocate_chunks(count)` 是分配新 Blob 并获取首批 Chunk 的便捷接口，自动使用返回的分散起点。`allocate_chunks(seq_id, count)` 按当前绑定自动选择首批起点；三参数版本指定明确的游标。
+`create_blob(count, request_id, shard_id)` 返回 `CreatedBlob { seq_id, space_id, start_cursor, chunks, next_cursor }`，后两个参数可省略，Space 来自 `SpaceClient` 构造参数。`allocate_blob/allocate_blobs` 也接受可选 request_id 和 shard_id；两个 `allocate_chunks` 续分配重载都接受可选 request_id。需要完整 Blob 元数据时用 `get_blob(seq_id, allow_stale=false)`；`list_blob_chunks(seq_id, after_cursor, limit, allow_stale=false)` 返回分页回复。底层 `master::Client` 同时提供对应 Protobuf 请求/回复包装。
+
+句柄持有可复用的副本客户端，后续追加、读取、冻结直接访问 FServer。`allocate_chunk()` 和 `allocate_chunks(count)` 调用 `CreateBlob` 并只返回句柄。`allocate_chunks(seq_id, count)` 在 FHA 模式中继续持久化游标，在旧模式中选择首批起点；含 start_cursor 的版本使用明确游标。SDK 不自动重试写请求，结果不确定时由调用方用相同 request_id 和相同参数重试。
 
 每个 `SpaceClient` 按有序副本地址列表缓存最多 256 套 `ReplicatedChunkClient`，不同 Chunk 和 PG 可以复用相同的客户端。缓存按插入顺序淘汰，不改变读请求优先访问的副本顺序。缓存锁只用于创建句柄和查看统计；句柄的 create/append/read/freeze 不访问缓存，也不获取这把锁。并发未命中允许重复构造，但缓存只保留一份。活跃句柄持有共享引用，在缓存淘汰或 `SpaceClient` 销毁后仍可继续使用。
 
@@ -148,7 +182,13 @@ SDK 会先校验整批回复的 ID、游标、Space ID 与规格一致性，再�
 
 ## 持久化、兼容性和验证
 
-`spaces.pb` 的 `FSPACE04` 格式保存 Space 规格、全局 PG 独占绑定、候选节点集合、Blob 序号预留段，以及 PG 恢复状态和路由覆盖，带 CRC32C 校验，采用临时文件写入、文件 fsync、rename、目录 fsync。现有 `FSPACE03` 快照校验通过后自动升级，旧 FMaster 会拒绝新格式，避免忽略恢复后的路由。`topology.pb` 继续保存节点与盘，备份应同时保留两者。元数据持久化失败后拒绝后续服务，损坏快照拒绝启动。
+本地 `spaces.pb` 保存 Space 规格、全局 PG 独占绑定、候选集合、PG 恢复状态和路由覆盖；旧分配模式使用 `FSPACE04` 并保存 Blob 序号预留段。启用 FHA Blob 目录后写为 `FSPACE05`，持久化 `fha_blob_catalog` 所有权标记，后续即使不带 FHA 参数启动也不能回退旧分配器重复发号。格式带 CRC32C 校验，使用临时文件写入、文件 fsync、rename、目录 fsync；旧程序拒绝新格式。损坏快照拒绝启动，持久化失败后拒绝继续服务。
+
+已有 `reserved_blob_sequence > 0` 的旧目录不能直接启用 FHA，必须先完成显式迁移，因为预留段不能重建准确的 Blob/Chunk 历史。本版没有该迁移工具。FHA 目录中的序号游标、Blob、Chunk ID 和重试记录保存在五副本 meta space 的日志/checkpoint 中，不能仅备份 FMaster 的本地文件就认为已备份这些数据。
+
+Space/PG/拓扑尚未通过 FHA 复制；所有主备必须配置相同的 Space ID、名称、规格，以及兼容的 PG 绑定和节点路由。Blob 保存的 Space 身份/规格与本地不一致时，续分配和定位拒绝服务。`topology.pb` 继续保存节点与盘，本地备份要同时保留它与 `spaces.pb`。当前 FHA 模式还禁止全部 PG 解绑。分片布局变更和配置复制的边界见 [FHA 说明](fha.md)。
+
+FSM 的 Batch Set 最多 4096 个不同 key，整个命令受 metadata Chunk 容量限制。日志可滚动，但 checkpoint 当前必须装入单个最大 8 MiB 的 Chunk，编码也占空间；逐 Chunk 清单和去重记录持续增长，尚无多 Chunk checkpoint 或记录回收，不能把它作为无界 Blob 目录使用。
 
 Space 目录有独立 revision。创建、绑定、解绑支持末尾 `--expected-revision=N`，从 `spaces/space/pg-pool` 查询该版本。序号段预留不改变配置版本。
 
@@ -166,7 +206,7 @@ cmake --build build --target space_bench -j
 
 `space_bench` 使用真实 bRPC 请求申请 Blob 序号、规划 Chunk 路由并构造 SDK 句柄，输出每秒 Blob/路由数、每 Blob 的 P50/P99 延迟、PG 分布与客户端缓存统计。它会消耗 Blob 序号，不创建或写入 Chunk 文件，因此结果是分配链路性能，不能用作磁盘写入吞吐。已有数据路径测试和 `chunk_bench` 继续覆盖存储 I/O。
 
-本轮本机对比（2026-11-27）：Release 构建，loopback bRPC，1 个 FMaster、3 个 FServer、3 副本、200 个绑定 PG，串行客户端。每种配置运行 3 次，表中速率与延迟取三次的中位数；短时测量仅用于观察分配路径变化。
+历史本机对比（2026-11-27，合并 CreateBlob 接口之前的两阶段申请版本，未使用 FHA）：Release 构建，loopback bRPC，1 个 FMaster、3 个 FServer、3 副本、200 个绑定 PG，串行客户端。每种配置运行 3 次，表中速率与延迟取三次的中位数；短时测量仅用于观察当时的分配路径变化。该数据不代表当前 FHA 多数派日志和 Blob 目录的性能，本次没有据此宣称吞吐提升。
 
 | 工作负载 | 修改前 | 修改后 |
 |---|---:|---:|

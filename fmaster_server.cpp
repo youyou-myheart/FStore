@@ -1,6 +1,7 @@
 #include "fmaster_store.hpp"
 #include "fmaster_monitor.hpp"
 #include "fmaster_recovery.hpp"
+#include "fha_control.hpp"
 
 #include <brpc/closure_guard.h>
 #include <brpc/server.h>
@@ -33,7 +34,8 @@ void complete(google::protobuf::Closure* done, Response* response, Operation ope
 
 class Service final : public wire::FMasterService {
 public:
-    Service(master::Store& store, master::Monitor& monitor) : store_(store), monitor_(monitor) {}
+    Service(master::Store& store, master::Monitor& monitor, chunkstore::fha::ControlService* fha)
+        : store_(store), monitor_(monitor), fha_(fha) {}
 
     void List(google::protobuf::RpcController*, const wire::ListRequest* request,
               wire::ListResponse* response, google::protobuf::Closure* done) override {
@@ -132,27 +134,62 @@ public:
 
     void AllocateBlobs(google::protobuf::RpcController*, const wire::AllocateBlobsRequest* request,
                        wire::AllocateBlobsResponse* response, google::protobuf::Closure* done) override {
-        complete(done, response, [&] { store_.allocate_blobs(*request, *response); });
+        complete(done, response, [&] {
+            if (fha_) fha_->allocate_blobs(*request, *response);
+            else store_.allocate_blobs(*request, *response);
+        });
+    }
+
+    void CreateBlob(google::protobuf::RpcController*, const wire::CreateBlobRequest* request,
+                    wire::CreateBlobResponse* response, google::protobuf::Closure* done) override {
+        complete(done, response, [&] {
+            if (fha_) fha_->create_blob(*request, *response);
+            else store_.create_blob(*request, *response);
+        });
     }
 
     void AllocateChunks(google::protobuf::RpcController*, const wire::AllocateChunksRequest* request,
                     wire::AllocateChunksResponse* response, google::protobuf::Closure* done) override {
-        complete(done, response, [&] { store_.allocate_chunks(*request, *response); });
+        complete(done, response, [&] {
+            if (fha_) fha_->allocate_chunks(*request, *response);
+            else store_.allocate_chunks(*request, *response);
+        });
     }
 
     void LocateChunk(google::protobuf::RpcController*, const wire::LocateChunkRequest* request,
                     wire::LocateChunkResponse* response, google::protobuf::Closure* done) override {
-        complete(done, response, [&] { store_.locate_chunk(*request, *response); });
+        complete(done, response, [&] {
+            if (fha_) fha_->locate_chunk(*request, *response);
+            else store_.locate_chunk(*request, *response);
+        });
+    }
+
+    void GetBlob(google::protobuf::RpcController*, const wire::GetBlobRequest* request,
+                 wire::GetBlobResponse* response, google::protobuf::Closure* done) override {
+        complete(done, response, [&] {
+            if (!fha_) throw master::Error(wire::CONFLICT, "GetBlob requires the FHA Blob catalog");
+            fha_->get_blob(*request, *response);
+        });
+    }
+
+    void ListBlobChunks(google::protobuf::RpcController*, const wire::ListBlobChunksRequest* request,
+                        wire::ListBlobChunksResponse* response, google::protobuf::Closure* done) override {
+        complete(done, response, [&] {
+            if (!fha_) throw master::Error(wire::CONFLICT, "ListBlobChunks requires the FHA Blob catalog");
+            fha_->list_blob_chunks(*request, *response);
+        });
     }
 
 private:
     master::Store& store_;
     master::Monitor& monitor_;
+    chunkstore::fha::ControlService* fha_;
 };
 
 struct Options {
     std::filesystem::path directory;
     std::filesystem::path config;
+    std::filesystem::path fha_config;
     std::string endpoint = "127.0.0.1:8090";
     std::chrono::milliseconds timeout{10000};
     std::chrono::milliseconds interval{2000};
@@ -183,6 +220,7 @@ Options parse(int argc, char** argv) {
         if (!seen.insert(name).second) throw std::invalid_argument("duplicate option " + std::string(name));
         if (name == "--data-dir") options.directory = value;
         else if (name == "--config") options.config = value;
+        else if (name == "--fha-config") options.fha_config = value;
         else if (name == "--listen") options.endpoint = value;
         else if (name == "--heartbeat-timeout-ms") options.timeout = duration(value);
         else if (name == "--heartbeat-interval-ms") options.interval = duration(value);
@@ -206,9 +244,12 @@ int main(int argc, char** argv) {
         master::Store store(config.directory, config.config, config.timeout, config.interval);
         master::Monitor monitor(store, config.interval, config.probe_timeout);
         master::RecoveryMonitor recovery(store, config.recovery_grace, config.recovery_interval, config.recovery_timeout);
-        Service service(store, monitor);
+        std::unique_ptr<chunkstore::fha::ControlService> fha;
+        if (!config.fha_config.empty()) fha = std::make_unique<chunkstore::fha::ControlService>(config.fha_config, &store);
+        Service service(store, monitor, fha.get());
         brpc::Server server;
         if (server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) return EXIT_FAILURE;
+        if (fha && server.AddService(fha.get(), brpc::SERVER_DOESNT_OWN_SERVICE) != 0) return EXIT_FAILURE;
         brpc::ServerOptions options;
         options.has_builtin_services = false;
         options.enabled_protocols = "baidu_std";
@@ -217,7 +258,7 @@ int main(int argc, char** argv) {
         server.RunUntilAskedToQuit();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n'
-                  << "usage: fmaster --data-dir=DIR [--listen=HOST:PORT] [--config=FILE]"
+                  << "usage: fmaster --data-dir=DIR [--listen=HOST:PORT] [--config=FILE] [--fha-config=FILE]"
                      " [--heartbeat-timeout-ms=10000] [--heartbeat-interval-ms=2000] [--probe-timeout-ms=1000] [--recovery-grace-ms=600000] [--recovery-interval-ms=1000] [--recovery-rpc-timeout-ms=300000]\n";
         return EXIT_FAILURE;
     }

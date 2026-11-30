@@ -1,0 +1,45 @@
+syntax = "proto3";
+package fstore.fha.v1;
+option cc_generic_services = true;
+
+enum Code {
+  OK = 0;
+  INVALID_ARGUMENT = 1;
+  CONFLICT = 2;
+  UNAVAILABLE = 3;
+  CORRUPT = 4;
+  NOT_FOUND = 5;
+}
+message Status { Code code = 1; string message = 2; }
+message CreateRequest { string space = 1; string chunk_id = 2; uint64 capacity = 3; }
+message CreateResponse { Status status = 1; }
+message ReadRequest {
+  string space = 1;
+  string chunk_id = 2;
+  // Return metadata only; data must be empty in this mode.
+  bool head_only = 3;
+}
+message ReadResponse {
+  Status status = 1;
+  uint64 capacity = 2;
+  bool sealed = 3;
+  bytes data = 4;
+  // Presence distinguishes head-aware replicas from older responders.
+  optional uint64 logical_length = 5;
+}
+message WriteRequest {
+  string space = 1;
+  string chunk_id = 2;
+  uint64 offset = 3;
+  uint64 length = 4;
+  bytes data = 5;
+  bool seal = 6;
+}
+message WriteResponse { Status status = 1; }
+
+// Prepare/Accept are FHA logic, encoded into opaque Write records.
+service MetaChunkService {
+  rpc Create(CreateRequest) returns (CreateResponse);
+  rpc Read(ReadRequest) returns (ReadResponse);
+  rpc Write(WriteRequest) returns (WriteResponse);
+}

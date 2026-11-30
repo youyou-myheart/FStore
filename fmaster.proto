@@ -195,6 +195,9 @@ service FMasterService {
   rpc ListPGs(ListPGsRequest) returns (ListPGsResponse);
   rpc AllocateChunks(AllocateChunksRequest) returns (AllocateChunksResponse);
   rpc AllocateBlobs(AllocateBlobsRequest) returns (AllocateBlobsResponse);
+  rpc CreateBlob(CreateBlobRequest) returns (CreateBlobResponse);
+  rpc GetBlob(GetBlobRequest) returns (GetBlobResponse);
+  rpc ListBlobChunks(ListBlobChunksRequest) returns (ListBlobChunksResponse);
   rpc LocateChunk(LocateChunkRequest) returns (LocateChunkResponse);
 }
 
@@ -289,9 +292,12 @@ message AllocateChunksRequest {
   string name = 1;
   uint32 count = 2; // Default 1, maximum 1,024.
   uint64 seq_id = 3; // Required: a Blob sequence allocated in this Space.
-  // Inclusive lower bound in hash(index) space; not an index. When omitted,
-  // choose a deterministic start distributed across this Space's bound PGs.
+  // Inclusive lower bound in hash(index) space; not an index. FHA mode defaults
+  // to the Blob's persisted next_cursor; an explicit cursor must be that next
+  // cursor or identify a previously allocated batch for an exact retry.
+  // Legacy mode chooses a deterministic initial start when omitted.
   optional uint64 start_cursor = 4;
+  string request_id = 5; // Optional stable retry identity in FHA mode.
 }
 message AllocateChunksResponse {
   Status status = 1;
@@ -304,9 +310,64 @@ message Blob {
   uint32 space_id = 2;
   // Retain with seq_id for a stable first allocation across new PG bindings.
   uint64 start_cursor = 3;
+  string space_name = 4;
+  uint64 chunk_count = 5; // Allocated IDs, not files confirmed created on FServers.
+  optional uint64 next_cursor = 6;
+  uint64 revision = 7;
+  uint32 shard_id = 8;
+  uint64 created_unix_ms = 9;
+  SpaceSpec spec = 10;
 }
-message AllocateBlobsRequest { string name = 1; uint32 count = 2; }
+message AllocateBlobsRequest {
+  string name = 1;
+  uint32 count = 2;
+  optional uint32 shard_id = 3;
+  string request_id = 4;
+}
 message AllocateBlobsResponse { Status status = 1; uint64 revision = 2; repeated Blob blobs = 3; }
+// Allocate one Blob and its initial Chunk IDs/routes in one master request.
+// This does not create files on FServers. FHA mode persists the allocated IDs.
+message CreateBlobRequest {
+  string space = 1;
+  optional uint32 preallocate_chunks = 2; // Default 1; explicit values must be 1..1024.
+  optional uint32 shard_id = 3;
+  string request_id = 4;
+}
+message CreateBlobResponse {
+  Status status = 1;
+  uint64 revision = 2;
+  Blob blob = 3;
+  repeated ChunkRoute chunks = 4;
+  optional uint64 next_cursor = 5;
+}
+// Blob metadata queries require FHA mode. Without allow_stale, the serving
+// primary must establish current leadership before returning its applied state.
+message GetBlobRequest {
+  uint64 seq_id = 1;
+  string space = 2;
+  bool allow_stale = 3;
+}
+message GetBlobResponse {
+  Status status = 1;
+  Blob blob = 2;
+  uint64 applied_lsn = 3;
+  bool leader = 4;
+}
+message ListBlobChunksRequest {
+  uint64 seq_id = 1;
+  string space = 2;
+  optional uint64 after_cursor = 3; // Exclusive hash(index) cursor, not an index.
+  uint32 limit = 4; // Default 100, maximum 1,024.
+  bool allow_stale = 5;
+}
+message ListBlobChunksResponse {
+  Status status = 1;
+  Blob blob = 2;
+  repeated string chunk_ids = 3; // Ordered by increasing hash(index).
+  optional uint64 next_after_cursor = 4;
+  uint64 applied_lsn = 5;
+  bool leader = 6;
+}
 message LocateChunkRequest { string name = 1; string chunk_id = 2; }
 message LocateChunkResponse { Status status = 1; uint64 revision = 2; ChunkRoute chunk = 3; }
 
@@ -334,6 +395,9 @@ message SpaceCatalog {
   repeated ServerFailure failures = 5;
   repeated PGRecovery recoveries = 6;
   uint64 recovery_sequence = 7;
+  // Persist the FHA Blob-catalog ownership decision so a later legacy start
+  // cannot resume its independent sequence allocator and reuse assigned IDs.
+  bool fha_blob_catalog = 8;
 }
 
 message ServerFailure { string server_id = 1; uint64 since_unix_ms = 2; }

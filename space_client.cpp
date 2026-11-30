@@ -30,37 +30,62 @@ SpaceClient::ReplicaPoolStats SpaceClient::replica_pool_stats() const {
 }
 
 std::vector<SpaceChunk> SpaceClient::allocate_chunks(std::uint32_t count) const {
-    if (!count || count > 1024) throw std::invalid_argument("allocation count must be in 1..1024");
-    const auto blob = allocate_blob();
-    return allocate_chunks(blob.seq_id(), blob.start_cursor(), count).chunks;
+    return create_blob(count).chunks;
 }
 
-std::vector<master::wire::Blob> SpaceClient::allocate_blobs(std::uint32_t count) const {
+SpaceClient::CreatedBlob SpaceClient::create_blob(std::uint32_t preallocate_chunks, std::string_view request_id,
+                                                std::optional<std::uint32_t> shard_id) const {
+    if (!preallocate_chunks || preallocate_chunks > 1024) throw std::invalid_argument("preallocate_chunks must be in 1..1024");
+    master::wire::CreateBlobRequest request;
+    request.set_space(space_);
+    request.set_preallocate_chunks(preallocate_chunks);
+    request.set_request_id(std::string(request_id));
+    if (shard_id) request.set_shard_id(*shard_id);
+    const auto response = master_.create_blob(request);
+    const auto validated = detail::validate_created_blob(response, space_, preallocate_chunks);
+    CreatedBlob result{response.blob().seq_id(), response.blob().space_id(), response.blob().start_cursor(), {}, std::nullopt};
+    if (response.has_next_cursor()) result.next_cursor = response.next_cursor();
+    result.chunks.reserve(preallocate_chunks);
+    for (std::uint32_t i = 0; i < preallocate_chunks; ++i) {
+        result.chunks.push_back(make_chunk(response.chunks(i), validated[i].endpoints));
+    }
+    return result;
+}
+
+std::vector<master::wire::Blob> SpaceClient::allocate_blobs(std::uint32_t count, std::string_view request_id,
+                                                         std::optional<std::uint32_t> shard_id) const {
     if (!count || count > 1024) throw std::invalid_argument("Blob count must be in 1..1024");
     master::wire::AllocateBlobsRequest request;
     request.set_name(space_);
     request.set_count(count);
+    request.set_request_id(std::string(request_id));
+    if (shard_id) request.set_shard_id(*shard_id);
     const auto response = master_.allocate_blobs(request);
     detail::validate_blobs(response, count);
     return {response.blobs().begin(), response.blobs().end()};
 }
 
-master::wire::Blob SpaceClient::allocate_blob() const { return allocate_blobs(1).front(); }
-
-SpaceClient::ChunkBatch SpaceClient::allocate_chunks(std::uint64_t seq_id, std::uint64_t start_cursor, std::uint32_t count) const {
-    return allocate_chunks_impl(seq_id, start_cursor, count);
+master::wire::Blob SpaceClient::allocate_blob(std::string_view request_id, std::optional<std::uint32_t> shard_id) const {
+    return allocate_blobs(1, request_id, shard_id).front();
 }
 
-SpaceClient::ChunkBatch SpaceClient::allocate_chunks(std::uint64_t seq_id, std::uint32_t count) const {
-    return allocate_chunks_impl(seq_id, std::nullopt, count);
+SpaceClient::ChunkBatch SpaceClient::allocate_chunks(std::uint64_t seq_id, std::uint64_t start_cursor,
+                                                    std::uint32_t count, std::string_view request_id) const {
+    return allocate_chunks_impl(seq_id, start_cursor, count, request_id);
+}
+
+SpaceClient::ChunkBatch SpaceClient::allocate_chunks(std::uint64_t seq_id, std::uint32_t count,
+                                                    std::string_view request_id) const {
+    return allocate_chunks_impl(seq_id, std::nullopt, count, request_id);
 }
 
 SpaceClient::ChunkBatch SpaceClient::allocate_chunks_impl(std::uint64_t seq_id, std::optional<std::uint64_t> start_cursor,
-                                                        std::uint32_t count) const {
+                                                        std::uint32_t count, std::string_view request_id) const {
     if (!count || count > 1024) throw std::invalid_argument("allocation count must be in 1..1024");
     if (!seq_id || seq_id > ChunkId::max_sequence) throw std::invalid_argument("invalid Blob sequence");
     master::wire::AllocateChunksRequest request;
     request.set_name(space_); request.set_count(count); request.set_seq_id(seq_id);
+    request.set_request_id(std::string(request_id));
     if (start_cursor) request.set_start_cursor(*start_cursor);
     const auto response = master_.allocate_chunks(request);
     // Validate the entire reply before populating the client cache or building
@@ -73,6 +98,27 @@ SpaceClient::ChunkBatch SpaceClient::allocate_chunks_impl(std::uint64_t seq_id, 
         result.chunks.push_back(make_chunk(response.chunks(i), validated[i].endpoints));
     }
     return result;
+}
+
+master::wire::GetBlobResponse SpaceClient::get_blob(std::uint64_t seq_id, bool allow_stale) const {
+    if (!seq_id || seq_id > ChunkId::max_sequence) throw std::invalid_argument("invalid Blob sequence");
+    master::wire::GetBlobRequest request;
+    request.set_space(space_); request.set_seq_id(seq_id); request.set_allow_stale(allow_stale);
+    auto response = master_.get_blob(request);
+    detail::validate_blob_response(response, space_, seq_id, allow_stale);
+    return response;
+}
+
+master::wire::ListBlobChunksResponse SpaceClient::list_blob_chunks(std::uint64_t seq_id,
+    std::optional<std::uint64_t> after_cursor, std::uint32_t limit, bool allow_stale) const {
+    if (!seq_id || seq_id > ChunkId::max_sequence) throw std::invalid_argument("invalid Blob sequence");
+    if (!limit || limit > 1024) throw std::invalid_argument("page limit must be in 1..1024");
+    master::wire::ListBlobChunksRequest request;
+    request.set_space(space_); request.set_seq_id(seq_id); request.set_limit(limit); request.set_allow_stale(allow_stale);
+    if (after_cursor) request.set_after_cursor(*after_cursor);
+    auto response = master_.list_blob_chunks(request);
+    detail::validate_blob_chunks_response(response, space_, seq_id, after_cursor, limit, allow_stale);
+    return response;
 }
 
 SpaceChunk SpaceClient::allocate_chunk() const {
