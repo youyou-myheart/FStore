@@ -1,5 +1,9 @@
 # Space、全局 PG 与 Chunk ID
 
+新 `routing_version: 2` 布局在创建 Space 时必须通过 `--shards=N` 指定专属 Shard 数；`--initial-pgs=N` 指定初始 PG 数，默认 200。Blob 按名称路由，Shard 同时支持用户 KV，详见 [Space Shard 与分布式 KV](distributed_kv.md)。下文无名称 Blob/固定桶的示例用于旧布局。
+
+分离部署中，Blob/Chunk 目录由 FMeta 提供，每个 shard 独立 FHA；下文 Blob 命令使用 `fmeta_cli`，或在历史 `--role=legacy` 部署使用 `fmaster_cli`。详见 [FMeta 说明](fmeta.md)。
+
 FMaster 管理全局 PG 池、Space 规格、PG 的独占归属以及副本路由。**全集群固定使用最多 10,000,000 个逻辑 PG**，全局编号为 `0..9,999,999`。未绑定的编号是空闲 PG，无需预先建立实体记录。
 
 ## Chunk ID
@@ -102,7 +106,7 @@ Space 规格创建后固定，包含 `replicas`（1..16）、`chunk_size`（1..I
 
 FHA 使用固定的 `hash_chunk_index(seq_id) % bucket_count` 将 Blob 分配给 shard。各 shard 持久保存自己的递增候选游标，只发放落入本 shard 独占桶的序号，因而在 48 位全局空间中互不重复；seq_id 可以跳号，不额外占用 shard 位。布局标识随数据持久化，不能直接修改桶归属来迁移已有 Blob。达到 48 位上限时明确失败。
 
-`CreateBlob` 和 `AllocateBlobs` 可以用 `shard_id` 指定分片。省略 shard、提供 `request_id` 时，按 request_id 的固定 FNV-1a 64 位值再经 `hash_chunk_index` 选桶；两者都省略时选择当前 FMaster 上的一个本地 leader。续分配和查询直接由 seq_id 路由。SDK 不自动发现主节点、重定向或重试，调用方须连接相应 shard 的 leader。
+`CreateBlob` 和 `AllocateBlobs` 可以用 `shard_id` 指定分片。省略 shard、提供 `request_id` 时，按 request_id 的固定 FNV-1a 64 位值再经 `hash_chunk_index` 选桶；两者都省略时选择当前 FMeta（legacy 为 FMaster）上的一个本地 leader。续分配和查询直接由 seq_id 路由。SDK 不自动发现主节点、重定向或重试，调用方须连接相应 shard 的 leader。
 
 三个分配接口均支持可选 `request_id`：同一 shard 内，完全相同请求重试返回原结果，ID 被不同操作或参数复用则冲突。重试保持原请求字段设置，包括可选字段是否显式指定。ID 最长 128 字节，只允许字母、数字及 `_.:-`。去重结果与分配一起提交，换主后仍保留；创建未传 ID 时，结果不确定的重试仍可能创建新 Blob。
 
@@ -186,7 +190,7 @@ SDK 会先校验整批回复的 ID、游标、Space ID 与规格一致性，再�
 
 已有 `reserved_blob_sequence > 0` 的旧目录不能直接启用 FHA，必须先完成显式迁移，因为预留段不能重建准确的 Blob/Chunk 历史。本版没有该迁移工具。FHA 目录中的序号游标、Blob、Chunk ID 和重试记录保存在五副本 meta space 的日志/checkpoint 中，不能仅备份 FMaster 的本地文件就认为已备份这些数据。
 
-Space/PG/拓扑尚未通过 FHA 复制；所有主备必须配置相同的 Space ID、名称、规格，以及兼容的 PG 绑定和节点路由。Blob 保存的 Space 身份/规格与本地不一致时，续分配和定位拒绝服务。`topology.pb` 继续保存节点与盘，本地备份要同时保留它与 `spaces.pb`。当前 FHA 模式还禁止全部 PG 解绑。分片布局变更和配置复制的边界见 [FHA 说明](fha.md)。
+默认 FHA 模式将 Space/PG、节点与盘、修复状态作为一个配置快照提交到 KV。配置 shard 的主节点接受管理命令，备节点通过 FHA 重建 Store 投影及本地 `configuration.pb` 备份，不再分别手工创建 Space。`topology.pb` / `spaces.pb` 只保留迁移前文件和所有权标记；不能用它们独立恢复写服务。Blob 保存的 Space 身份/规格与投影不一致时，续分配和定位拒绝服务。查询投影允许落后；当前仍禁止全部 PG 解绑。分片布局、首次导入和配置备份的边界见 [FHA 说明](fha.md)。
 
 FSM 的 Batch Set 最多 4096 个不同 key，整个命令受 metadata Chunk 容量限制。日志可滚动，但 checkpoint 当前必须装入单个最大 8 MiB 的 Chunk，编码也占空间；逐 Chunk 清单和去重记录持续增长，尚无多 Chunk checkpoint 或记录回收，不能把它作为无界 Blob 目录使用。
 

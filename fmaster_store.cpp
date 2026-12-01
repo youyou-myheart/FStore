@@ -1,12 +1,15 @@
+#include "shard_scheduler_policy.hpp"
 #include "fmaster_store.hpp"
 #include "fmaster_placement.hpp"
 #include "chunk_id.hpp"
 
 #include <butil/crc32c.h>
 #include <butil/endpoint.h>
+#include <bthread/mutex.h>
 #include <google/protobuf/text_format.h>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -161,6 +164,60 @@ void normalize(wire::Topology& topology, bool resolve_hostnames = true) {
         std::sort(server.mutable_disks()->begin(), server.mutable_disks()->end(),
                   [](const wire::Disk& a, const wire::Disk& b) { return a.id() < b.id(); });
     }
+    if (!topology.cluster_id().empty()) validate_id(topology.cluster_id());
+    if (topology.fmetas_size() > 256) throw Error(wire::INVALID_ARGUMENT, "at most 256 FMeta nodes");
+    std::set<std::string> metas;
+    for (auto& meta : *topology.mutable_fmetas()) {
+        validate_id(meta.id());
+        if (meta.id() == "." || meta.id() == "..") throw Error(wire::INVALID_ARGUMENT, "invalid FMeta node ID");
+        if (!metas.insert(meta.id()).second || !endpoints.insert(endpoint_key(meta.endpoint(), resolve_hostnames)).second)
+            throw Error(wire::INVALID_ARGUMENT, "duplicate FMeta ID or service endpoint");
+    }
+    std::sort(topology.mutable_fmetas()->begin(), topology.mutable_fmetas()->end(), [](const auto& a, const auto& b) { return a.id() < b.id(); });
+    if (!metas.empty() || topology.has_metadata()) {
+        if (topology.cluster_id().empty()) throw Error(wire::INVALID_ARGUMENT, "FMeta resources require cluster_id");
+    }
+    if (topology.has_metadata()) {
+        auto* layout = topology.mutable_metadata();
+        const bool named = layout->routing_version() == 2;
+        if ((layout->routing_version() != 0 && !named) || (named && layout->bucket_count()) ||
+            (!named && (!layout->bucket_count() || layout->shards_size() < 1)) || layout->shards_size() > 256 || layout->voter_endpoints_size() != 5)
+            throw Error(wire::INVALID_ARGUMENT, "metadata layout needs buckets, 1..256 shards and five voters");
+        if (!layout->capacity()) layout->set_capacity(8 * 1024 * 1024);
+        if (layout->capacity() < 1024 || layout->capacity() > 8 * 1024 * 1024) throw Error(wire::INVALID_ARGUMENT, "invalid metadata Chunk capacity");
+        std::set<std::string> voters, roots;
+        for (auto& endpoint : *layout->mutable_voter_endpoints()) {
+            endpoint = endpoint_key(endpoint, resolve_hostnames);
+            if (!voters.insert(endpoint).second) throw Error(wire::INVALID_ARGUMENT, "duplicate metadata voter");
+        }
+        std::sort(layout->mutable_voter_endpoints()->begin(), layout->mutable_voter_endpoints()->end());
+        std::set<std::uint32_t> ids;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> buckets;
+        for (auto& shard : *layout->mutable_shards()) {
+            validate_id(shard.root_chunk_id());
+            if (shard.root_chunk_id() == "." || shard.root_chunk_id() == "..") throw Error(wire::INVALID_ARGUMENT, "invalid shard root ID");
+            if (named && (!shard.has_space_id() || shard.space_id() > 255 || !shard.id() || shard.id() > 256 || !shard.buckets().empty()))
+                throw Error(wire::INVALID_ARGUMENT, "invalid named Space shard identity");
+            if (!named && (shard.has_space_id() || shard.provisioning())) throw Error(wire::INVALID_ARGUMENT, "legacy layout cannot contain named shards");
+            if (!ids.insert(shard.id()).second || !roots.insert(shard.root_chunk_id()).second || (!named && shard.buckets().empty()))
+                throw Error(wire::INVALID_ARGUMENT, "duplicate shard/root or missing bucket ranges");
+            std::set<std::string> hosts;
+            for (const auto& host : shard.fmeta_ids()) if (!metas.contains(host) || !hosts.insert(host).second)
+                throw Error(wire::INVALID_ARGUMENT, "shard host is absent or repeated");
+            std::sort(shard.mutable_fmeta_ids()->begin(), shard.mutable_fmeta_ids()->end());
+            std::sort(shard.mutable_buckets()->begin(), shard.mutable_buckets()->end(), [](const auto& a, const auto& b) { return a.begin() < b.begin(); });
+            for (const auto& range : shard.buckets()) {
+                if (range.begin() >= range.end() || range.end() > layout->bucket_count()) throw Error(wire::INVALID_ARGUMENT, "invalid shard bucket range");
+                buckets.emplace_back(range.begin(), range.end());
+            }
+        }
+        std::sort(layout->mutable_shards()->begin(), layout->mutable_shards()->end(), [](const auto& a, const auto& b) { return a.id() < b.id(); });
+        std::sort(buckets.begin(), buckets.end()); std::uint32_t end = 0;
+        for (const auto& range : buckets) { if (range.first != end) throw Error(wire::INVALID_ARGUMENT, "metadata buckets overlap or have gaps"); end = range.second; }
+        if (end != layout->bucket_count()) throw Error(wire::INVALID_ARGUMENT, "metadata buckets do not cover pool");
+    }
+    try { scheduling::validate(topology); }
+    catch (const std::invalid_argument& error) { throw Error(wire::INVALID_ARGUMENT, error.what()); }
     std::sort(topology.mutable_servers()->begin(), topology.mutable_servers()->end(),
               [](const wire::FServer& a, const wire::FServer& b) { return a.id() < b.id(); });
 }
@@ -238,6 +295,24 @@ struct Store::Impl {
         directory_file = std::make_unique<File>(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         lock_file = std::make_unique<File>(::open((root / ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
         if (::flock(lock_file->fd, LOCK_EX | LOCK_NB) != 0) system_failure("lock master data directory");
+        if (const auto backup = read_file(root / "configuration.pb", max_config_bytes + 16, true)) {
+            if (backup->size() < 16 || backup->substr(0, 8) != "FMCFG001" ||
+                read_u32(std::string_view(*backup).substr(8, 4)) != backup->size() - 16 ||
+                read_u32(std::string_view(*backup).substr(12, 4)) != butil::crc32c::Value(backup->data() + 16, backup->size() - 16)) {
+                throw Error(wire::STORAGE_ERROR, "invalid FHA configuration backup");
+            }
+            wire::ConfigurationSnapshot snapshot;
+            if (!snapshot.ParseFromArray(backup->data() + 16, static_cast<int>(backup->size() - 16))) {
+                throw Error(wire::STORAGE_ERROR, "invalid FHA configuration backup payload");
+            }
+            validate_configuration(snapshot);
+            topology = snapshot.topology(); catalog = snapshot.catalog();
+            configuration_revision = snapshot.revision(); configuration_layout = snapshot.layout_identity();
+            fha_configuration = true; fha_blob_catalog = true;
+            for (const auto& server : topology.servers()) changed_revisions.emplace(server.id(), topology.revision());
+            // A backup is never authorization to serve or mutate after restart.
+            return;
+        }
         const auto saved = read_file(root / "topology.pb", max_config_bytes + 16, true);
         if (saved) {
             topology = decode(*saved);
@@ -262,13 +337,14 @@ struct Store::Impl {
             const auto& bytes = *spaces;
             if (bytes.size() < 16 || (bytes.substr(0, 8) != "FSPACE01" && bytes.substr(0, 8) != "FSPACE02" &&
                                      bytes.substr(0, 8) != "FSPACE03" && bytes.substr(0, 8) != "FSPACE04" &&
-                                     bytes.substr(0, 8) != "FSPACE05") ||
+                                     bytes.substr(0, 8) != "FSPACE05" && bytes.substr(0, 8) != "FSPACE06") ||
                 read_u32(std::string_view(bytes).substr(8, 4)) != bytes.size() - 16 ||
                 read_u32(std::string_view(bytes).substr(12, 4)) != butil::crc32c::Value(bytes.data() + 16, bytes.size() - 16) ||
                 !catalog.ParseFromArray(bytes.data() + 16, static_cast<int>(bytes.size() - 16))) {
                 throw Error(wire::STORAGE_ERROR, "invalid space catalog snapshot");
             }
-            if ((bytes.substr(0, 8) == "FSPACE05") != catalog.fha_blob_catalog()) {
+            if (((bytes.substr(0, 8) == "FSPACE05" || bytes.substr(0, 8) == "FSPACE06") != catalog.fha_blob_catalog()) ||
+                ((bytes.substr(0, 8) == "FSPACE06") != catalog.fha_configuration())) {
                 throw Error(wire::STORAGE_ERROR, "Space catalog format does not match FHA Blob ownership");
             }
             if (catalog.fha_blob_catalog() && catalog.reserved_blob_sequence()) {
@@ -282,7 +358,7 @@ struct Store::Impl {
             }
             placement::validate_catalog(catalog);
             placement::validate_topology(catalog, topology);
-            if (bytes.substr(0, 8) != "FSPACE04" && bytes.substr(0, 8) != "FSPACE05") persist_catalog(catalog);
+            if (bytes.substr(0, 8) != "FSPACE04" && bytes.substr(0, 8) != "FSPACE05" && bytes.substr(0, 8) != "FSPACE06") persist_catalog(catalog);
             File snapshot(::open((root / "spaces.pb").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
             sync_file(snapshot.fd);
             sync_file(directory_file->fd);
@@ -292,14 +368,98 @@ struct Store::Impl {
             persist_catalog(catalog);
         }
         fha_blob_catalog = catalog.fha_blob_catalog();
+        fha_configuration = catalog.fha_configuration();
+        // An ownership marker without its backup can recover from FHA, but
+        // cannot seed a new authoritative catalog from stale legacy files.
+        seed_allowed = !fha_configuration;
         for (const auto& state : catalog.spaces()) {
             // Unused reserved IDs are deliberately skipped after every restart.
             cursors.emplace(state.space().id(), state.blob_sequences().empty() ? 0 : state.blob_sequences().rbegin()->end());
         }
     }
 
+    std::unique_lock<bthread::Mutex> lock() const {
+        std::unique_lock result(mutex, std::defer_lock);
+        const auto* replication = configuration_replication.load();
+        // A caller can hold this mutex while awaiting a commit on this owner.
+        // Never block the owner behind that caller (including Blob planners).
+        if (replication && replication->on_owner_thread()) {
+            if (!result.try_lock()) throw Error(wire::CONFLICT, "configuration is busy; retry");
+        } else result.lock();
+        return result;
+    }
+
+    static void validate_configuration(const wire::ConfigurationSnapshot& snapshot) {
+        if (!snapshot.has_topology() || !snapshot.has_catalog() || snapshot.layout_identity().empty() ||
+            !snapshot.topology().revision() || !snapshot.catalog().fha_blob_catalog() ||
+            !snapshot.catalog().fha_configuration() || snapshot.catalog().reserved_blob_sequence()) {
+            throw Error(wire::STORAGE_ERROR, "invalid replicated configuration ownership or identity");
+        }
+        auto topology = snapshot.topology(); normalize(topology, false);
+        if (topology.SerializeAsString() != snapshot.topology().SerializeAsString()) {
+            throw Error(wire::STORAGE_ERROR, "noncanonical replicated topology");
+        }
+        placement::validate_catalog(snapshot.catalog());
+        placement::validate_topology(snapshot.catalog(), snapshot.topology());
+    }
+
+    wire::ConfigurationSnapshot configuration(const wire::Topology& nodes, const wire::SpaceCatalog& spaces) const {
+        wire::ConfigurationSnapshot snapshot;
+        snapshot.set_revision(configuration_revision);
+        snapshot.set_layout_identity(configuration_layout);
+        *snapshot.mutable_topology() = nodes; *snapshot.mutable_catalog() = spaces;
+        return snapshot;
+    }
+
+    void backup_configuration(const wire::ConfigurationSnapshot& snapshot) {
+        const auto payload = snapshot.SerializeAsString();
+        if (payload.size() > max_config_bytes) throw Error(wire::INVALID_ARGUMENT, "configuration backup exceeds 16 MiB");
+        std::string bytes = "FMCFG001";
+        append_u32(bytes, static_cast<std::uint32_t>(payload.size()));
+        append_u32(bytes, butil::crc32c::Value(payload.data(), payload.size())); bytes += payload;
+        try {
+            File file(::open((root / ".configuration.tmp").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600));
+            std::size_t offset = 0;
+            while (offset < bytes.size()) {
+                const auto count = ::write(file.fd, bytes.data() + offset, bytes.size() - offset);
+                if (count < 0 && errno == EINTR) continue;
+                if (count < 0) system_failure("write configuration backup");
+                if (!count) throw Error(wire::STORAGE_ERROR, "configuration backup write made no progress");
+                offset += static_cast<std::size_t>(count);
+            }
+            sync_file(file.fd);
+            if (::rename((root / ".configuration.tmp").c_str(), (root / "configuration.pb").c_str())) system_failure("publish configuration backup");
+            sync_file(directory_file->fd);
+        } catch (...) { storage_failed = true; throw; }
+    }
+
+    void require_configuration_writer() const {
+        ensure_available();
+        const auto* replication = configuration_replication.load();
+        if (fha_configuration && (!replication || !replication->leader())) {
+            throw Error(wire::CONFLICT, "configuration writes require the FHA configuration-shard leader");
+        }
+    }
+
+    void commit_configuration(const wire::Topology& nodes, const wire::SpaceCatalog& spaces) {
+        require_configuration_writer();
+        if (configuration_revision == UINT64_MAX) throw Error(wire::CONFLICT, "configuration revision exhausted");
+        auto snapshot = configuration(nodes, spaces); snapshot.set_revision(configuration_revision + 1);
+        validate_configuration(snapshot);
+        try { configuration_replication.load()->commit(snapshot, configuration_revision); }
+        catch (...) {
+            // The quorum may have committed despite a lost reply. Require an
+            // FHA projection refresh before attempting another mutation/read.
+            configuration_ready = false;
+            throw;
+        }
+        backup_configuration(snapshot);
+        configuration_revision = snapshot.revision();
+    }
+
     void ensure_available() const {
         if (storage_failed) throw Error(wire::STORAGE_ERROR, "master persistence failed; restart before serving configuration");
+        if (fha_configuration && !configuration_ready) throw Error(wire::CONFLICT, "configuration is awaiting FHA recovery; local file is only a backup");
     }
 
     wire::FServer& checked_probe(const std::string& id, const std::string& endpoint,
@@ -320,6 +480,7 @@ struct Store::Impl {
     }
 
     void persist(const wire::Topology& candidate) {
+        if (fha_configuration) { commit_configuration(candidate, catalog); return; }
         const auto bytes = encode(candidate);
         const auto temporary = root / ".topology.tmp";
         try {
@@ -343,8 +504,8 @@ struct Store::Impl {
 
     template<class Request, class Change>
     std::uint64_t mutate(const Request& request, Change change) {
-        std::lock_guard lock(mutex);
-        ensure_available();
+        auto guard = lock();
+        require_configuration_writer();
         if (request.has_expected_revision() && request.expected_revision() != topology.revision()) {
             throw Error(wire::CONFLICT, "configuration revision changed; current revision " + std::to_string(topology.revision()));
         }
@@ -352,12 +513,30 @@ struct Store::Impl {
         change(candidate);
         // Existing endpoints were validated when registered. State, disk and
         // removal changes must remain usable while a hostname is unavailable.
-        const bool endpoints_changed = std::any_of(candidate.servers().begin(), candidate.servers().end(),
+        const bool meta_endpoints_changed = std::any_of(candidate.fmetas().begin(), candidate.fmetas().end(), [&](const auto& meta) {
+            return std::none_of(topology.fmetas().begin(), topology.fmetas().end(), [&](const auto& old) { return old.endpoint() == meta.endpoint(); });
+        }) || std::any_of(candidate.metadata().voter_endpoints().begin(), candidate.metadata().voter_endpoints().end(), [&](const auto& voter) {
+            return std::find(topology.metadata().voter_endpoints().begin(), topology.metadata().voter_endpoints().end(), voter) == topology.metadata().voter_endpoints().end();
+        });
+        const bool endpoints_changed = meta_endpoints_changed || std::any_of(candidate.servers().begin(), candidate.servers().end(),
             [&](const wire::FServer& server) {
                 const auto previous = find_server(topology, server.id());
                 return previous == topology.mutable_servers()->end() || previous->endpoint() != server.endpoint();
             });
         normalize(candidate, endpoints_changed);
+        validate_reserved_root(candidate);
+        if (!topology.cluster_id().empty() && candidate.cluster_id() != topology.cluster_id())
+            throw Error(wire::CONFLICT, "cluster identity is immutable");
+        if (topology.has_metadata()) {
+            auto old_layout = topology.metadata(); auto next_layout = candidate.metadata();
+            for (const auto& before : old_layout.shards()) for (const auto& after : next_layout.shards())
+                if (before.id() == after.id() && !before.provisioning() && after.provisioning())
+                    throw Error(wire::CONFLICT, "initialized shard cannot return to provisioning");
+            for (auto& shard : *old_layout.mutable_shards()) { shard.clear_fmeta_ids(); shard.clear_provisioning(); }
+            for (auto& shard : *next_layout.mutable_shards()) { shard.clear_fmeta_ids(); shard.clear_provisioning(); }
+            if (old_layout.SerializeAsString() != next_layout.SerializeAsString())
+                throw Error(wire::CONFLICT, "metadata bucket/storage identity requires explicit migration; only FMeta hosts may change");
+        }
         placement::validate_topology(catalog, candidate);
         candidate.set_revision(topology.revision());
         if (candidate.SerializeAsString() == topology.SerializeAsString()) return topology.revision();
@@ -387,11 +566,12 @@ struct Store::Impl {
     }
 
     void persist_catalog(const wire::SpaceCatalog& candidate) {
+        if (fha_configuration) { commit_configuration(topology, candidate); return; }
         const auto payload = candidate.SerializeAsString();
         if (payload.size() > max_config_bytes) throw Error(wire::INVALID_ARGUMENT, "space catalog exceeds 16 MiB");
         // Old binaries must reject FHA-owned catalogs instead of ignoring an
         // unknown protobuf flag and issuing conflicting legacy sequences.
-        std::string bytes = candidate.fha_blob_catalog() ? "FSPACE05" : "FSPACE04";
+        std::string bytes = candidate.fha_configuration() ? "FSPACE06" : candidate.fha_blob_catalog() ? "FSPACE05" : "FSPACE04";
         append_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         append_u32(bytes, butil::crc32c::Value(payload.data(), payload.size()));
         bytes += payload;
@@ -416,7 +596,7 @@ struct Store::Impl {
 
     template<class Request>
     void check_space_revision(const Request& request) const {
-        ensure_available();
+        require_configuration_writer();
         if (request.has_expected_revision() && request.expected_revision() != catalog.revision()) {
             throw Error(wire::CONFLICT, "space catalog revision changed; current revision " + std::to_string(catalog.revision()));
         }
@@ -601,14 +781,14 @@ struct Store::Impl {
         for (const auto& gap : gaps) placement::group(state, gap.first);
     }
 
-    void bind_initial(wire::SpaceState& state) const {
+    void bind_initial(wire::SpaceState& state, std::uint32_t count) const {
         std::vector<std::pair<std::uint32_t, std::uint32_t>> used;
         for (const auto& owner : catalog.spaces()) {
             for (const auto& range : owner.ranges()) used.emplace_back(range.begin(), range.end());
         }
         std::sort(used.begin(), used.end());
         used.emplace_back(placement::pg_count, placement::pg_count);
-        std::uint32_t cursor = 0, remaining = 200;
+        std::uint32_t cursor = 0, remaining = count;
         for (const auto& [begin, end] : used) {
             if (begin > cursor) {
                 const auto take = std::min(remaining, begin - cursor);
@@ -618,20 +798,32 @@ struct Store::Impl {
             }
             cursor = std::max(cursor, end);
         }
-        throw Error(wire::CONFLICT, "global PG pool has fewer than 200 free PGs");
+        throw Error(wire::CONFLICT, "global PG pool has insufficient free PGs");
     }
 
     fs::path root;
     std::unique_ptr<File> directory_file, lock_file;
     std::chrono::milliseconds heartbeat_timeout, heartbeat_interval;
-    mutable std::mutex mutex;
+    // RPC callers may migrate OS workers while awaiting the FHA commit.
+    mutable bthread::Mutex mutex;
     wire::Topology topology;
     wire::SpaceCatalog catalog;
     std::unordered_map<std::uint32_t, std::uint64_t> cursors;
     std::unordered_map<std::string, LiveServer> live_servers;
+    struct LiveMeta { std::string endpoint; Clock::time_point seen; wire::MetaObservation status; };
+    std::unordered_map<std::string, LiveMeta> live_metas;
     std::unordered_map<std::string, std::uint64_t> changed_revisions;
     bool storage_failed = false;
     bool fha_blob_catalog = false;
+    bool fha_configuration = false, configuration_ready = false, seed_allowed = true;
+    std::uint64_t configuration_revision = 0;
+    std::string configuration_layout;
+    std::string configuration_root;
+    void validate_reserved_root(const wire::Topology& value) const {
+        for (const auto& shard : value.metadata().shards()) if (shard.root_chunk_id() == configuration_root)
+            throw Error(wire::CONFLICT, "FMeta shard cannot reuse FMaster configuration root");
+    }
+    std::atomic<ConfigurationReplication*> configuration_replication{nullptr};
     std::size_t recovery_scan_space = 0;
     std::uint32_t recovery_scan_pg = 0;
 };
@@ -642,8 +834,105 @@ Store::Store(const fs::path& directory, const fs::path& bootstrap,
 
 Store::~Store() = default;
 
+void Store::enable_fha_configuration(const std::string& layout) {
+    auto guard = impl_->lock();
+    if (layout.empty()) throw Error(wire::INVALID_ARGUMENT, "configuration layout identity is required");
+    if (impl_->fha_configuration) {
+        if (!impl_->configuration_layout.empty() && impl_->configuration_layout != layout) {
+            throw Error(wire::CONFLICT, "FHA configuration layout changed; explicit migration required");
+        }
+        impl_->configuration_layout = layout;
+        return;
+    }
+    impl_->ensure_available();
+    if (!impl_->fha_blob_catalog) throw Error(wire::CONFLICT, "replicated configuration requires FHA Blob ownership");
+    auto marker = impl_->catalog; marker.set_fha_configuration(true);
+    // Old binaries reject FSPACE06. A crash after this marker and before the
+    // seed backup requires existing FHA state, never a stale legacy fallback.
+    impl_->persist_catalog(marker); impl_->catalog.Swap(&marker);
+    impl_->fha_configuration = true; impl_->configuration_layout = layout;
+    impl_->backup_configuration(impl_->configuration(impl_->topology, impl_->catalog));
+}
+
+void Store::attach_configuration(ConfigurationReplication* replication) {
+    auto guard = impl_->lock();
+    impl_->configuration_replication.store(replication);
+    if (!replication && impl_->fha_configuration) impl_->configuration_ready = false;
+}
+
+void Store::reserve_configuration_root(const std::string& root) {
+    auto guard = impl_->lock();
+    impl_->configuration_root = root;
+    impl_->validate_reserved_root(impl_->topology);
+}
+
+wire::ConfigurationSnapshot Store::configuration_snapshot() const {
+    auto guard = impl_->lock(); impl_->ensure_available();
+    if (!impl_->fha_configuration || !impl_->configuration_revision)
+        throw Error(wire::CONFLICT, "FConfigSync requires committed FHA configuration");
+    return impl_->configuration(impl_->topology, impl_->catalog);
+}
+
+std::optional<wire::ConfigurationSnapshot> Store::configuration_update(std::uint64_t known_revision) const {
+    auto guard = impl_->lock(); impl_->ensure_available();
+    if (!impl_->fha_configuration || !impl_->configuration_revision)
+        throw Error(wire::CONFLICT, "FConfigSync requires committed FHA configuration");
+    if (known_revision == impl_->configuration_revision) return std::nullopt;
+    return impl_->configuration(impl_->topology, impl_->catalog);
+}
+
+wire::ConfigurationSnapshot Store::configuration_seed() const {
+    auto guard = impl_->lock();
+    if (!impl_->fha_configuration || !impl_->seed_allowed || impl_->configuration_revision || impl_->storage_failed) {
+        throw Error(wire::CONFLICT, "cannot seed FHA from an existing or incomplete backup");
+    }
+    auto result = impl_->configuration(impl_->topology, impl_->catalog);
+    result.set_revision(1);
+    return result;
+}
+
+void Store::apply_configuration(const wire::ConfigurationSnapshot& snapshot) {
+    auto guard = impl_->lock();
+    if (impl_->storage_failed) throw Error(wire::STORAGE_ERROR, "configuration backup failed; restart required");
+    if (!impl_->fha_configuration || !snapshot.revision() || snapshot.layout_identity() != impl_->configuration_layout) {
+        throw Error(wire::CONFLICT, "replicated configuration identity does not match this FMaster");
+    }
+    if (snapshot.revision() < impl_->configuration_revision) throw Error(wire::CONFLICT, "FHA has not caught up with the local backup");
+    if (snapshot.revision() == impl_->configuration_revision) {
+        if (!impl_->configuration_ready && snapshot.SerializeAsString() !=
+                impl_->configuration(impl_->topology, impl_->catalog).SerializeAsString()) {
+            throw Error(wire::STORAGE_ERROR, "configuration differs at the same FHA revision");
+        }
+        impl_->configuration_ready = true;
+        return;
+    }
+    Impl::validate_configuration(snapshot);
+    impl_->validate_reserved_root(snapshot.topology());
+    auto nodes = snapshot.topology(); auto spaces = snapshot.catalog();
+    std::unordered_map<std::string, Impl::LiveServer> retained;
+    std::unordered_map<std::string, std::uint64_t> revisions;
+    for (const auto& server : nodes.servers()) {
+        const auto old = find_server(impl_->topology, server.id());
+        const bool same = old != impl_->topology.mutable_servers()->end() && old->SerializeAsString() == server.SerializeAsString();
+        revisions.emplace(server.id(), same ? impl_->changed_revisions.at(server.id()) : nodes.revision());
+        const auto live = impl_->live_servers.find(server.id());
+        if (same && live != impl_->live_servers.end()) retained.emplace(server.id(), live->second);
+    }
+    impl_->backup_configuration(snapshot);
+    impl_->topology.Swap(&nodes); impl_->catalog.Swap(&spaces);
+    impl_->live_servers.swap(retained); impl_->changed_revisions.swap(revisions);
+    impl_->configuration_revision = snapshot.revision(); impl_->configuration_ready = true;
+}
+
+bool Store::configuration_writable() const {
+    auto guard = impl_->lock();
+    const auto* replication = impl_->configuration_replication.load();
+    return !impl_->storage_failed && (!impl_->fha_configuration ||
+        (impl_->configuration_ready && replication && replication->leader()));
+}
+
 void Store::list(wire::ListResponse& response, const std::string& server_id) const {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     impl_->ensure_available();
     const wire::FServer* selected = nullptr;
     if (!server_id.empty()) {
@@ -661,6 +950,18 @@ void Store::list(wire::ListResponse& response, const std::string& server_id) con
         *response.mutable_topology() = impl_->topology;
     }
     const auto now = Clock::now();
+    for (const auto& meta : response.topology().fmetas()) {
+        auto* status = response.add_fmetas();
+        const auto found = impl_->live_metas.find(meta.id());
+        if (found != impl_->live_metas.end() && found->second.endpoint == meta.endpoint()) {
+            *status = found->second.status;
+            if (now - found->second.seen >= impl_->heartbeat_timeout) {
+                status->set_online(false); status->set_ready(false);
+                if (!status->failure_since_unix_ms()) status->set_failure_since_unix_ms(status->observed_unix_ms());
+            }
+        }
+        status->set_node_id(meta.id());
+    }
     for (const auto& server : response.topology().servers()) {
         auto* status = response.add_servers();
         const auto live = impl_->live_servers.find(server.id());
@@ -687,6 +988,22 @@ void Store::list(wire::ListResponse& response, const std::string& server_id) con
             }
         }
     }
+}
+
+void Store::record_meta(const std::string& id, const std::string& endpoint, const wire::MetaObservation& observation) {
+    auto guard = impl_->lock();
+    const auto& nodes = impl_->topology.fmetas();
+    if (std::none_of(nodes.begin(), nodes.end(), [&](const auto& node) { return node.id() == id && node.endpoint() == endpoint; })) return;
+    for (auto it = impl_->live_metas.begin(); it != impl_->live_metas.end();) {
+        if (std::none_of(nodes.begin(), nodes.end(), [&](const auto& node) { return node.id() == it->first; })) it = impl_->live_metas.erase(it);
+        else ++it;
+    }
+    auto& value = impl_->live_metas[id];
+    const auto failed_since = value.endpoint == endpoint ? value.status.failure_since_unix_ms() : 0;
+    value.endpoint = endpoint; value.seen = Clock::now(); value.status = observation;
+    value.status.set_failure_since_unix_ms(observation.online() && observation.error().empty() ? 0 :
+        (failed_since ? failed_since : wall_milliseconds()));
+    value.status.set_node_id(id); value.status.set_observed_unix_ms(wall_milliseconds());
 }
 
 std::uint64_t Store::set_server(const wire::SetServerRequest& request) {
@@ -753,6 +1070,43 @@ std::uint64_t Store::remove_disk(const wire::RemoveDiskRequest& request) {
     });
 }
 
+std::uint64_t Store::set_shard_scheduling(const wire::SetShardSchedulingRequest& request) {
+    return impl_->mutate(request, [&](wire::Topology& topology) {
+        if (!request.has_scheduling()) throw Error(wire::INVALID_ARGUMENT, "scheduling configuration required");
+        *topology.mutable_scheduling() = request.scheduling();
+    });
+}
+std::uint64_t Store::set_meta(const wire::SetMetaRequest& request) {
+    return impl_->mutate(request, [&](wire::Topology& topology) {
+        if (!request.has_meta()) throw Error(wire::INVALID_ARGUMENT, "FMeta resource required");
+        for (auto& meta : *topology.mutable_fmetas()) if (meta.id() == request.meta().id()) { meta = request.meta(); return; }
+        *topology.add_fmetas() = request.meta();
+    });
+}
+std::uint64_t Store::remove_meta(const wire::RemoveMetaRequest& request) {
+    return impl_->mutate(request, [&](wire::Topology& topology) {
+        validate_id(request.id());
+        for (const auto& shard : topology.metadata().shards()) for (const auto& host : shard.fmeta_ids())
+            if (host == request.id()) throw Error(wire::CONFLICT, "remove FMeta from shard assignments first");
+        auto* nodes = topology.mutable_fmetas();
+        for (auto it = nodes->begin(); it != nodes->end(); ++it) if (it->id() == request.id()) { nodes->erase(it); break; }
+    });
+}
+std::uint64_t Store::set_shard_hosts(const wire::SetShardHostsRequest& request) {
+    return impl_->mutate(request, [&](wire::Topology& topology) {
+        for (auto& shard : *topology.mutable_metadata()->mutable_shards()) if (shard.id() == request.shard_id()) {
+            *shard.mutable_fmeta_ids() = request.fmeta_ids(); return;
+        }
+        throw Error(wire::NOT_FOUND, "metadata shard not found");
+    });
+}
+std::uint64_t Store::set_metadata_layout(const wire::SetMetadataLayoutRequest& request) {
+    return impl_->mutate(request, [&](wire::Topology& topology) {
+        if (!request.has_layout()) throw Error(wire::INVALID_ARGUMENT, "metadata layout required");
+        *topology.mutable_metadata() = request.layout();
+    });
+}
+
 std::uint64_t Store::apply_config(const wire::ApplyConfigRequest& request) {
     return impl_->mutate(request, [&](wire::Topology& topology) {
         if (!request.has_topology()) throw Error(wire::INVALID_ARGUMENT, "topology is required");
@@ -765,7 +1119,7 @@ void Store::validate_config(const wire::ValidateConfigRequest& request, wire::Va
     auto topology = request.topology();
     normalize(topology);
     {
-        std::lock_guard lock(impl_->mutex);
+        auto guard = impl_->lock();
         impl_->ensure_available();
         placement::validate_topology(impl_->catalog, topology);
     }
@@ -776,14 +1130,22 @@ void Store::validate_config(const wire::ValidateConfigRequest& request, wire::Va
 }
 
 void Store::create_space(const wire::CreateSpaceRequest& request, wire::SpaceResponse& response) {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     impl_->check_space_revision(request);
     validate_id(request.name());
     auto spec = request.spec();
     placement::normalize_spec(spec);
+    const auto initial = request.has_initial_pg_count() ? request.initial_pg_count() : 200;
+    if (!initial || initial > placement::pg_count) throw Error(wire::INVALID_ARGUMENT, "initial_pg_count must be in 1..10000000");
+    const bool named = impl_->topology.metadata().routing_version() == 2;
+    if (named && (!request.has_shard_count() || !request.shard_count() || request.shard_count() > 256))
+        throw Error(wire::INVALID_ARGUMENT, "named Space requires shard_count in 1..256");
+    if (!named && request.has_shard_count()) throw Error(wire::CONFLICT, "Space shards require metadata routing_version:2; legacy layouts need migration");
     for (const auto& state : impl_->catalog.spaces()) {
         if (state.space().name() != request.name()) continue;
-        if (state.space().spec().SerializeAsString() != spec.SerializeAsString()) {
+        if (state.space().spec().SerializeAsString() != spec.SerializeAsString() ||
+            (state.space().initial_pgs() ? state.space().initial_pgs() : 200) != initial ||
+            (named && state.space().shard_ids_size() != static_cast<int>(request.shard_count()))) {
             throw Error(wire::CONFLICT, "space already exists with a different specification");
         }
         response.Clear();
@@ -801,17 +1163,62 @@ void Store::create_space(const wire::CreateSpaceRequest& request, wire::SpaceRes
     space->set_total_pgs(placement::pg_count);
     *space->mutable_spec() = spec;
     candidate.set_next_space_id(candidate.next_space_id() + 1);
-    impl_->bind_initial(*state);
+    space->set_initial_pgs(initial);
+    impl_->bind_initial(*state, initial);
+    auto nodes = impl_->topology;
+    if (named) {
+        if (!impl_->fha_configuration) throw Error(wire::CONFLICT, "Space shard creation requires replicated configuration");
+        if (request.shard_count() > 256u - nodes.metadata().shards_size()) throw Error(wire::CONFLICT, "cluster metadata shard limit reached");
+        const auto copies = nodes.scheduling().has_replicas() ? nodes.scheduling().replicas() : 2;
+        std::map<std::string, unsigned> load;
+        for (const auto& meta : nodes.fmetas()) if (!meta.disabled() && !meta.draining()) load.emplace(meta.id(), 0);
+        if (load.size() < copies) throw Error(wire::CONFLICT, "not enough enabled FMeta nodes for shard replicas");
+        std::uint32_t next_id = 1;
+        for (const auto& shard : nodes.metadata().shards()) {
+            next_id = std::max(next_id, shard.id() + 1);
+            for (const auto& host : shard.fmeta_ids()) if (load.contains(host)) ++load.at(host);
+        }
+        if (next_id > 257u - request.shard_count()) throw Error(wire::CONFLICT, "metadata shard ID namespace exhausted");
+        space->set_routing_version(2);
+        for (unsigned i = 0; i < request.shard_count(); ++i) {
+            auto* shard = nodes.mutable_metadata()->add_shards(); shard->set_id(next_id++); shard->set_space_id(space->id());
+            shard->set_root_chunk_id("space-" + std::to_string(space->id()) + "-shard-" + std::to_string(shard->id()));
+            shard->set_provisioning(true); space->add_shard_ids(shard->id());
+            std::set<std::string> selected;
+            for (unsigned n = 0; n < copies; ++n) {
+                auto best = load.end();
+                for (auto it = load.begin(); it != load.end(); ++it) if (!selected.contains(it->first) && (best == load.end() || it->second < best->second)) best = it;
+                shard->add_fmeta_ids(best->first); selected.insert(best->first); ++best->second;
+            }
+        }
+        normalize(nodes, false); impl_->validate_reserved_root(nodes);
+    }
     wire::SpaceResponse result;
     result.mutable_status();
     *result.mutable_space() = *space;
-    impl_->publish_catalog(candidate);
+    if (named) {
+        if (nodes.revision() == UINT64_MAX || candidate.revision() == UINT64_MAX) throw Error(wire::CONFLICT, "configuration revision exhausted");
+        nodes.set_revision(nodes.revision() + 1); candidate.set_revision(candidate.revision() + 1);
+        impl_->commit_configuration(nodes, candidate);
+        impl_->topology.Swap(&nodes); impl_->catalog.Swap(&candidate);
+    } else impl_->publish_catalog(candidate);
     result.set_revision(impl_->catalog.revision());
     response.Swap(&result);
 }
 
+wire::Space Store::space_metadata(const std::string& name) const {
+    auto guard = impl_->lock(); return impl_->read_space(name).space();
+}
+std::uint64_t Store::complete_shard_provisioning(std::uint32_t id, std::uint64_t revision) {
+    wire::SetShardHostsRequest request; request.set_expected_revision(revision);
+    return impl_->mutate(request, [&](wire::Topology& topology) {
+        for (auto& shard : *topology.mutable_metadata()->mutable_shards()) if (shard.id() == id) { shard.set_provisioning(false); return; }
+        throw Error(wire::NOT_FOUND, "provisioned shard missing");
+    });
+}
+
 void Store::bind_pgs(const wire::BindPGsRequest& request, wire::SpaceResponse& response) {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     impl_->check_space_revision(request);
     const auto old = impl_->find_space(request.name());
     auto updated = old;
@@ -829,7 +1236,7 @@ void Store::bind_pgs(const wire::BindPGsRequest& request, wire::SpaceResponse& r
 }
 
 void Store::unbind_pgs(const wire::BindPGsRequest& request, wire::SpaceResponse& response) {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     impl_->check_space_revision(request);
     if (impl_->fha_blob_catalog) {
         throw Error(wire::CONFLICT, "FHA Blob allocations may reference these PGs; unbinding requires catalog-aware migration");
@@ -873,7 +1280,7 @@ void Store::unbind_pgs(const wire::BindPGsRequest& request, wire::SpaceResponse&
 }
 
 void Store::list_pg_pool(const wire::ListPGPoolRequest& request, wire::ListPGPoolResponse& response) const {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     impl_->ensure_available();
     const auto limit = request.limit() ? request.limit() : 100;
     if (request.start() > placement::pg_count || limit > 1000) throw Error(wire::INVALID_ARGUMENT, "invalid global PG page");
@@ -896,7 +1303,7 @@ void Store::list_pg_pool(const wire::ListPGPoolRequest& request, wire::ListPGPoo
 }
 
 void Store::list_spaces(const wire::ListSpacesRequest& request, wire::ListSpacesResponse& response) const {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     impl_->ensure_available();
     response.Clear();
     response.mutable_status();
@@ -906,7 +1313,7 @@ void Store::list_spaces(const wire::ListSpacesRequest& request, wire::ListSpaces
 }
 
 void Store::list_pgs(const wire::ListPGsRequest& request, wire::ListPGsResponse& response) const {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     const auto& state = impl_->find_space(request.name());
     const auto limit = request.limit() ? request.limit() : 100;
     if (request.start() > placement::pg_count || limit > 1000) throw Error(wire::INVALID_ARGUMENT, "invalid PG page");
@@ -928,7 +1335,7 @@ void Store::list_pgs(const wire::ListPGsRequest& request, wire::ListPGsResponse&
 }
 
 void Store::allocate_blobs(const wire::AllocateBlobsRequest& request, wire::AllocateBlobsResponse& response) {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     impl_->require_legacy_blob_allocator();
     const auto& state = impl_->find_space(request.name());
     const auto count = request.count() ? request.count() : 1;
@@ -949,7 +1356,7 @@ void Store::allocate_blobs(const wire::AllocateBlobsRequest& request, wire::Allo
 }
 
 void Store::create_blob(const wire::CreateBlobRequest& request, wire::CreateBlobResponse& response) {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     impl_->require_legacy_blob_allocator();
     const auto& state = impl_->find_space(request.space());
     const auto count = request.has_preallocate_chunks() ? request.preallocate_chunks() : 1;
@@ -972,7 +1379,7 @@ void Store::create_blob(const wire::CreateBlobRequest& request, wire::CreateBlob
 }
 
 void Store::allocate_chunks(const wire::AllocateChunksRequest& request, wire::AllocateChunksResponse& response) {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     impl_->require_legacy_blob_allocator();
     const auto& state = impl_->find_space(request.name());
     const auto count = request.count() ? request.count() : 1;
@@ -991,7 +1398,7 @@ void Store::allocate_chunks(const wire::AllocateChunksRequest& request, wire::Al
 
 void Store::locate_chunk(const wire::LocateChunkRequest& request, wire::LocateChunkResponse& response) const {
     const auto id = placement::decode_id(request.chunk_id());
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     const auto& state = impl_->find_space(request.name());
     if (id.space != state.space().id() || !placement::owns_blob(state, id.sequence) || !placement::owns_pg(state, id.pg)) {
         throw Error(wire::NOT_FOUND, "chunk ID does not belong to this space's allocated namespace");
@@ -1007,7 +1414,7 @@ void Store::locate_chunk(const wire::LocateChunkRequest& request, wire::LocateCh
 
 void Store::plan_blob(const std::string& space, std::uint64_t seq_id, std::uint32_t chunk_count,
                       wire::CreateBlobResponse& response) const {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     const auto& state = impl_->read_space(space);
     if (!seq_id || seq_id > ChunkId::max_sequence) throw Error(wire::INVALID_ARGUMENT, "Blob sequence must be in 1..2^48-1");
     if (chunk_count > 1024) throw Error(wire::INVALID_ARGUMENT, "planned chunk count must be in 0..1024");
@@ -1032,7 +1439,7 @@ void Store::plan_blob(const std::string& space, std::uint64_t seq_id, std::uint3
 
 void Store::plan_blob_chunks(const wire::AllocateChunksRequest& request, std::uint32_t expected_space_id,
                              wire::AllocateChunksResponse& response) const {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     const auto& state = impl_->read_space(request.name());
     if (expected_space_id > 255 || !request.seq_id() || request.seq_id() > ChunkId::max_sequence) {
         throw Error(wire::INVALID_ARGUMENT, "invalid expected Space ID or Blob sequence");
@@ -1053,7 +1460,7 @@ void Store::plan_blob_chunks(const wire::AllocateChunksRequest& request, std::ui
 void Store::locate_allocated_chunk(const wire::LocateChunkRequest& request, std::uint32_t expected_space_id,
                                   wire::LocateChunkResponse& response) const {
     const auto id = placement::decode_id(request.chunk_id());
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     const auto& state = impl_->read_space(request.name());
     if (expected_space_id > 255) throw Error(wire::INVALID_ARGUMENT, "expected Space ID exceeds 8 bits");
     if (state.space().id() != expected_space_id) throw Error(wire::CONFLICT, "local Space ID does not match the FHA Blob catalog");
@@ -1071,13 +1478,14 @@ void Store::locate_allocated_chunk(const wire::LocateChunkRequest& request, std:
 }
 
 std::uint64_t Store::legacy_blob_sequence_high_water() const {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     impl_->ensure_available();
     return impl_->catalog.reserved_blob_sequence();
 }
 
 void Store::enable_fha_blob_catalog() {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
+    if (impl_->fha_blob_catalog) return;
     impl_->ensure_available();
     if (impl_->catalog.reserved_blob_sequence() != 0) {
         throw Error(wire::CONFLICT, "legacy Blob reservations exist; explicit migration is required before enabling FHA Blob metadata");
@@ -1102,7 +1510,7 @@ bool contains_replica(const wire::PlacementGroup& pg, const std::string& id) {
 }
 
 void Store::list_recoveries(const wire::ListRecoveriesRequest& request, wire::ListRecoveriesResponse& response) const {
-    std::lock_guard lock(impl_->mutex); impl_->ensure_available();
+    auto guard = impl_->lock(); impl_->ensure_available();
     const auto limit = request.limit() ? request.limit() : 100;
     if (limit > 1000) throw Error(wire::INVALID_ARGUMENT, "recovery page exceeds 1000");
     response.Clear(); response.mutable_status(); response.set_revision(impl_->catalog.revision());
@@ -1116,7 +1524,7 @@ void Store::list_recoveries(const wire::ListRecoveriesRequest& request, wire::Li
 }
 
 void Store::retirement_directives(const std::string& server, wire::ServerHeartbeatRequest& request) const {
-    std::lock_guard lock(impl_->mutex); impl_->ensure_available();
+    auto guard = impl_->lock(); impl_->ensure_available();
     std::map<std::uint32_t, std::uint64_t> retired;
     for (const auto& job : impl_->catalog.recoveries()) {
         if (job.phase() == wire::RECOVERED && contains_replica(job.old_pg(), server) && !contains_replica(job.new_pg(), server)) retired[job.pg_id()] = job.id();
@@ -1126,7 +1534,26 @@ void Store::retirement_directives(const std::string& server, wire::ServerHeartbe
 
 void Store::plan_recoveries(std::uint64_t now, std::uint64_t grace, std::uint32_t scan_limit) {
     if (!grace || !scan_limit || scan_limit > 4096) throw Error(wire::INVALID_ARGUMENT, "invalid recovery scheduler limits");
-    std::lock_guard lock(impl_->mutex); impl_->ensure_available();
+    auto guard = impl_->lock(); impl_->ensure_available();
+    impl_->require_configuration_writer();
+    if (impl_->fha_configuration) {
+        auto candidate = impl_->catalog;
+        auto* failures = candidate.mutable_failures();
+        for (const auto& server : impl_->topology.servers()) {
+            const auto live = impl_->live_servers.find(server.id());
+            if (live == impl_->live_servers.end()) continue;
+            auto found = std::find_if(failures->begin(), failures->end(), [&](const auto& f) { return f.server_id() == server.id(); });
+            if (live->second.status.error().empty()) {
+                if (found != failures->end()) failures->erase(found);
+            } else if (found == failures->end()) {
+                auto* item = failures->Add(); item->set_server_id(server.id());
+                item->set_since_unix_ms(live->second.status.failure_since_unix_ms());
+            }
+        }
+        if (candidate.SerializeAsString() != impl_->catalog.SerializeAsString()) {
+            impl_->persist_catalog(candidate); impl_->catalog.Swap(&candidate);
+        }
+    }
     if (impl_->catalog.spaces().empty() || impl_->catalog.failures().empty()) return;
     std::set<std::string> failed;
     for (const auto& failure : impl_->catalog.failures()) {
@@ -1210,7 +1637,7 @@ void Store::plan_recoveries(std::uint64_t now, std::uint64_t grace, std::uint32_
 
 void Store::advance_recovery(std::uint64_t id, wire::RecoveryPhase expected, wire::RecoveryPhase next,
                              const std::string& cursor, std::uint64_t chunks, std::uint64_t bytes) {
-    std::lock_guard lock(impl_->mutex); impl_->ensure_available();
+    auto guard = impl_->lock(); impl_->require_configuration_writer();
     auto candidate = impl_->catalog;
     auto found = std::find_if(candidate.mutable_recoveries()->begin(), candidate.mutable_recoveries()->end(), [&](const auto& job) { return job.id() == id; });
     if (found == candidate.mutable_recoveries()->end()) throw Error(wire::NOT_FOUND, "recovery not found");
@@ -1230,7 +1657,7 @@ void Store::advance_recovery(std::uint64_t id, wire::RecoveryPhase expected, wir
 }
 
 void Store::recovery_error(std::uint64_t id, const std::string& error) {
-    std::lock_guard lock(impl_->mutex); impl_->ensure_available();
+    auto guard = impl_->lock(); impl_->require_configuration_writer();
     auto candidate = impl_->catalog;
     for (auto& job : *candidate.mutable_recoveries()) {
         if (job.id() != id || job.phase() == wire::RECOVERED) continue;
@@ -1242,7 +1669,7 @@ void Store::recovery_error(std::uint64_t id, const std::string& error) {
 }
 
 void Store::record_heartbeat(const wire::HeartbeatReport& request) {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     auto& server = impl_->checked_probe(request.server_id(), request.endpoint(), request.config_revision());
     if (request.ByteSizeLong() > max_config_bytes) throw Error(wire::INVALID_ARGUMENT, "heartbeat exceeds 16 MiB");
     if (request.disks_size() != server.disks_size()) {
@@ -1264,7 +1691,7 @@ void Store::record_heartbeat(const wire::HeartbeatReport& request) {
         observed->set_observed_unix_ms(observed_at);
         if (report.healthy()) observed->clear_error();
     }
-    if (std::any_of(impl_->catalog.failures().begin(), impl_->catalog.failures().end(), [&](const auto& f) { return f.server_id() == server.id(); })) {
+    if (!impl_->fha_configuration && std::any_of(impl_->catalog.failures().begin(), impl_->catalog.failures().end(), [&](const auto& f) { return f.server_id() == server.id(); })) {
         auto candidate = impl_->catalog;
         auto* failures = candidate.mutable_failures();
         for (auto it = failures->begin(); it != failures->end();) {
@@ -1284,7 +1711,7 @@ void Store::record_heartbeat(const wire::HeartbeatReport& request) {
 
 void Store::record_probe_failure(const std::string& server_id, const std::string& endpoint,
                                  std::uint64_t config_revision, const std::string& error) {
-    std::lock_guard lock(impl_->mutex);
+    auto guard = impl_->lock();
     impl_->checked_probe(server_id, endpoint, config_revision);
     Impl::LiveServer next;
     const auto existing = impl_->live_servers.find(server_id);
@@ -1293,10 +1720,11 @@ void Store::record_probe_failure(const std::string& server_id, const std::string
     const auto now = wall_milliseconds();
     auto failure = std::find_if(impl_->catalog.failures().begin(), impl_->catalog.failures().end(), [&](const auto& f) { return f.server_id() == server_id; });
     std::uint64_t since = now;
-    if (failure == impl_->catalog.failures().end()) {
+    if (failure == impl_->catalog.failures().end() && !impl_->fha_configuration) {
         auto candidate = impl_->catalog; auto* item = candidate.add_failures(); item->set_server_id(server_id); item->set_since_unix_ms(now);
         impl_->persist_catalog(candidate); impl_->catalog.Swap(&candidate);
-    } else since = failure->since_unix_ms();
+    } else if (failure != impl_->catalog.failures().end()) since = failure->since_unix_ms();
+    else if (!next.status.error().empty() && next.status.failure_since_unix_ms()) since = next.status.failure_since_unix_ms();
     next.status.set_failure_since_unix_ms(since);
     next.status.set_last_probe_unix_ms(now);
     next.status.set_error(error.empty() ? "FServer probe failed" : error.substr(0, 4096));

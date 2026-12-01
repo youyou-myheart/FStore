@@ -73,7 +73,7 @@ def verify(root):
     second_disk.mkdir()
     config = root / "cluster.pbtxt"
     seed(config, server_endpoint, second_endpoint, disk, second_disk)
-    master = Process([BUILD / "fmaster", f"--data-dir={data}", f"--listen={master_endpoint}",
+    master = Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={data}", f"--listen={master_endpoint}",
                       f"--config={config}", "--heartbeat-timeout-ms=1000", "--heartbeat-interval-ms=100",
                       "--probe-timeout-ms=1500"],
                      master_endpoint, root / "master.log")
@@ -164,7 +164,7 @@ def verify(root):
         assert set(config_servers()) == {"s1", "s2"}
 
         # A second master cannot take ownership of the same metadata directory.
-        duplicate = subprocess.run([BUILD / "fmaster", f"--data-dir={data}", f"--listen={endpoint()}"],
+        duplicate = subprocess.run([BUILD / "fmaster", "--role=legacy", f"--data-dir={data}", f"--listen={endpoint()}"],
                                    capture_output=True, timeout=5)
         assert duplicate.returncode != 0, duplicate.stdout
 
@@ -271,7 +271,7 @@ def verify(root):
     damaged = bytearray(snapshot_file.read_bytes())
     damaged[-1] ^= 1
     snapshot_file.write_bytes(damaged)
-    result = subprocess.run([BUILD / "fmaster", f"--data-dir={corrupted}", f"--listen={endpoint()}"],
+    result = subprocess.run([BUILD / "fmaster", "--role=legacy", f"--data-dir={corrupted}", f"--listen={endpoint()}"],
                             capture_output=True, timeout=5)
     assert result.returncode != 0, result.stdout
 

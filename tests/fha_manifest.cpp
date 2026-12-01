@@ -59,6 +59,53 @@ struct Cluster {
     Cluster() { for (auto& node : nodes) { node = std::make_shared<MemoryReplica>(); replicas.push_back(node); } }
 };
 
+std::string control_record(unsigned kind, std::uint64_t lsn, std::string_view suffix = {}) {
+    std::string bytes = "FJM1"; bytes.push_back(static_cast<char>(kind));
+    const auto size = 8 + suffix.size();
+    for (int shift = 24; shift >= 0; shift -= 8) bytes.push_back(static_cast<char>(size >> shift));
+    for (int shift = 56; shift >= 0; shift -= 8) bytes.push_back(static_cast<char>(lsn >> shift));
+    bytes.append(suffix);
+    std::uint32_t checksum = ~0U;
+    for (const unsigned char byte : bytes) {
+        checksum ^= byte;
+        for (int bit = 0; bit < 8; ++bit) checksum = (checksum >> 1) ^ (0xedb88320U & (0U - (checksum & 1U)));
+    }
+    checksum = ~checksum;
+    for (int shift = 24; shift >= 0; shift -= 8) bytes.push_back(static_cast<char>(checksum >> shift));
+    return bytes;
+}
+void internal_control_rollover_and_terminal_validation() {
+    Cluster c; ShardJournal writer(c.replicas, "control", 256); writer.prepare(); writer.activate();
+    writer.append(1, std::string(222, 'x')); // Leaves less than a control record.
+    writer.checkpoint(1, "snapshot");
+    check(writer.current_tail().log_sequence == 2 && writer.last_lsn() == 1, "checkpoint barrier did not roll LogChunk");
+    writer.append(2, "tail"); writer.step_down();
+    unit::expect<Conflict>([&] { writer.append(3, "bad"); });
+    unit::expect<Conflict>([&] { writer.heartbeat(); });
+    unit::expect<Conflict>([&] { writer.checkpoint(2, "bad"); });
+    const auto result = ShardJournal::tail(c.replicas, "control");
+    check(result.has_checkpoint && result.last_lsn == 2 && result.entries.size() == 1 && result.entries.front().data == "tail",
+          "internal controls escaped into replay after rollover");
+    ShardJournal successor(c.replicas, "next", 256); successor.prepare("control"); successor.activate(); successor.append(3, "resumed");
+    check(ShardJournal::tail(c.replicas, "next").last_lsn == 3, "StepDown incorrectly terminated the successor generation");
+}
+void malformed_internal_operations_fail_closed() {
+    const std::vector<std::string> invalid{
+        control_record(11, 2), control_record(12, 2), // Future control LSN.
+        control_record(11, 1, "garbage"), control_record(12, 1, "garbage"),
+        control_record(255, 1), // Unknown operations cannot be ignored.
+        control_record(12, 1) + control_record(4, 2, "after step-down"),
+        control_record(12, 1) + control_record(6, 1),
+        control_record(12, 1) + control_record(11, 1),
+    };
+    for (const auto& bytes : invalid) {
+        Cluster c; ShardJournal writer(c.replicas, "invalid"); writer.prepare(); writer.activate(); writer.append(1, "user");
+        for (const auto& node : c.nodes) node->chunks.at("invalid-l0").data += bytes;
+        unit::expect<Corrupt>([&] { ShardJournal::tail(c.replicas, "invalid"); });
+        unit::expect<Corrupt>([&] { ShardJournal::recover(c.replicas, "invalid"); });
+    }
+}
+
 void checkpoint_and_takeover() {
     Cluster c; ShardJournal first(c.replicas, "first"); first.prepare();
     check(first.activate().last_lsn == 0, "initial state is not empty");
@@ -358,7 +405,9 @@ void activation_probes_dead_voters_once_and_restores_membership() {
 }
 
 int main() {
-    return unit::run({{"checkpoint_and_takeover", checkpoint_and_takeover},
+    return unit::run({{"internal_control_rollover_and_terminal_validation", internal_control_rollover_and_terminal_validation},
+        {"malformed_internal_operations_fail_closed", malformed_internal_operations_fail_closed},
+        {"checkpoint_and_takeover", checkpoint_and_takeover},
         {"quorum_intersection", quorum_intersection_keeps_committed_prefix},
         {"interrupted_takeover", interrupted_takeover_and_late_activation},
         {"uncertain_write", uncertain_write_is_adopted_and_generation_poisoned},

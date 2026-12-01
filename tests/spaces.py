@@ -29,7 +29,7 @@ def verify(root):
         f'servers {{ id: "s{i}" endpoint: {json.dumps(addresses[i + 1])} '
         f'datacenter: "{dc}" disks {{ id: "d" path: {json.dumps(str(disks[i]))} }} }}'
         for i, dc in enumerate(("a", "a", "b"))))
-    master = Process([BUILD / "fmaster", f"--data-dir={data}", f"--config={config}",
+    master = Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={data}", f"--config={config}",
                       f"--listen={addresses[0]}", "--heartbeat-interval-ms=100",
                       "--heartbeat-timeout-ms=1000", "--probe-timeout-ms=300"], addresses[0], root / "master.log")
     nodes = [Process([BUILD / "chunk_server", disks[i], addresses[i + 1], f"--server-id=s{i}"],

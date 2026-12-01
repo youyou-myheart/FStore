@@ -1,4 +1,7 @@
-#include "fmaster_blob.hpp"
+#include "fmeta_shard.hpp"
+#include "replicated_kv.hpp"
+#include "fmaster_store.hpp"
+#include "fha_instance.hpp"
 #include "fmaster_fixture.hpp"
 #include "chunk_id.hpp"
 #include "unit.hpp"
@@ -57,8 +60,9 @@ struct Fixture {
     wire::Space space;
     std::array<std::shared_ptr<Voter>, 5> voters;
     std::vector<std::shared_ptr<fha::Replica>> replicas;
-    std::unique_ptr<fha::Shard> primary;
-    std::unique_ptr<master::BlobCatalog> catalog;
+    std::unique_ptr<fha::Instance> primary;
+    std::unique_ptr<chunkstore::kv::DB> db;
+    std::unique_ptr<chunkstore::meta::Shard> catalog;
     Fixture(std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges = {{0, 16}},
             std::string layout = "catalog-layout-all-v1")
         : store(directory.path / "master", {}, std::chrono::hours(1)), space(configure(store)) {
@@ -67,10 +71,11 @@ struct Fixture {
             replicas.push_back(voters[i]);
         }
         primary = make_shard("primary"); primary->bootstrap(); primary->campaign();
-        catalog = std::make_unique<master::BlobCatalog>(*primary, store, 0, 16, std::move(ranges), std::move(layout));
+        db = std::make_unique<chunkstore::kv::DB>(*primary);
+        catalog = std::make_unique<chunkstore::meta::Shard>(*db, store, 0, 16, std::move(ranges), std::move(layout));
     }
-    std::unique_ptr<fha::Shard> make_shard(const std::string& node, const std::string& root = "blob-root-0") {
-        return std::make_unique<fha::Shard>(replicas, root, node, fha::max_chunk_bytes, std::make_unique<fha::KvFsm>());
+    std::unique_ptr<fha::Instance> make_shard(const std::string& node, const std::string& root = "blob-root-0") {
+        return std::make_unique<fha::Instance>(replicas, root, node, fha::max_chunk_bytes, std::make_unique<fha::KvFsm>());
     }
     void heal() { for (auto& voter : voters) { voter->online = true; voter->lose_log_reply = false; } }
 };
@@ -80,21 +85,21 @@ wire::CreateBlobRequest create_request(unsigned count = 3, const std::string& to
     request.set_space("logs"); request.set_preallocate_chunks(count); request.set_shard_id(shard); request.set_request_id(token);
     return request;
 }
-wire::CreateBlobResponse create(master::BlobCatalog& catalog, unsigned count = 3, const std::string& token = {}, unsigned shard = 0) {
+wire::CreateBlobResponse create(chunkstore::meta::Shard& catalog, unsigned count = 3, const std::string& token = {}, unsigned shard = 0) {
     wire::CreateBlobResponse result; catalog.create_blob(create_request(count, token, shard), result); return result;
 }
 wire::AllocateChunksRequest extension(std::uint64_t sequence, unsigned count = 2, const std::string& token = {}) {
     wire::AllocateChunksRequest request;
     request.set_name("logs"); request.set_seq_id(sequence); request.set_count(count); request.set_request_id(token); return request;
 }
-wire::AllocateChunksResponse extend(master::BlobCatalog& catalog, const wire::AllocateChunksRequest& request) {
+wire::AllocateChunksResponse extend(chunkstore::meta::Shard& catalog, const wire::AllocateChunksRequest& request) {
     wire::AllocateChunksResponse result; catalog.allocate_chunks(request, result); return result;
 }
-wire::GetBlobResponse get(master::BlobCatalog& catalog, std::uint64_t sequence, bool stale = false) {
+wire::GetBlobResponse get(chunkstore::meta::Shard& catalog, std::uint64_t sequence, bool stale = false) {
     wire::GetBlobRequest request; request.set_space("logs"); request.set_seq_id(sequence); request.set_allow_stale(stale);
     wire::GetBlobResponse result; catalog.get_blob(request, result); return result;
 }
-wire::ListBlobChunksResponse page(master::BlobCatalog& catalog, const wire::ListBlobChunksRequest& request) {
+wire::ListBlobChunksResponse page(chunkstore::meta::Shard& catalog, const wire::ListBlobChunksRequest& request) {
     wire::ListBlobChunksResponse result; catalog.list_blob_chunks(request, result); return result;
 }
 std::vector<std::string> ids(const google::protobuf::RepeatedPtrField<wire::ChunkRoute>& routes) {
@@ -214,7 +219,8 @@ void snapshot_and_takeover_restore_catalog_and_dedup() {
     const auto expected = get(*f.catalog, created.blob().seq_id()).blob();
     const auto lsn = f.primary->status().last_applied;
     auto replacement = f.make_shard("replacement"); replacement->campaign();
-    master::BlobCatalog catalog(*replacement, f.store, 0, 16, {{0, 16}}, "catalog-layout-all-v1");
+    chunkstore::kv::DB database(*replacement);
+    chunkstore::meta::Shard catalog(database, f.store, 0, 16, {{0, 16}}, "catalog-layout-all-v1");
     const auto recovered = get(catalog, created.blob().seq_id());
     check(recovered.blob().SerializeAsString() == expected.SerializeAsString() && recovered.applied_lsn() == lsn,
           "checkpoint plus log replay lost Blob metadata");
@@ -233,7 +239,8 @@ void snapshot_and_takeover_restore_catalog_and_dedup() {
 void follower_reads_are_explicitly_stale_and_old_leader_is_fenced() {
     Fixture f; const auto created = create(*f.catalog, 2, "cached-create");
     auto follower = f.make_shard("follower"); follower->catch_up();
-    master::BlobCatalog standby(*follower, f.store, 0, 16, {{0, 16}}, "catalog-layout-all-v1");
+    chunkstore::kv::DB database(*follower);
+    chunkstore::meta::Shard standby(database, f.store, 0, 16, {{0, 16}}, "catalog-layout-all-v1");
     const auto initial = get(standby, created.blob().seq_id(), true);
     check(!initial.leader() && initial.blob().chunk_count() == 2, "standby stale read returned wrong state/role");
     unit::expect<std::exception>([&] { (void)get(standby, created.blob().seq_id()); });
@@ -271,7 +278,8 @@ void unknown_quorum_write_is_atomic_and_retryable_after_recovery() {
     f.heal();
     auto recovered = f.make_shard("recovered"); recovered->campaign();
     check(recovered->status().last_applied == applied + 1, "recovery did not adopt the persisted atomic catalog transaction");
-    master::BlobCatalog catalog(*recovered, f.store, 0, 16, {{0, 16}}, "catalog-layout-all-v1");
+    chunkstore::kv::DB database(*recovered);
+    chunkstore::meta::Shard catalog(database, f.store, 0, 16, {{0, 16}}, "catalog-layout-all-v1");
     const auto recovered_lsn = recovered->status().last_applied;
     wire::CreateBlobResponse retry; catalog.create_blob(request, retry);
     check(retry.blob().seq_id() != existing.blob().seq_id() && retry.chunks_size() == 4 &&
@@ -301,7 +309,8 @@ void locate_rejects_unissued_ids_inside_valid_namespace() {
 void shards_allocate_globally_unique_hash_owned_sequences() {
     Fixture f({{0, 8}}, "catalog-layout-split-v1");
     auto second = f.make_shard("second", "blob-root-1"); second->bootstrap(); second->campaign();
-    master::BlobCatalog catalog(*second, f.store, 1, 16, {{8, 16}}, "catalog-layout-split-v1");
+    chunkstore::kv::DB database(*second);
+    chunkstore::meta::Shard catalog(database, f.store, 1, 16, {{8, 16}}, "catalog-layout-split-v1");
     std::set<std::uint64_t> sequences; std::set<std::string> chunks;
     for (unsigned i = 0; i < 20; ++i) for (unsigned shard = 0; shard < 2; ++shard) {
         const auto result = create(shard ? catalog : *f.catalog, 2, "request-" + std::to_string(i), shard);
@@ -319,7 +328,7 @@ void changed_space_identity_specification_and_layout_are_rejected() {
     for (const bool changed_id : {true, false}) {
         master::Store other(f.directory.path / (changed_id ? "different-id" : "different-spec"), {}, std::chrono::hours(1));
         configure(other, changed_id, changed_id ? 65536 : 131072);
-        master::BlobCatalog conflicting(*f.primary, other, 0, 16, {{0, 16}}, "catalog-layout-all-v1");
+        chunkstore::meta::Shard conflicting(*f.db, other, 0, 16, {{0, 16}}, "catalog-layout-all-v1");
         wire::AllocateChunksResponse response; response.add_chunks()->set_chunk_id("sentinel");
         const auto request = extension(created.blob().seq_id(), 1);
         rejected(response, wire::CONFLICT, [&] { conflicting.allocate_chunks(request, response); });
@@ -334,7 +343,7 @@ void changed_space_identity_specification_and_layout_are_rejected() {
     // Validation may occur at construction or the first operation, but the
     // persisted layout must forbid a different allocator from making progress.
     unit::expect<std::exception>([&] {
-        master::BlobCatalog conflicting(*f.primary, f.store, 0, 16, {{0, 16}}, "different-routing-layout");
+        chunkstore::meta::Shard conflicting(*f.db, f.store, 0, 16, {{0, 16}}, "different-routing-layout");
         (void)create(conflicting, 1);
     });
     check(f.primary->status().last_applied == applied, "layout change wrote another allocator state");

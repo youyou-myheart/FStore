@@ -42,11 +42,11 @@ void defaults_and_fragmented_ranges() {
     const auto loaded = chunkstore::fha::load_control_config(path);
     check(loaded.capacity() == chunkstore::fha::max_chunk_bytes && loaded.rpc_timeout_ms() == 100 &&
           loaded.heartbeat_interval_ms() == 100 && loaded.election_timeout_ms() == 1000 && loaded.automatic_election() &&
-          loaded.kv_fsm(),
+          loaded.kv_fsm() && loaded.replicate_configuration() && loaded.configuration_shard_id() == 1,
           "missing bootstrap defaults");
     config.set_automatic_election(false); config.set_kv_fsm(false); save(path, config);
     const auto manual = chunkstore::fha::load_control_config(path);
-    check(!manual.automatic_election() && manual.rpc_timeout_ms() == 1000 && !manual.kv_fsm(), "manual opaque mode defaults changed");
+    check(!manual.automatic_election() && manual.rpc_timeout_ms() == 1000 && !manual.kv_fsm() && !manual.replicate_configuration(), "manual opaque mode defaults changed");
     config.set_automatic_election(true); config.set_heartbeat_interval_ms(20); config.set_election_timeout_ms(300);
     save(path, config);
     check(chunkstore::fha::load_control_config(path).rpc_timeout_ms() == 20, "automatic RPC budget exceeds heartbeat interval");
@@ -61,6 +61,8 @@ void invalid_membership_and_mapping() {
     Directory root; const auto path = root.path / "fha.pbtxt";
     using Mutation = std::function<void(control::Config&)>;
     for (const auto& mutate : std::vector<Mutation>{
+        [](auto& c) { c.set_configuration_shard_id(99); },
+        [](auto& c) { c.set_kv_fsm(false); c.set_replicate_configuration(true); },
         [](auto& c) { c.clear_node_id(); }, [](auto& c) { c.set_node_id("../bad"); },
         [](auto& c) { c.set_node_id("."); }, [](auto& c) { c.set_node_id(".."); },
         [](auto& c) { c.set_node_id(std::string(129, 'a')); },

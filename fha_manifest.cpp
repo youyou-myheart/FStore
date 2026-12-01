@@ -11,7 +11,7 @@ namespace {
 constexpr unsigned quorum = 3;
 constexpr unsigned max_parent_depth = 64;
 constexpr std::string_view frame_magic = "FJM1";
-enum class Kind : unsigned char { Header = 1, LogRef = 2, CheckpointRef = 3, Entry = 4, Checkpoint = 5, Heartbeat = 6, BaseCheckpointRef = 7, Activation = 8, Ready = 9, HeaderV2 = 10 };
+using Kind = JournalOperation;
 
 void replicas_valid(const std::vector<std::shared_ptr<Replica>>& replicas) {
     std::set<const Replica*> seen;
@@ -227,6 +227,26 @@ ReadPrefix read_prefix(const std::vector<std::shared_ptr<Replica>>& replicas, co
     return {std::move(copies.front()), confirmed, sealed >= quorum};
 }
 
+bool user_record(const Record& record, std::uint64_t& last, bool& stepped_down) {
+    if (stepped_down) throw Corrupt("log record follows terminal StepDown");
+    auto payload = record.payload;
+    const auto lsn = take64(payload);
+    switch (record.kind) {
+    case Kind::UserCommand:
+        if (last == UINT64_MAX || lsn != last + 1) throw Corrupt("noncontiguous user log LSN");
+        last = lsn;
+        return true;
+    case Kind::Heartbeat:
+    case Kind::CheckpointBarrier:
+    case Kind::StepDown:
+        if (!payload.empty() || lsn != last) throw Corrupt("invalid FHA control payload or LSN");
+        stepped_down = record.kind == Kind::StepDown;
+        return false;
+    default:
+        throw Corrupt("unknown or misplaced log operation");
+    }
+}
+
 struct ManifestPlan {
     bool materialized = false;
     bool activated = false;
@@ -292,6 +312,7 @@ Recovery recover_generation(const std::vector<std::shared_ptr<Replica>>& replica
     }
     if (plan.materialized && !plan.activated) { ancestors.erase(manifest); return result; }
     std::set<std::string> references;
+    bool stepped_down = false;
     for (std::size_t i = 1; i < records.size(); ++i) {
         const auto& record = records[i];
         if (record.kind == Kind::Activation || record.kind == Kind::Ready) {
@@ -305,14 +326,9 @@ Recovery recover_generation(const std::vector<std::shared_ptr<Replica>>& replica
         if (record.kind == Kind::LogRef) {
             if (result.last_lsn == UINT64_MAX || lsn != result.last_lsn + 1) throw Corrupt("noncontiguous LogChunk reference");
             for (const auto& entry : entries) {
-                auto payload = entry.payload; const auto next = take64(payload);
-                if (entry.kind == Kind::Heartbeat) {
-                    if (!payload.empty() || next != result.last_lsn) throw Corrupt("invalid heartbeat LSN");
-                    continue;
+                if (user_record(entry, result.last_lsn, stepped_down)) {
+                    result.entries.push_back({result.last_lsn, std::string(entry.payload.substr(8))});
                 }
-                if (entry.kind != Kind::Entry) throw Corrupt("invalid log record kind");
-                if (result.last_lsn == UINT64_MAX || next != result.last_lsn + 1) throw Corrupt("noncontiguous log LSN");
-                result.entries.push_back({next, std::string(payload)}); result.last_lsn = next;
             }
         } else {
             if (entries.size() != 1 || entries.front().kind != Kind::Checkpoint) throw Corrupt("invalid checkpoint Chunk");
@@ -346,6 +362,7 @@ Recovery tail_generation(const std::vector<std::shared_ptr<Replica>>& replicas, 
     Recovery result;
     std::uint64_t certified = plan.activation_lsn;
     std::uint64_t log_sequence = 0;
+    bool stepped_down = false;
     std::size_t manifest_end = 13 + records.front().payload.size();
     if (progress) *progress = {{}, 0, 0, prefix.sealed};
     for (std::size_t i = 1; i < records.size(); ++i) {
@@ -368,16 +385,12 @@ Recovery tail_generation(const std::vector<std::shared_ptr<Replica>>& replicas, 
             certified = std::max(certified, lsn - 1);
             auto local = lsn - 1;
             for (const auto& entry : parse(content.bytes)) {
-                auto payload = entry.payload; const auto next = take64(payload);
-                if (entry.kind == Kind::Heartbeat) {
-                    if (!payload.empty() || next != local) throw Corrupt("invalid tailed heartbeat");
-                    // This heartbeat was emitted after append(next) returned
-                    // quorum success. Even one durable heartbeat is evidence.
-                    certified = std::max(certified, next);
-                } else if (entry.kind == Kind::Entry) {
-                    if (local == UINT64_MAX || next != local + 1) throw Corrupt("noncontiguous tailed log");
-                    local = next;
-                } else throw Corrupt("invalid tailed log record");
+                if (!user_record(entry, local, stepped_down)) {
+                    // Internal records are emitted only after preceding user
+                    // appends returned quorum success. They certify that user
+                    // prefix, even if this control append itself lost its ACK.
+                    certified = std::max(certified, local);
+                }
             }
             logs.push_back({lsn, std::move(content)});
         } else {
@@ -401,7 +414,7 @@ Recovery tail_generation(const std::vector<std::shared_ptr<Replica>>& replicas, 
         for (const auto& record : parse(log.prefix.bytes)) {
             end += 13 + record.payload.size();
             auto payload = record.payload; const auto lsn = take64(payload);
-            if (record.kind == Kind::Heartbeat || lsn <= result.checkpoint_lsn) continue;
+            if (record.kind != Kind::UserCommand || lsn <= result.checkpoint_lsn) continue;
             if (lsn != result.last_lsn + 1 || result.last_lsn == UINT64_MAX) throw Corrupt("noncontiguous committed tail");
             if (lsn > certified && end > log.prefix.confirmed) return result;
             result.entries.push_back({lsn, std::string(payload)}); result.last_lsn = lsn;
@@ -431,6 +444,15 @@ struct ShardJournal::Impl {
     }
     void require_active() const {
         if (!active || failed) throw Conflict("journal generation is not active; recover through a new election");
+    }
+    void append_control(Kind operation) {
+        require_active();
+        std::string payload; u64(payload, last);
+        const auto record = frame(operation, payload);
+        failed = true;
+        if (record.size() > capacity - log->size()) open_log();
+        log->append(record);
+        failed = false;
     }
     void open_log() {
         if (last == UINT64_MAX || next_log == UINT64_MAX) throw Conflict("journal LSN or log IDs exhausted");
@@ -500,7 +522,7 @@ Recovery ShardJournal::activate() {
     for (const auto& entry : recovered.entries) {
         if (impl_->last == UINT64_MAX || entry.lsn != impl_->last + 1) throw Corrupt("invalid recovered copy sequence");
         std::string payload; u64(payload, entry.lsn); payload.append(entry.data);
-        const auto record = frame(Kind::Entry, payload);
+        const auto record = frame(Kind::UserCommand, payload);
         if (record.size() > impl_->capacity) throw Conflict("recovered entry exceeds Chunk capacity");
         if (record.size() > impl_->capacity - impl_->log->size()) impl_->open_log();
         impl_->log->append(record); impl_->last = entry.lsn;
@@ -519,7 +541,7 @@ void ShardJournal::append(std::uint64_t lsn, std::string_view data) {
     impl_->require_active();
     if (impl_->last == UINT64_MAX || lsn != impl_->last + 1) throw Conflict("append LSN must follow committed tail");
     std::string payload; u64(payload, lsn); payload.append(data);
-    const auto record = frame(Kind::Entry, payload);
+    const auto record = frame(Kind::UserCommand, payload);
     if (record.size() > impl_->capacity) throw std::invalid_argument("log record exceeds Chunk capacity");
     impl_->failed = true;
     if (record.size() > impl_->capacity - impl_->log->size()) impl_->open_log();
@@ -527,14 +549,11 @@ void ShardJournal::append(std::uint64_t lsn, std::string_view data) {
     impl_->last = lsn; impl_->failed = false;
 }
 
-void ShardJournal::heartbeat() {
-    impl_->require_active();
-    std::string payload; u64(payload, impl_->last);
-    const auto record = frame(Kind::Heartbeat, payload);
-    impl_->failed = true;
-    if (record.size() > impl_->capacity - impl_->log->size()) impl_->open_log();
-    impl_->log->append(record);
-    impl_->failed = false;
+void ShardJournal::heartbeat() { impl_->append_control(Kind::Heartbeat); }
+
+void ShardJournal::step_down() {
+    impl_->append_control(Kind::StepDown);
+    impl_->active = false;
 }
 
 void ShardJournal::checkpoint(std::uint64_t lsn, std::string_view data) {
@@ -544,6 +563,9 @@ void ShardJournal::checkpoint(std::uint64_t lsn, std::string_view data) {
     const auto record = frame(Kind::Checkpoint, payload);
     if (record.size() > impl_->capacity) throw std::invalid_argument("checkpoint exceeds Chunk capacity");
     if (impl_->next_checkpoint == UINT64_MAX) throw Conflict("checkpoint IDs exhausted");
+    // A durable intent/barrier orders the checkpoint after all prior user
+    // commands. Only the sealed data + manifest reference publish completion.
+    impl_->append_control(Kind::CheckpointBarrier);
     impl_->failed = true;
     const auto name = impl_->id + "-c" + std::to_string(impl_->next_checkpoint++);
     Journal checkpoint(impl_->replicas, name, impl_->capacity, &impl_->available);

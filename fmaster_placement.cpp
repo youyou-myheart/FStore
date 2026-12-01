@@ -112,7 +112,14 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> blob_ranges;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> global_ranges;
     require(catalog.reserved_blob_sequence() <= ChunkId::max_sequence, "Blob sequence exceeds 48 bits");
+    std::set<std::uint32_t> all_shards;
     for (const auto& state : catalog.spaces()) {
+        const auto& named = state.space();
+        require(named.routing_version() == 0 || named.routing_version() == 2, "unknown Space routing version");
+        require(named.routing_version() == 2 ? !named.shard_ids().empty() : named.shard_ids().empty(), "invalid Space shard assignment");
+        std::uint32_t prior = 0;
+        for (auto id : named.shard_ids()) { require(id > prior && id <= 256 && all_shards.insert(id).second, "duplicate or invalid Space shard"); prior = id; }
+        require(named.initial_pgs() <= pg_count, "invalid initial PG count");
         require(state.reserved_sequence() == 0, "legacy Chunk sequence cannot appear in a 120-bit catalog");
         const auto& space = state.space();
         require(!space.name().empty() && space.name().size() <= 64 &&
@@ -232,6 +239,17 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
 }
 
 void validate_topology(const wire::SpaceCatalog& catalog, const wire::Topology& topology) {
+    std::map<std::uint32_t, std::uint32_t> assigned;
+    for (const auto& state : catalog.spaces()) {
+        const auto& space = state.space();
+        require((space.routing_version() == 2) == (topology.metadata().routing_version() == 2), "Space/topology routing versions differ");
+        for (auto id : space.shard_ids()) assigned.emplace(id, space.id());
+    }
+    if (topology.metadata().routing_version() == 2) {
+        require(assigned.size() == static_cast<std::size_t>(topology.metadata().shards_size()), "Space/Shard ownership incomplete");
+        for (const auto& shard : topology.metadata().shards()) require(shard.has_space_id() && assigned.contains(shard.id()) &&
+            assigned.at(shard.id()) == shard.space_id(), "Shard belongs to another Space");
+    }
     std::unordered_map<std::string, const wire::FServer*> servers;
     for (const auto& server : topology.servers()) servers.emplace(server.id(), &server);
     auto check_target = [&](const wire::ReplicaTarget& node) {

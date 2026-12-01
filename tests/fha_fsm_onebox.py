@@ -27,11 +27,11 @@ def verify(root):
         # Deliberately omit kv_fsm: the normal configuration enables the KV FSM.
         config.write_text("\n".join([
             f'node_id: "fsm-master-{i}"', "bucket_count: 16", "capacity: 16384",
-            "heartbeat_interval_ms: 100", "election_timeout_ms: 1000",
+            "heartbeat_interval_ms: 100", "election_timeout_ms: 1000", "replicate_configuration: false",
             *(f"meta_endpoints: {json.dumps(value)}" for value in addresses[:5]),
             'shards { id: 1 root_chunk_id: "fsm-root" buckets { begin: 0 end: 16 } }',
         ]))
-        masters.append(Process([BUILD / "fmaster", f"--data-dir={data}", f"--listen={addresses[5+i]}",
+        masters.append(Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={data}", f"--listen={addresses[5+i]}",
                                 f"--fha-config={config}"], addresses[5+i], root / f"master-{i}.log"))
 
     def cli(peer, command, *args, success=True):
@@ -208,6 +208,14 @@ def verify(root):
         assert last_lsn in (14, 15), last_lsn
         set_value(leader, "after-restart", "works", last_lsn + 1)
         eventually(lambda: has_value(follower, "after-restart", "works", last_lsn + 1), "post-restart replication")
+
+        stopped = cli(leader, "step-down", 1)
+        assert not stopped["shard"]["leader"] and int(stopped["shard"]["last_applied"]) == last_lsn + 1, stopped
+        handed_over = cli(follower, "campaign", 1)
+        assert handed_over["shard"]["leader"] and int(handed_over["shard"]["last_applied"]) == last_lsn + 1, handed_over
+        leader, follower = follower, leader
+        set_value(leader, "after-step-down", "applied", last_lsn + 2)
+        eventually(lambda: has_value(follower, "after-step-down", "applied", last_lsn + 2), "explicit StepDown and successor apply")
         assert not get(leader, "rejected")[0]
         print("PASS FHA FSM onebox: quorum propose/apply, follower Set replay, rollover, checkpoint, takeover, 3/5, restart")
     finally:

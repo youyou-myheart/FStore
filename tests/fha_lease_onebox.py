@@ -30,7 +30,7 @@ def verify(root):
             *(f"meta_endpoints: {json.dumps(value)}" for value in addresses[:5]),
             'shards { id: 1 root_chunk_id: "lease-root" buckets { begin: 0 end: 16 } }',
         ]))
-        masters.append(Process([BUILD / "fmaster", f"--data-dir={data}", f"--listen={addresses[5+i]}",
+        masters.append(Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={data}", f"--listen={addresses[5+i]}",
                                 f"--fha-config={config}"], addresses[5+i], root / f"master-{i}.log"))
 
     def cli(peer, command, *args, success=True):

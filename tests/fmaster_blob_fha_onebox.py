@@ -57,10 +57,10 @@ def verify(root):
             'shards { id: 1 root_chunk_id: "blob-root-1" buckets { begin: 0 end: 8 } }',
             'shards { id: 2 root_chunk_id: "blob-root-2" buckets { begin: 8 end: 16 } }',
         ]))
-        masters.append(Process([BUILD / "fmaster", f"--data-dir={directory}",
+        masters.append(Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={directory}",
                                 f"--listen={addresses[5+i]}", f"--config={topology}",
                                 f"--fha-config={config}", "--heartbeat-interval-ms=100",
-                                "--heartbeat-timeout-ms=1000", "--probe-timeout-ms=100"],
+                                "--heartbeat-timeout-ms=1000", "--probe-timeout-ms=100", "--recovery-interval-ms=60000"],
                                addresses[5+i], root / f"master-{i}.log"))
 
     def command(tool, peer, *args, success=True):
@@ -110,7 +110,11 @@ def verify(root):
         return recovered
 
     def healthy(peer):
-        servers = cli(peer, "list")["servers"]
+        result = subprocess.run([BUILD / "fmaster_cli", addresses[5+peer], "list"], capture_output=True, timeout=20)
+        if result.returncode:
+            assert b"FMaster error (CONFLICT):" in result.stderr, result.stderr
+            return False
+        servers = json.loads(result.stdout)["servers"]
         return len(servers) == 5 and all(server["online"] and
                                        all(disk["healthy"] for disk in server["disks"])
                                        for server in servers)
@@ -164,15 +168,14 @@ def verify(root):
     try:
         for process in voters + masters:
             process.start()
-        for peer in range(2):
-            eventually(lambda peer=peer: healthy(peer), f"master {peer} data-server health")
-            # Blob state is replicated; Space/PG topology still has a separate
-            # configuration store and must agree on both FMasters.
-            cli(peer, "space-create", "logs", 3, 65536, "--placement=single-dc")
         fha(0, "bootstrap", 1)
         fha(0, "bootstrap", 2)
         fha(0, "campaign", 1)
         fha(1, "campaign", 2)
+        for peer in range(2):
+            eventually(lambda peer=peer: healthy(peer), f"master {peer} data-server health")
+        cli(0, "space-create", "logs", 3, 65536, "--placement=single-dc")
+        eventually(lambda: cli(1, "spaces")["spaces"] == cli(0, "spaces")["spaces"], "Space replication")
 
         first = cli(0, "blob-create", "logs", 3, "--shard=1", "--request-id=create-first")
         sequence = int(first["blob"]["seq_id"])
@@ -195,8 +198,8 @@ def verify(root):
 
         # New bindings must not change already-issued IDs on a retry. Both
         # request-ID and explicit old-cursor retry paths use persisted records.
-        for peer in range(2):
-            cli(peer, "pg-bind", "logs", 7000000, 200)
+        cli(0, "pg-bind", "logs", 7000000, 200)
+        eventually(lambda: cli(1, "spaces")["spaces"] == cli(0, "spaces")["spaces"], "PG binding replication")
         assert ids(cli(0, "blob-create", "logs", 3, "--shard=1", "--request-id=create-first")) == ids(first)
         assert ids(cli(0, "allocate", "logs", sequence, initial_cursor, 3)) == ids(first)
         assert ids(cli(0, "allocate", "logs", sequence, next_cursor, 2, "--request-id=extend-first")) == ids(second)
@@ -289,6 +292,9 @@ def verify(root):
         cli(0, "blob-allocate", "logs", 1, "--shard=1", "--request-id=uncertain", success=False)
         assert int(state(0)["last_applied"]) == applied, "failed allocation was speculatively applied"
         cli(0, "blob-get", "logs", sequence, success=False)
+        backup_before = (root / "master-0/configuration.pb").read_bytes()
+        cli(0, "server-disable", "s0", success=False)
+        assert (root / "master-0/configuration.pb").read_bytes() == backup_before, "quorum loss fell back to local file"
         check_blob(0, sequence, 8, 1, True)
         assert page_ids(0, sequence, True) == known_ids
 

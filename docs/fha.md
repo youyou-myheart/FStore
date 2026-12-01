@@ -1,8 +1,10 @@
 # FHA：分片选主、日志与 KV 状态机
 
+部署已拆分：FMaster 使用一组 FHA 保存集群资源，FMeta 每个 shard 使用独立 FHA 保存 Blob/Chunk；FConfigSync 负责推送资源投影。下文历史 FMaster 多 shard 启动/控制示例须显式加 `--role=legacy`。新部署见 [FMaster/FMeta 说明](fmeta.md)。
+
 本版实现五副本 PaxosChunk、可追加 Manifest、日志与 checkpoint、日志心跳与自动选主、分片接管、静态 Blob 分桶，以及由 leader 提交、follower 追尾应用的 KV 状态机。
 
-默认启用 KV FSM。`Propose` 在日志取得 3/5 持久化确认后执行 `apply`，完成后回复客户端；follower 只读追尾已确认的日志，按 LSN 顺序应用到自己的 KV。FMaster 使用 `--fha-config` 且保持 `kv_fsm: true` 时，`CreateBlob`、`AllocateBlobs` 和 `AllocateChunks` 已接入该状态机，持久保存 Blob 元数据、分配游标及准确的 Chunk ID 列表。Space/PG 配置、拓扑和恢复调度状态仍由各 FMaster 的本地 Store 管理，尚未复制。
+默认启用 KV FSM。`Propose` 在日志取得 3/5 持久化确认后执行 `apply`，完成后回复客户端；follower 只读追尾已确认的日志，按 LSN 顺序应用到自己的 KV。FMaster 使用 `--fha-config` 且保持 `kv_fsm: true` 时，`CreateBlob`、`AllocateBlobs` 和 `AllocateChunks` 已接入该状态机，持久保存 Blob 元数据、分配游标及准确的 Chunk ID 列表。Space/PG、FServer/磁盘拓扑和恢复调度状态也通过 KV/FHA 提交，本地 Store 是内存投影，本地文件只保存已提交配置的备份。
 
 ## 数据结构
 
@@ -34,6 +36,77 @@ PaxosRoot 使用递增轮次和带随机启动身份的 proposer 构成 ballot�
 
 正常日志追加不修改 PaxosChunk。网络失败可能造成操作结果不确定；后续恢复允许保留完整但未收到成功回复的尾部，不允许丢失已确认的数据。调用方不能把超时解释成“肯定没有写入”。
 
+## 复制 KV 接口
+
+业务通过 `replicated_kv.hpp` 中的 `chunkstore::kv::DB` 访问复制 KV。一个业务 Shard 下接一个 DB，DB 下接一个 FHA 实例；`meta::Shard` 接收 `kv::DB&`，用 `Get/Scan/WriteBatch/Write` 操作目录，不构造 FHA command 或直接调用 `Instance::propose()`。FMaster 拓扑模块也使用 KV，其下有独立的 FHA 实例。
+
+```text
+业务 Shard（meta::Shard）
+  └── KV（kv::DB）
+        └── FHA（fha::Instance）
+              ├── LOG（ShardJournal / Manifest / checkpoint）
+              └── FSM（KvFsm）
+```
+
+| C++ 接口 | 行为 |
+|---|---|
+| `Put(key, value)` | 写入或覆盖，成功返回 LSN |
+| `Delete(key)` | 删除；key 不存在也可成功，并提交一个 LSN |
+| `Write(batch)` | 原子提交一个非空 WriteBatch，整批一个 LSN |
+| `Get(key, options={})` | 默认线性一致读；不存在返回 `std::nullopt`，空 value 与不存在区分 |
+| `Scan(prefix, after, limit, options={})` | 按字节序扫描前缀，游标排他；每页最多 4096 项 |
+| `ReadBarrier()` | 建立一次多数派心跳屏障，供同一个同步 owner 操作内的多次 Local 查询复用 |
+| `Checkpoint()` | 持久保存当前 FSM 及精确 applied LSN；需要 leader |
+| `GetState()` | 查询本地角色和 applied LSN，仅用于诊断 |
+
+```cpp
+namespace kv = chunkstore::kv;
+// shard 必须绑定 KvFsm；选主、追尾由 FHA ControlService 调度。
+// DB、WriteBatch 以及返回值均在 shard 的固定 OS owner 线程使用和释放。
+kv::DB db(shard);
+const auto first_lsn = db.Put("key", "value");
+const auto value = db.Get("key");  // 默认先确认多数派；需要当前 leader。
+
+kv::WriteBatch batch;
+batch.Put("blob/123", blob_metadata);
+batch.Put("chunk/123/0", chunk_id);
+batch.Delete("obsolete/key");
+const auto batch_lsn = db.Write(batch);
+
+const auto stale = db.Get("key", {kv::ReadConsistency::Local});
+const auto rows = db.Scan("blob/", std::nullopt, 100);
+db.Checkpoint();
+```
+
+WriteBatch 支持 `Put/Delete/Clear/Count/Empty/Contains`，同一 key 多次出现时按顺序执行、最后一次操作生效。最多 4096 个操作，命令必须装入配置的 LogChunk；空批次拒绝提交。Put/Delete 混合批次在申请全部替换内存后才修改 live KV，内存分配失败不能先删除旧 key。Delete 在 FSM 中删除记录，尚不回收历史日志文件。
+
+所有写入固定要求 3/5 日志持久化与本机 FSM apply，未提供关闭同步或 WAL 的选项。KV 层不自动重试，也不提供通用 request_id 去重；超时可能已经持久化，FMaster 的 Blob 去重记录仍由业务层与分配结果一起放进 WriteBatch。返回值和错误沿用项目 C++ 风格：写入返回 LSN，读取返回 optional/vector，错误抛 `kv::Conflict/Unavailable/Corrupt` 等异常，非法参数抛 `std::invalid_argument`。
+
+默认 `ReadOptions` 使用 `Linearizable`；显式 `Local` 才允许 follower 本地陈旧读取。刚启动尚未恢复或 apply 失败时 Local 也不可读。FMaster 强读先通过 `ReadBarrier()`，同一个 owner 线程处理过程中后续查表用 Local，避免每个 key 再写一次心跳；屏障不是可跨请求缓存的 lease。Scan 每页独立建立读取点，不提供跨页快照。
+
+这是类似 RocksDB 常用操作的 C++ 封装，没有依赖 RocksDB，也没有实现其 ABI、线程安全共享 DB、Column Family、事务、MVCC Iterator 或内存读快照。DB 借用 FHA Instance，后者必须活得更久；上层 ShardService 按 `Instance → DB → meta::Shard` 创建、反序销毁，均在同一个固定 OS 线程上。跨 shard 原子写、自动 leader 重定向和异步写接口尚未提供，checkpoint 仍限单个最大 8 MiB Chunk。
+
+普通 Put 和不同 key 的纯 Put 批次继续生成原有 `FKS1` Set/Batch Set 格式；Delete 或含重复 key 的批次使用新增 opcode 3，附每项 Put/Delete 类型。新程序兼容旧日志与快照；首次使用这些新操作前须升级承载该 shard 的全部 FMaster，旧程序不能解析 opcode 3。KV 层负责编码，业务无需了解字节格式。
+
+## 用户操作与 FHA 内部操作
+
+所有记录继续使用 `FJM1 | operation:u8 | payload_length:u32 | payload | CRC32`。外层类型由公开的 `JournalOperation` 定义；用户命令里的 `FKS1` Put/Delete/Batch 属于 KV 自己的类型空间，FHA 不解释它们。
+
+| 日志外层类型 | 编号 | 内容 | 处理方 |
+|---|---:|---|---|
+| UserCommand | 4 | 新的用户 LSN + 原始 command | 提交后必须进入 `Fsm::apply` |
+| Heartbeat | 6 | 最近已提交的用户 LSN | FHA 更新日志进度 |
+| CheckpointBarrier | 11 | 快照覆盖的用户 LSN | FHA 记录 checkpoint 边界 |
+| StepDown | 12 | 最近已提交的用户 LSN | FHA 结束当前写入代次 |
+
+例如物理日志顺序可以是 `Put(LSN=1) → Heartbeat(1) → CheckpointBarrier(1) → Delete(LSN=2) → StepDown(2)`。用户 LSN 只在用户命令上增加；内部控制记录依靠 LogChunk 序号和字节位置排序，不制造 FSM LSN 空洞。用户的 Put、Delete 和整批 WriteBatch 都通过 propose，在多数派持久化后调用 apply，apply 成功后才确认；follower/选主恢复重放未被 checkpoint 覆盖的用户命令。Get/Scan 是读操作，不进入 apply。
+
+CheckpointBarrier 只是持久意图，不表示快照已经完成。当前 owner 串行取得 FSM 快照，先追加 barrier，再写并封存 CheckpointChunk，最后发布 Manifest 引用。只有引用发布后才采用这个 checkpoint。追尾遇到 barrier 不调用用户 apply，也不重新触发一次 snapshot；恢复由 checkpoint 的 `restore` 和后续用户日志的 `apply` 完成。
+
+`Instance::step_down()` / `StepDown` RPC / `fha_cli HOST:PORT step-down SHARD` 先停止本地主写，再将退主记录提交到多数派。即使写入失败或确认丢失，也保持本地退主，禁止在不确定位置继续写。退主后的同一代日志不能追加任何记录，接管必须通过新的 Paxos 选主和 Manifest。退主不是指定接班节点或永久禁选；开启自动选主时，本节点经过正常超时后仍可能再次当选。
+
+内部类型、载荷长度和引用的用户 LSN 都严格校验，未知类型或 StepDown 后还有日志会拒绝恢复，不能静默跳过。新程序读取旧日志；旧程序不认识 11/12，因此启用新版 checkpoint/退主写入前应升级同一 shard 的所有 FMaster 读写节点。原 Put 和旧日志的字节编码保持不变。
+
 ## Propose 与状态机
 
 leader 的提交顺序为：
@@ -52,33 +125,33 @@ Propose(shard, key, value)
 
 follower 定时读取已选定 Manifest 及其日志，只应用多数派确认的完整连续记录。单个副本提前写入的尾部不能直接进入 follower FSM。日志滚动时继续读取前后 LogChunk；有 checkpoint 时恢复其覆盖的状态，再应用后续日志。已应用的 LSN 不重复执行，较旧的观察结果或 checkpoint 不会使本地状态回退。此过程不写日志、不封存 Chunk，也不会发起 Prepare/Accept；选主另走接管流程。
 
-“多数派确认”可以由三个副本上相同的完整记录直接证明，也可以由随后发布的心跳 LSN、checkpoint 引用或下一个 LogChunk 的起始 LSN 证明：协议仅在此前的日志追加成功后才允许发布这些记录。追尾仍要求至少三个副本响应并校验它们的前缀相容，因此两个投票节点失联、可读副本集合变化时，不必要求所有旧日志再次同时出现在当前三个可读副本上。没有确认依据的少数派尾部保持未应用。
+“多数派确认”可以由三个副本上相同的完整记录直接证明，也可以由随后发布的心跳/checkpoint barrier/退主携带的 LSN、checkpoint 引用或下一个 LogChunk 的起始 LSN 证明：协议仅在此前的日志追加成功后才允许发布这些记录。追尾仍要求至少三个副本响应并校验它们的前缀相容，因此两个投票节点失联、可读副本集合变化时，不必要求所有旧日志再次同时出现在当前三个可读副本上。没有确认依据的少数派尾部保持未应用。
 
 `LocalGet(shard, key)` 返回本地 FSM 的 `found`、`value` 和 `last_applied`，leader 和 follower 均可调用。它允许陈旧结果，不提供线性一致性；刚启动尚未完成恢复或 FSM apply 失败时返回不可用。`status` 中的 `last_applied` 是已完成 apply 的位置，`leader` 和剩余检测窗口均不能作为强一致读取凭证。
 
-`Snapshot(shard)` 只允许 leader 调用，从当前 FSM 生成快照，以其精确 `last_applied` 写入 CheckpointChunk，再发布 Manifest 引用。快照不增加业务 LSN。重启和选主先恢复 checkpoint、重放后续日志，完成 FSM 恢复后才允许 leader 提交。
+`Snapshot(shard)` 只允许 leader 调用，从当前 FSM 生成快照，先将其精确 `last_applied` 作为 CheckpointBarrier 写入日志，再写入 CheckpointChunk 并发布 Manifest 引用。快照不增加业务 LSN。重启和选主先恢复 checkpoint、重放后续日志，完成 FSM 恢复后才允许 leader 提交。
 
-C++ 接口在 `fha_fsm.hpp` 与 `fha_shard.hpp`：
+C++ 接口在 `fha_fsm.hpp` 与 `fha_instance.hpp`：
 
 ```cpp
 // 在 shard 的固定 OS 工作线程上创建并使用。
 auto fsm = std::make_unique<chunkstore::fha::KvFsm>();
-chunkstore::fha::Shard shard(replicas, root_id, node_id, capacity, std::move(fsm));
+chunkstore::fha::Instance instance(replicas, root_id, node_id, capacity, std::move(fsm));
 // 首次建集群先显式 bootstrap；已有 root 不重复初始化。
-shard.campaign();
-const auto lsn = shard.propose(chunkstore::fha::encode_set("key", "value"));
-const auto batch_lsn = shard.propose(chunkstore::fha::encode_set_batch(
+instance.campaign();
+const auto lsn = instance.propose(chunkstore::fha::encode_set("key", "value"));
+const auto batch_lsn = instance.propose(chunkstore::fha::encode_set_batch(
     {{"blob/123", "metadata"}, {"chunk/123/0", "chunk-id"}}));
-const auto value = shard.get("key"); // 本地读，不建立读取屏障。
-shard.snapshot();
-// follower 所在线程周期调用 shard.catch_up()。
+const auto value = instance.get("key"); // 本地读，不建立读取屏障。
+instance.snapshot();
+// follower 所在线程周期调用 instance.catch_up()。
 ```
 
-业务可实现 `Fsm::validate(command)`、`apply(lsn, command)`、`snapshot()`、`restore(lsn, snapshot)` 和 `last_applied()`，并交给 `Shard`。`restore(0, {})` 代表恢复初始空状态。内置 `KvFsm` 使用有序内存 KV，apply 要求连续 LSN；最近一次相同 LSN、相同命令的重复应用可以接受，跳号或内容不同则拒绝。快照完整校验后才替换 KV。FSM 和日志对象在同一个固定 OS 线程创建、调用和销毁，控制层借用 RPC 参数，在该线程编码命令和释放临时结果。
+业务可实现 `Fsm::validate(command)`、`apply(lsn, command)`、`snapshot()`、`restore(lsn, snapshot)` 和 `last_applied()`，并交给 `fha::Instance`。`restore(0, {})` 代表恢复初始空状态。内置 `KvFsm` 使用有序内存 KV，apply 要求连续 LSN；最近一次相同 LSN、相同命令的重复应用可以接受，跳号或内容不同则拒绝。快照完整校验后才替换 KV。FSM 和日志对象在同一个固定 OS 线程创建、调用和销毁，控制层借用 RPC 参数，在该线程编码命令和释放临时结果。
 
 旧的任意字节 `Append`/`Checkpoint` 仅在显式配置 `kv_fsm: false` 时可用，此时恢复结果由调用方处理。默认 KV 模式拒绝这两个接口，必须使用 `Propose`/`Snapshot`。同一 shard 的所有 FMaster 必须一致设置；已有任意字节日志不能直接切换成 KV 模式，没有自动数据迁移功能。
 
-## FMaster Blob 目录
+## 业务 Shard 的 Blob 目录
 
 每个 shard 的 KV 保存以下业务状态，`fmaster/` 前缀保留给 Blob 目录，普通 `Propose` RPC 禁止覆盖该前缀：
 
@@ -101,9 +174,25 @@ FHA 模式下，`AllocateChunks` 省略 `start_cursor` 时使用 Blob 已保存�
 
 `GetBlob` 和 `ListBlobChunks` 默认要求 leader 先成功写入一次多数派日志心跳作为读取屏障，再读取已应用的 Blob 状态。`LocateChunk` 也执行这个屏障，并要求 ID 在 Blob 清单中真实登记。两种 Blob 查询可用 `allow_stale=true`（CLI 为 `--stale`）读取本地 follower 状态，返回 `applied_lsn` 和本地角色；刚启动未恢复完成时仍不可读。分页每次建立各自的读取点，不提供跨多页快照。通用 `LocalGet`/`fha_cli get` 仍始终是本地读。
 
-本地 `spaces.pb` 一旦启用 Blob 目录，就用 `FSPACE05` 持久保存 FHA 所有权标记，阻止以后重启改走旧分配器而重复发号。已有旧式 `reserved_blob_sequence > 0` 的目录不能直接启用 FHA：旧记录没有准确的逐 Blob/Chunk 历史，需要显式迁移，本版没有迁移工具。未启用 FHA 的新旧分配接口保持原行为，新 Blob 查询接口则要求 FHA。
+本地 `spaces.pb` 一旦启用 Blob 目录，就用 `FSPACE05`（同时复制配置时为 `FSPACE06`）持久保存 FHA 所有权标记，阻止以后重启改走旧分配器而重复发号。已有旧式 `reserved_blob_sequence > 0` 的目录不能直接启用 FHA：旧记录没有准确的逐 Blob/Chunk 历史，需要显式迁移，本版没有迁移工具。未启用 FHA 的新旧分配接口保持原行为，新 Blob 查询接口则要求 FHA。
 
-所有主备必须预先配置相同的 Space ID、名称、规格，以及兼容的 PG 绑定、放置和拓扑。Blob 保存创建时的 Space 身份和规格，续分配/定位发现本地配置不一致会拒绝；这项检查不能替代配置复制。当前 FHA 模式禁止所有 `pg-unbind`，待元数据和迁移协调协议具备后才能解除。换主后的 Blob 清单可以恢复，但完整的 Space/PG 管理高可用仍未完成。
+Blob 保存创建时的 Space 身份和规格，续分配/定位发现内存投影不一致会拒绝。默认模式通过下述配置复制恢复主备视图，不需要分别手工创建 Space。当前 FHA 模式仍禁止所有 `pg-unbind`，待已有 Chunk 迁移和元数据协调协议具备后才能解除。
+
+## 配置以 KV/FHA 为准，本地文件为备份
+
+`kv_fsm: true` 时默认开启 `replicate_configuration: true`。`configuration_shard_id` 默认选择配置中最小的 shard ID，所有主备必须保持一致。该 shard 中保留的 `fmaster/configuration` key 保存一个 protobuf `ConfigurationSnapshot`，包含 FServer/磁盘配置、Space 规格、全局 PG 绑定/放置、故障起始时间、修复任务和进度。独立的 configuration revision 在每次持久变更时增长；某次修复进度变更即使不改变公开 Space revision，也参与 CAS，不能被过期快照覆盖。
+
+配置修改、Space 创建/绑定和修复状态推进都走同一提交顺序：校验并准备候选状态 → 配置 shard owner 核对 expected revision → KV.Put/FHA 多数派持久化并 apply → 原子替换本地 `configuration.pb` → 发布本地内存投影。备份包含格式版本、长度、CRC32C 和完整快照；替换使用临时文件、文件 fsync、rename、目录 fsync。Topology 与 SpaceCatalog 一起发布，避免两份文件只成功一份。`topology.pb` 和 `spaces.pb` 不再逐次更新；后者保留 `FSPACE06` 所有权标记，旧程序必须拒绝加载。
+
+配置命令需要发往 **configuration shard 的 leader**，它可能与某个 Blob shard 的 leader 不在同一台 FMaster。没有自动转发。配置 follower 从已提交的 KV 追尾重建内存并刷新本地备份；`list`、`spaces`、`pgs` 等查询读取本地投影，允许落后，不提供跨 shard 的线性一致快照。Blob 的强读屏障针对 Blob shard，不会升级本地拓扑查询的一致性。FServer 的 PG fencing 仍承担数据路径的旧拓扑隔离。
+
+重启后先读备份，但在 FHA 确认或补齐前不提供配置服务。FHA 不可用时不会切到本地文件独立写。FHA 提交失败或结果不确定时，内存/备份不提前推进，等待从已提交 KV 刷新；如果 FHA 已提交但本地备份落盘失败，该节点停止配置服务，需要重启后从 FHA 恢复更新。单个备份损坏会拒绝加载，可在保留故障文件后使用新目录重新加入；不能把损坏或缺失的备份解释为“创建一个空集群”。
+
+首次启用时，只有尚无已提交配置的 leader 可以把本地启动配置导入 FHA。建议先启动并完成首个 FMaster 的 bootstrap/选主和配置导入，再启动空目录的备节点；若首次同时启动多台，启动配置应一致。已有权威 KV 时，备节点不需要 `--config`，空目录也能重建完整拓扑、Space 和 PG。已有有效配置备份不能反向初始化一个空 FHA；只有迁移时的 revision=0 初始种子允许首次导入。已有旧式 Blob 预留仍须显式迁移。
+
+心跳容量、在线状态保持本地瞬时数据，不把每次心跳写进 FHA。配置 leader 的修复调度器汇总持续故障时间，随后通过 KV 提交修复阶段、游标和统计；follower 不执行修复任务。接管后保留持久故障时间，但需要重新探测 FServer 才调度。Store 使用能跨 bthread 调度的锁；FHA owner 对 Store 采用 try-lock，避免配置请求持锁等待 owner 时反向死锁。发生这种竞争时 Blob 规划可返回 CONFLICT，调用方重试原请求。
+
+`replicate_configuration: false` 仅保留旧模式/基础 FHA 测试用途；进入 `FSPACE06` 模式后关闭它不能恢复独立本地配置服务。这一版按完整配置快照写一个 KV value，仍受配置的 metadata Chunk 容量、8 MiB 编码上限及 checkpoint 总容量约束，不支持无限增长的 PG override/修复历史。后续可拆分 KV key 和 checkpoint，但需保留原子提交与版本约束。
 
 ## 日志心跳与自动选主
 
@@ -188,7 +277,7 @@ shards { id: 2 root_chunk_id: "paxos-shard-2" buckets { begin: 512 end: 1024 } }
 ./build/fha_cli 10.0.1.2:8090 campaign 1
 ./build/fha_cli 10.0.1.2:8090 get 1 'blob:12345'
 
-# 所有主备已具有一致的 logs Space/PG 配置，且 shard 1 在 master-a 上为主。
+# 在配置 shard 的主节点创建 logs 一次，等待备节点投影追上；这里 shard 1 在 master-a 上为主。
 ./build/fmaster_cli 10.0.1.1:8090 blob-create logs 10 --shard=1 --request-id=upload-123
 ./build/fmaster_cli 10.0.1.1:8090 blob-get logs SEQ_ID
 ./build/fmaster_cli 10.0.1.1:8090 blob-chunks logs SEQ_ID --limit=100
@@ -211,7 +300,7 @@ shards { id: 2 root_chunk_id: "paxos-shard-2" buckets { begin: 512 end: 1024 } }
 - 恢复前驱链最多 64 层；未实现 Manifest 压缩、旧日志/checkpoint/失败候选的回收。
 - Blob 序号、清单和游标已随 FHA 自动选主恢复；没有业务 SDK 主节点重定向、在线布局变更或投票成员变更。
 - FileReplica 目前串行扫描完整记录进行验证，网络阶段也有串行调用；follower 追尾仍读取完整日志数据。单条命令内支持 Batch Set，尚未实现跨 RPC 的 propose 合并、增量日志读取或无锁 KV，没有宣称吞吐提升。
-- Space/PG 配置、拓扑和恢复调度仍需后续接入复制。请求去重及逐 Chunk 记录会持续增加 KV；本版没有记录回收和分片 checkpoint，不能把当前单 Chunk 快照能力视为无界元数据容量。
+- 配置快照、修复历史、请求去重及逐 Chunk 记录会持续增加 KV；本版没有记录回收和分片 checkpoint，不能把当前单 Chunk 快照能力视为无界元数据容量。
 
 测试包含持久化 CAS、重复/冲突写、封存、截断尾部、CRC 损坏、Paxos 并发竞选及丢回复、显式 bootstrap、Manifest 发布顺序、接管过程中再次接管、checkpoint 重放、旧主隔离和恢复后续写。
 

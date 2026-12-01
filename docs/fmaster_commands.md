@@ -7,6 +7,12 @@ master=127.0.0.1:8090
 ./build/fmaster_cli "$master" status
 ```
 
+## FMeta 与 shard 资源
+
+分离模式的 FMaster 仅管理资源；Blob/Chunk 目录命令使用 `fmeta_cli FMETA_ENDPOINT`。`metas` / `meta ID` 查看节点，`shards` / `shard ID` 查看布局；`meta-set ID ENDPOINT [enabled|disabled|draining]`、`meta-remove ID`、`shard-hosts SHARD_ID [FMETA_ID...]` 修改承载，`metadata-set FILE` 首次初始化 MetadataLayout。修改支持 `--expected-revision=N`，数据进入拓扑 FHA，由 FConfigSync 推送。`list`/`metas` 包含 FMeta ACK 版本、ready、local_shards 和同步错误。完整流程和限制见 [FMeta 说明](fmeta.md)。以下历史 Blob 命令仅在 `--role=legacy` 下由 FMaster 提供。
+
+`schedulers` 查看 Shard 调度策略、当前/最近任务及完成计数；`scheduler-set FILE` 提交 `ShardScheduling` protobuf 文本，支持 `--expected-revision=N`。三个独立开关为 `check_replicas`、`balance_shards`、`balance_leaders`，默认开启各策略但总开关 `enabled` 默认关闭。`replicas` 指 FMeta 实例数，默认 2。完整参数、迁移确认流程和第一版限制见 [Shard 自动调度](fmeta.md#shard-自动调度)。
+
 ## 状态与列表
 
 | 命令 | 输出内容 |
@@ -102,7 +108,7 @@ Space 使用独立的目录版本号，与节点配置版本分开。下列命�
 | 命令 | 用途 |
 |---|---|
 | `spaces` / `space NAME` | 列出 Space 或查询规格与绑定数量 |
-| `space-create NAME REPLICAS CHUNK_BYTES` | 创建不可变规格并自动绑定 200 个空闲全局 PG；放置参数为 `--placement=single-dc\|balanced-dc\|distinct-dc`、`--min-datacenters=N`、`--datacenters=DC1,DC2` |
+| `space-create NAME REPLICAS CHUNK_BYTES` | 创建不可变规格；`--initial-pgs=N` 默认绑定 200 个空闲 PG；v2 布局必填 `--shards=N`，同时分配并异步启动专属 Shard。放置参数为 `--placement=single-dc\|balanced-dc\|distinct-dc`、`--min-datacenters=N`、`--datacenters=DC1,DC2` |
 | `pg-bind NAME START COUNT` | 原子绑定指定全局 PG 区间，拒绝其他 Space 已占用的 PG |
 | `pg-unbind NAME START COUNT` | 旧模式可释放尚未分配 Blob 的 Space 的绑定；FHA 模式暂时全部禁止 |
 | `pg-pool [START=0 [LIMIT=100]]` | 查看全局 PG 所属 Space、空闲状态与总量 |
@@ -132,7 +138,7 @@ FHA 的显式 CURSOR 必须是已保存的 next_cursor，或原分配批次的�
 
 `blob-get`、`blob-chunks` 默认要求 leader 先写入一次多数派日志心跳作为读取屏障；`locate` 在 FHA 中也执行屏障。`--stale` 只用于两个 Blob 查询，允许 follower 返回已应用的本地状态，回复包含 `applied_lsn` 和本地 `leader` 标记。分页各页独立读取，不保证跨页快照；刚启动尚未恢复的 FSM 不返回空目录冒充查询成功。未启用 FHA 时两个新查询返回错误，原分配行为保持不变。
 
-Blob 的 `chunk_count` 和清单只表示已分配 ID，不能确认 FServer 文件存在。Blob revision 是该 Blob 的更新版本，Space/PG 管理命令仍使用独立的本地配置 revision。启用 FHA 后，所有主备仍须预先保持 Space ID、名称、规格和 PG/拓扑配置一致；这些配置尚未复制。
+Blob 的 `chunk_count` 和清单只表示已分配 ID，不能确认 FServer 文件存在。Blob revision 是该 Blob 的更新版本；Space/PG 和拓扑接口各自保留公开 revision，复制层另有覆盖全部持久变更的 configuration revision。默认 FHA 模式下，配置修改发往 `configuration_shard_id` 的主节点，Space 只需创建一次，备节点自动同步。`list` / `spaces` / `pgs` 等查询读取本地投影，可能落后；配置更新无自动重定向，FHA 不可用时禁止退回本地备份写入。
 
 FServer 的机房通过 `server-set ID ENDPOINT [enabled|disabled] --datacenter=NAME` 登记。已有放置引用的节点不能直接删除或改写地址、机房，启用/禁用仍可操作。完整策略和持久化语义见 [Space 与 PG](spaces.md)。
 

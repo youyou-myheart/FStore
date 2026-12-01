@@ -167,7 +167,7 @@ struct Cluster {
     std::unique_ptr<Master> master(const std::string& node, bool kv = true, master::Store* store = nullptr) {
         control::Config config;
         config.set_node_id(node); config.set_bucket_count(16); config.set_capacity(16384);
-        config.set_rpc_timeout_ms(50); config.set_automatic_election(false); config.set_kv_fsm(kv);
+        config.set_rpc_timeout_ms(50); config.set_automatic_election(false); config.set_kv_fsm(kv); config.set_replicate_configuration(false);
         config.set_heartbeat_interval_ms(100); config.set_election_timeout_ms(1000);
         for (const auto& voter : nodes) config.add_meta_endpoints(voter->endpoint);
         for (unsigned i = 0; i < 2; ++i) {
@@ -177,6 +177,27 @@ struct Cluster {
         return std::make_unique<Master>(directory.path / (node + ".pbtxt"), config, store);
     }
 };
+
+void explicit_step_down_and_takeover() {
+    Cluster cluster; auto a = cluster.master("step-primary"), b = cluster.master("step-standby");
+    a->bootstrap(); a->campaign(); a->set("key", "before");
+    a->snapshot();
+    control::ShardRequest request; request.set_shard_id(1);
+    b->call(&control::FhaService_Stub::StepDown, request, wire::CONFLICT);
+    const auto stopped = a->call(&control::FhaService_Stub::StepDown, request);
+    check(!stopped.shard().leader() && stopped.shard().last_applied() == 1, "StepDown RPC did not stop leader or changed FSM LSN");
+    a->set("key", "forbidden", 1, wire::CONFLICT);
+    a->snapshot(1, wire::CONFLICT);
+    a->call(&control::FhaService_Stub::StepDown, request, wire::CONFLICT);
+    const auto resumed = b->campaign();
+    check(resumed.shard().leader() && resumed.shard().last_applied() == 1 && b->get("key").value() == "before",
+          "standby could not recover after explicit StepDown");
+    check(b->set("key", "after").lsn() == 2, "StepDown created a business LSN gap");
+    for (unsigned i = 0; i < 3; ++i) cluster.nodes[i]->stop();
+    b->call(&control::FhaService_Stub::StepDown, request, wire::UNAVAILABLE);
+    check(!b->status().shard().leader(), "failed StepDown retained local leadership");
+    b->set("key", "unsafe", 1, wire::CONFLICT);
+}
 
 void startup_routing_and_error_contract() {
     Cluster cluster;
@@ -456,7 +477,8 @@ void bthread_error_release_keeps_serving_requests() {
 } // namespace
 
 int main() {
-    return unit::run({{"startup_routing_and_error_contract", startup_routing_and_error_contract},
+    return unit::run({{"explicit_step_down_and_takeover", explicit_step_down_and_takeover},
+        {"startup_routing_and_error_contract", startup_routing_and_error_contract},
         {"binary_kv_tail_snapshot_and_shard_isolation", binary_kv_tail_snapshot_and_shard_isolation},
         {"opaque_mode_and_quorum_failure_contract", opaque_mode_and_quorum_failure_contract},
         {"blob_owner_dispatch_routing_and_catalog_guards", blob_owner_dispatch_routing_and_catalog_guards},

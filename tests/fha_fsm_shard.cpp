@@ -1,4 +1,4 @@
-#include "fha_shard.hpp"
+#include "fha_instance.hpp"
 #include "unit.hpp"
 
 #include <filesystem>
@@ -78,11 +78,50 @@ public:
     std::uint64_t last_applied() const override { return kv.last_applied(); }
 };
 
+void user_and_internal_operations_dispatch_separately() {
+    Cluster c;
+    auto primary_fsm = std::make_unique<SpyFsm>(); auto* primary = primary_fsm.get();
+    auto standby_fsm = std::make_unique<SpyFsm>(); auto* standby = standby_fsm.get();
+    Instance leader(c.replicas, "root-dispatch", "leader", 4096, std::move(primary_fsm));
+    Instance follower(c.replicas, "root-dispatch", "follower", 4096, std::move(standby_fsm));
+    leader.bootstrap(); leader.campaign();
+    const auto put = encode_set("keep", "FJM1-StepDown-is-user-value");
+    c.track(put); primary->before_apply = [&] { check(c.acknowledged() >= 3, "user apply preceded quorum"); };
+    check(leader.propose(put) == 1 && primary->calls == 1, "Put missed apply");
+    primary->before_apply = {};
+    leader.heartbeat(); follower.catch_up();
+    check(primary->calls == 1 && standby->calls == 1, "heartbeat reached application FSM");
+    const auto batch = encode_write_batch({{KvOperation::Put, "temporary", "v"}, {KvOperation::Put, "last", "x"},
+        {KvOperation::Delete, "last", {}}, {KvOperation::Put, "last", "y"}});
+    check(leader.propose(batch) == 2 && primary->calls == 2, "batch did not apply once");
+    check(leader.propose(encode_write_batch({{KvOperation::Delete, "temporary", {}}})) == 3 && primary->calls == 3,
+          "Delete bypassed apply");
+    follower.catch_up(); check(standby->calls == 3 && !standby->kv.get("temporary") && standby->kv.get("last") == "y", "follower missed Delete/batch");
+    leader.snapshot(); leader.heartbeat(); follower.catch_up();
+    check(primary->calls == 3 && standby->calls == 3 && leader.status().last_applied == 3,
+          "checkpoint/internal operation called apply or consumed user LSN");
+    check(leader.propose(encode_set("after", "checkpoint")) == 4, "internal operation left an LSN gap");
+    follower.catch_up();
+    leader.step_down(); follower.catch_up(); follower.catch_up();
+    check(!leader.status().leader && primary->calls == 4 && standby->calls == 4,
+          "StepDown reached user FSM or repeated polling reapplied commands");
+    unit::expect<Conflict>([&] { leader.propose(put); });
+    unit::expect<Conflict>([&] { leader.heartbeat(); });
+    unit::expect<Conflict>([&] { leader.snapshot(); });
+    unit::expect<Conflict>([&] { leader.step_down(); });
+    const auto recovered = follower.campaign();
+    check(recovered.recovery.has_checkpoint && recovered.recovery.checkpoint_lsn == 3 &&
+          recovered.recovery.entries.size() == 1 && recovered.recovery.entries.front().data == encode_set("after", "checkpoint"),
+          "internal operation escaped into application recovery");
+    check(follower.propose(encode_set("new", "leader")) == 5 && standby->kv.get("keep") == "FJM1-StepDown-is-user-value",
+          "successor lost data or treated user bytes as an internal operation");
+}
+
 void proposal_applies_only_after_quorum() {
     Cluster c;
     auto machine = std::make_unique<SpyFsm>();
     auto* spy = machine.get();
-    Shard leader(c.replicas, "root-order", "leader", 4096, std::move(machine));
+    Instance leader(c.replicas, "root-order", "leader", 4096, std::move(machine));
     leader.bootstrap(); leader.campaign();
     const auto command = encode_set("key", "value");
     c.track(command);
@@ -96,8 +135,8 @@ void proposal_applies_only_after_quorum() {
 
 void follower_tails_without_storage_mutations() {
     Cluster c;
-    Shard leader(c.replicas, "root-tail", "leader", 4096, std::make_unique<KvFsm>());
-    Shard follower(c.replicas, "root-tail", "follower", 4096, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-tail", "leader", 4096, std::make_unique<KvFsm>());
+    Instance follower(c.replicas, "root-tail", "follower", 4096, std::make_unique<KvFsm>());
     unit::expect<Unavailable>([&] { (void)follower.get("key"); });
     leader.bootstrap();
     check(!follower.catch_up(), "empty root produced an initialized follower");
@@ -123,7 +162,7 @@ void checkpoint_rollover_and_restart_recovery() {
     std::string final;
     std::uint64_t slot = 0;
     {
-        Shard leader(c.replicas, "root-snapshot", "leader", 2048, std::make_unique<KvFsm>());
+        Instance leader(c.replicas, "root-snapshot", "leader", 2048, std::make_unique<KvFsm>());
         leader.bootstrap(); leader.campaign();
         leader.propose(encode_set("stable", "preserved"));
         const auto first_log = leader.observe()->log_id;
@@ -133,21 +172,21 @@ void checkpoint_rollover_and_restart_recovery() {
             if (i == 8) leader.snapshot();
         }
         check(leader.observe()->log_id != first_log, "test did not exercise a LogChunk rollover");
-        Shard follower(c.replicas, "root-snapshot", "follower", 2048, std::make_unique<KvFsm>());
+        Instance follower(c.replicas, "root-snapshot", "follower", 2048, std::make_unique<KvFsm>());
         const auto before = c.mutations();
         follower.catch_up();
         check(c.mutations() == before && follower.status().last_applied == 19 && follower.get("key") == final &&
               follower.get("stable") == "preserved", "checkpoint plus rolled log tail failed to restore follower");
         slot = leader.status().slot;
     }
-    Shard restarted(c.replicas, "root-snapshot", "restarted", 2048, std::make_unique<KvFsm>());
+    Instance restarted(c.replicas, "root-snapshot", "restarted", 2048, std::make_unique<KvFsm>());
     unit::expect<Unavailable>([&] { (void)restarted.get("key"); });
     const auto recovery = restarted.campaign();
     check(recovery.root.slot > slot && recovery.recovery.has_checkpoint && recovery.recovery.checkpoint_lsn == 10 &&
           restarted.status().leader && restarted.status().last_applied == 19 && restarted.get("key") == final &&
           restarted.get("stable") == "preserved", "campaign returned leadership before checkpoint and log replay");
     check(restarted.propose(encode_set("key", "after restart")) == 20, "restart lost the next LSN");
-    Shard fresh_follower(c.replicas, "root-snapshot", "fresh-follower", 2048, std::make_unique<KvFsm>());
+    Instance fresh_follower(c.replicas, "root-snapshot", "fresh-follower", 2048, std::make_unique<KvFsm>());
     const auto before = c.mutations();
     fresh_follower.catch_up();
     check(c.mutations() == before && fresh_follower.get("key") == "after restart" &&
@@ -159,7 +198,7 @@ void failed_apply_demotes_and_replays_before_leadership() {
     Cluster c;
     auto machine = std::make_unique<SpyFsm>();
     auto* spy = machine.get();
-    Shard leader(c.replicas, "root-apply-fail", "leader", 4096, std::move(machine));
+    Instance leader(c.replicas, "root-apply-fail", "leader", 4096, std::move(machine));
     leader.bootstrap(); leader.campaign();
     const auto command = encode_set("committed", "recover me");
     c.track(command);
@@ -183,8 +222,8 @@ void failed_apply_demotes_and_replays_before_leadership() {
 
 void minority_append_never_applies_before_recovery() {
     Cluster c;
-    Shard leader(c.replicas, "root-minority", "leader", 4096, std::make_unique<KvFsm>());
-    Shard follower(c.replicas, "root-minority", "follower", 4096, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-minority", "leader", 4096, std::make_unique<KvFsm>());
+    Instance follower(c.replicas, "root-minority", "follower", 4096, std::make_unique<KvFsm>());
     leader.bootstrap(); leader.campaign();
     leader.propose(encode_set("key", "committed"));
     follower.catch_up();
@@ -211,7 +250,7 @@ void minority_append_never_applies_before_recovery() {
 
 void invalid_or_opaque_requests_do_not_write() {
     Cluster c;
-    Shard leader(c.replicas, "root-invalid", "leader", 4096, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-invalid", "leader", 4096, std::make_unique<KvFsm>());
     leader.bootstrap(); leader.campaign();
     const auto before = c.mutations();
     unit::expect<Corrupt>([&] { leader.propose("not a command"); });
@@ -221,7 +260,7 @@ void invalid_or_opaque_requests_do_not_write() {
           leader.status().last_applied == 0, "rejected input wrote data or demoted the leader");
     check(leader.propose(encode_set("valid", "value")) == 1 && leader.get("valid") == "value",
           "invalid input poisoned the active generation");
-    Shard opaque(c.replicas, "root-opaque", "opaque", 4096);
+    Instance opaque(c.replicas, "root-opaque", "opaque", 4096);
     opaque.bootstrap(); opaque.campaign();
     unit::expect<Conflict>([&] { opaque.propose(encode_set("key", "value")); });
     unit::expect<Conflict>([&] { opaque.catch_up(); });
@@ -231,7 +270,7 @@ void invalid_or_opaque_requests_do_not_write() {
 
 void configured_capacity_rejections_keep_leadership() {
     Cluster c;
-    Shard leader(c.replicas, "root-capacity", "leader", 1024, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-capacity", "leader", 1024, std::make_unique<KvFsm>());
     leader.bootstrap(); leader.campaign();
     const auto before = c.mutations();
     const auto large_command = encode_set("large", std::string(1100, 'x'));
@@ -253,9 +292,9 @@ void configured_capacity_rejections_keep_leadership() {
 void pending_activation_reports_progress_without_applying() {
     Cluster c;
     constexpr std::uint64_t capacity = 4096;
-    Shard leader(c.replicas, "root-pending", "leader", capacity, std::make_unique<KvFsm>());
-    Shard follower(c.replicas, "root-pending", "follower", capacity, std::make_unique<KvFsm>());
-    Shard fresh(c.replicas, "root-pending", "fresh", capacity, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-pending", "leader", capacity, std::make_unique<KvFsm>());
+    Instance follower(c.replicas, "root-pending", "follower", capacity, std::make_unique<KvFsm>());
+    Instance fresh(c.replicas, "root-pending", "fresh", capacity, std::make_unique<KvFsm>());
     leader.bootstrap();
     const auto elected = leader.campaign();
     leader.propose(encode_set("key", "baseline"));
@@ -295,7 +334,8 @@ void pending_activation_reports_progress_without_applying() {
 }
 
 int main() {
-    return unit::run({{"proposal_applies_only_after_quorum", proposal_applies_only_after_quorum},
+    return unit::run({{"user_and_internal_operations_dispatch_separately", user_and_internal_operations_dispatch_separately},
+        {"proposal_applies_only_after_quorum", proposal_applies_only_after_quorum},
         {"follower_tails_without_storage_mutations", follower_tails_without_storage_mutations},
         {"checkpoint_rollover_and_restart_recovery", checkpoint_rollover_and_restart_recovery},
         {"failed_apply_demotes_and_replays_before_leadership", failed_apply_demotes_and_replays_before_leadership},

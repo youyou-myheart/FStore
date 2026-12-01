@@ -1,4 +1,4 @@
-#include "fha_shard.hpp"
+#include "fha_instance.hpp"
 
 #include <array>
 #include <cerrno>
@@ -25,7 +25,7 @@ std::string candidate_id() {
 }
 }
 
-struct Shard::Impl {
+struct Instance::Impl {
     std::vector<std::shared_ptr<Replica>> replicas;
     PaxosRoot root;
     std::uint64_t capacity;
@@ -41,13 +41,13 @@ struct Shard::Impl {
         : replicas(std::move(peers)), root(replicas, std::move(id), std::move(node), limit), capacity(limit), fsm(std::move(machine)) {}
 
     void check_owner() const {
-        if (std::this_thread::get_id() != owner) throw Conflict("FHA shard must execute on its owner OS thread");
+        if (std::this_thread::get_id() != owner) throw Conflict("FHA instance must execute on its owner OS thread");
     }
     void require_fsm() const {
-        if (!fsm) throw Conflict("FHA shard has no state machine; enable kv_fsm");
+        if (!fsm) throw Conflict("FHA instance has no state machine; enable kv_fsm");
     }
     void require_primary() const {
-        if (!leader || !journal) throw Conflict("FHA shard has no active primary");
+        if (!leader || !journal) throw Conflict("FHA instance has no active primary");
     }
     void apply_recovery(const Recovery& recovery, bool rebuild) {
         if (!fsm) return;
@@ -74,17 +74,17 @@ struct Shard::Impl {
     }
 };
 
-Shard::Shard(std::vector<std::shared_ptr<Replica>> replicas, std::string root_id, std::string node_id,
+Instance::Instance(std::vector<std::shared_ptr<Replica>> replicas, std::string root_id, std::string node_id,
              std::uint64_t capacity, std::unique_ptr<Fsm> fsm)
     : impl_(std::make_unique<Impl>(std::move(replicas), std::move(root_id), std::move(node_id), capacity, std::move(fsm))) {}
-Shard::~Shard() = default;
+Instance::~Instance() = default;
 
-void Shard::bootstrap() {
+void Instance::bootstrap() {
     impl_->check_owner();
     impl_->root.bootstrap();
 }
 
-CampaignResult Shard::campaign() {
+CampaignResult Instance::campaign() {
     auto& state = *impl_;
     state.check_owner();
     state.leader = false;
@@ -109,17 +109,26 @@ CampaignResult Shard::campaign() {
     return {chosen, std::move(recovery)};
 }
 
-Progress Shard::heartbeat() {
+Progress Instance::heartbeat() {
     auto& state = *impl_;
     state.check_owner();
-    if (!state.leader || !state.journal) throw Conflict("FHA shard has no active primary");
+    if (!state.leader || !state.journal) throw Conflict("FHA instance has no active primary");
     try { state.journal->heartbeat(); }
     catch (...) { state.leader = false; throw; }
     const auto tail = state.journal->current_tail();
     return {state.chosen.slot, state.chosen.manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed};
 }
 
-std::optional<Progress> Shard::observe() {
+void Instance::step_down() {
+    auto& state = *impl_;
+    state.check_owner(); state.require_primary();
+    // Fail closed even if quorum confirmation is lost. Never append another
+    // value after the uncertain control record in the old generation.
+    state.leader = false;
+    state.journal->step_down();
+}
+
+std::optional<Progress> Instance::observe() {
     auto& state = *impl_;
     state.check_owner();
     const auto current = state.root.observe();
@@ -128,7 +137,7 @@ std::optional<Progress> Shard::observe() {
     return Progress{current->slot, current->manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed};
 }
 
-std::optional<Progress> Shard::catch_up() {
+std::optional<Progress> Instance::catch_up() {
     auto& state = *impl_;
     state.check_owner(); state.require_fsm();
     if (state.leader) return observe();
@@ -149,7 +158,7 @@ std::optional<Progress> Shard::catch_up() {
     return Progress{current->slot, current->manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed};
 }
 
-std::uint64_t Shard::propose(std::string_view command) {
+std::uint64_t Instance::propose(std::string_view command) {
     auto& state = *impl_;
     state.check_owner(); state.require_fsm(); state.require_primary();
     if (!state.fsm_ready || state.fsm_failed) throw Conflict("FHA state machine requires recovery");
@@ -165,7 +174,7 @@ std::uint64_t Shard::propose(std::string_view command) {
     return last + 1;
 }
 
-std::optional<std::string> Shard::get(std::string_view key) const {
+std::optional<std::string> Instance::get(std::string_view key) const {
     const auto& state = *impl_;
     state.check_owner(); state.require_fsm();
     if (!state.fsm_ready || state.fsm_failed) throw Unavailable("FHA state machine has not completed recovery");
@@ -174,17 +183,17 @@ std::optional<std::string> Shard::get(std::string_view key) const {
     return kv->get(key);
 }
 
-std::vector<SetEntry> Shard::scan(std::string_view prefix, std::optional<std::string_view> start_after,
-                                   std::size_t limit) const {
+std::vector<SetEntry> Instance::scan(std::string_view prefix, std::optional<std::string_view> start_after,
+                                   std::size_t limit, std::size_t max_bytes, bool* has_more) const {
     const auto& state = *impl_;
     state.check_owner(); state.require_fsm();
     if (!state.fsm_ready || state.fsm_failed) throw Unavailable("FHA state machine has not completed recovery");
     const auto* kv = dynamic_cast<const KvFsm*>(state.fsm.get());
     if (!kv) throw Conflict("FHA state machine is not a KV state machine");
-    return kv->scan(prefix, start_after, limit);
+    return kv->scan(prefix, start_after, limit, max_bytes, has_more);
 }
 
-void Shard::snapshot() {
+void Instance::snapshot() {
     auto& state = *impl_;
     state.check_owner(); state.require_fsm(); state.require_primary();
     if (!state.fsm_ready || state.fsm_failed || state.fsm->last_applied() != state.journal->last_lsn()) {
@@ -196,11 +205,11 @@ void Shard::snapshot() {
     catch (...) { state.leader = false; throw; }
 }
 
-std::uint64_t Shard::append(std::string_view data) {
+std::uint64_t Instance::append(std::string_view data) {
     auto& state = *impl_;
     state.check_owner();
     if (state.fsm) throw Conflict("opaque append is disabled with an FSM; use propose");
-    if (!state.leader || !state.journal) throw Conflict("FHA shard has no active primary");
+    if (!state.leader || !state.journal) throw Conflict("FHA instance has no active primary");
     const auto last = state.journal->last_lsn();
     if (last == std::numeric_limits<std::uint64_t>::max()) throw Conflict("FHA log sequence exhausted");
     try { state.journal->append(last + 1, data); }
@@ -208,16 +217,21 @@ std::uint64_t Shard::append(std::string_view data) {
     return last + 1;
 }
 
-void Shard::checkpoint(std::string_view data) {
+void Instance::checkpoint(std::string_view data) {
     auto& state = *impl_;
     state.check_owner();
     if (state.fsm) throw Conflict("opaque checkpoint is disabled with an FSM; use snapshot");
-    if (!state.leader || !state.journal) throw Conflict("FHA shard has no active primary");
+    if (!state.leader || !state.journal) throw Conflict("FHA instance has no active primary");
     try { state.journal->checkpoint(state.journal->last_lsn(), data); }
     catch (...) { state.leader = false; throw; }
 }
 
-ShardStatus Shard::status() const {
+bool Instance::has_kv_fsm() const {
+    impl_->check_owner();
+    return dynamic_cast<const KvFsm*>(impl_->fsm.get()) != nullptr;
+}
+
+InstanceStatus Instance::status() const {
     impl_->check_owner();
     const auto applied = impl_->fsm ? impl_->fsm->last_applied() : 0;
     const auto last = impl_->fsm && !impl_->leader ? applied : (impl_->journal ? impl_->journal->last_lsn() : 0);

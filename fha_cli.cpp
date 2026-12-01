@@ -68,6 +68,9 @@ int main(int argc, char** argv) {
         } else if (command == "status") {
             control::ShardRequest request; request.set_shard_id(shard_id(argv[3]));
             control::StatusResponse response; stub.Status(&call, &request, &response, nullptr); print(call, response);
+        } else if (command == "step-down") {
+            control::ShardRequest request; request.set_shard_id(shard_id(argv[3]));
+            control::StatusResponse response; stub.StepDown(&call, &request, &response, nullptr); print(call, response);
         } else if (command == "set") {
             control::ProposeRequest request; request.set_shard_id(shard_id(argv[3]));
             request.set_key(argv[4]); request.set_value(argv[5]);
@@ -90,7 +93,7 @@ int main(int argc, char** argv) {
         } else throw std::invalid_argument("unknown FHA command");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n'
-                  << "usage: fha_cli HOST:PORT bootstrap|campaign|status SHARD\n"
+                  << "usage: fha_cli HOST:PORT bootstrap|campaign|step-down|status SHARD\n"
                      "       fha_cli HOST:PORT set SHARD KEY VALUE\n"
                      "       fha_cli HOST:PORT get SHARD KEY  (local, possibly stale)\n"
                      "       fha_cli HOST:PORT snapshot SHARD\n"

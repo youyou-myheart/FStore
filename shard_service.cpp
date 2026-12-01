@@ -1,10 +1,12 @@
-#include "fha_control.hpp"
+#include "space_shard.hpp"
+#include "shard_service.hpp"
 #include "fha_fsm.hpp"
-#include "fha_shard.hpp"
+#include "fha_instance.hpp"
 #include "fha_lease.hpp"
 #include "fha_storage_rpc.hpp"
 #include "chunk_id.hpp"
-#include "fmaster_blob.hpp"
+#include "fmeta_shard.hpp"
+#include "replicated_kv.hpp"
 #include "fmaster_store.hpp"
 
 #include <brpc/closure_guard.h>
@@ -14,6 +16,7 @@
 #include <google/protobuf/text_format.h>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <condition_variable>
 #include <cstring>
@@ -25,10 +28,26 @@
 #include <set>
 #include <thread>
 
-namespace chunkstore::fha {
+namespace chunkstore {
+using fha::Instance;
+using fha::InstanceStatus;
+using fha::CampaignResult;
+using fha::Progress;
+using fha::ProgressLease;
+using fha::ProgressPosition;
+using fha::Fsm;
+using fha::KvFsm;
+using fha::Replica;
+using fha::RpcReplica;
+using fha::Conflict;
+using fha::Corrupt;
+using fha::NotFound;
+using fha::Unavailable;
+using fha::max_chunk_bytes;
 namespace control = ::fstore::fha::control::v1;
 namespace wire = ::fstore::fha::v1;
 namespace master_wire = ::fstore::master::v1;
+namespace meta_wire = ::fstore::meta::v1;
 namespace {
 void identifier(const std::string& value) {
     if (value.empty() || value.size() > 128 || value.find_first_not_of(
@@ -61,6 +80,7 @@ std::string catalog_layout(const control::Config& config) {
     std::vector<std::string> endpoints(config.meta_endpoints().begin(), config.meta_endpoints().end());
     std::sort(endpoints.begin(), endpoints.end());
     for (const auto& endpoint : endpoints) result += "|e=" + std::to_string(endpoint.size()) + ":" + endpoint;
+    if (config.routing_version() == 2) return "named-v2|capacity=" + std::to_string(config.capacity()) + result;
     std::vector<const control::ShardConfig*> shards;
     for (const auto& shard : config.shards()) shards.push_back(&shard);
     std::sort(shards.begin(), shards.end(), [](const auto* a, const auto* b) { return a->id() < b->id(); });
@@ -90,15 +110,11 @@ void complete(google::protobuf::RpcController* controller, google::protobuf::Clo
 }
 } // namespace
 
-control::Config load_control_config(const std::filesystem::path& path) {
-    if (std::filesystem::file_size(path) > 1024 * 1024) throw std::invalid_argument("FHA config exceeds 1 MiB");
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::invalid_argument("cannot read FHA config");
-    const std::string data((std::istreambuf_iterator<char>(input)), {});
-    control::Config config;
-    if (!google::protobuf::TextFormat::ParseFromString(data, &config)) throw std::invalid_argument("invalid FHA textproto config");
+control::Config validate_control_config(control::Config config) {
     identifier(config.node_id());
-    if (!config.bucket_count()) throw std::invalid_argument("FHA bucket_count must be positive");
+    const bool named = config.routing_version() == 2;
+    if ((config.routing_version() != 0 && !named) || (named ? config.bucket_count() != 0 : !config.bucket_count()))
+        throw std::invalid_argument("invalid FHA routing version/bucket count");
     if (config.meta_endpoints_size() != 5) throw std::invalid_argument("FHA requires exactly five meta endpoints");
     std::set<std::string> endpoints;
     for (auto& endpoint : *config.mutable_meta_endpoints()) {
@@ -111,6 +127,8 @@ control::Config load_control_config(const std::filesystem::path& path) {
     if (!config.has_election_timeout_ms()) config.set_election_timeout_ms(1000);
     if (!config.has_automatic_election()) config.set_automatic_election(true);
     if (!config.has_kv_fsm()) config.set_kv_fsm(true);
+    if (!config.has_replicate_configuration()) config.set_replicate_configuration(config.kv_fsm());
+    if (config.replicate_configuration() && !config.kv_fsm()) throw std::invalid_argument("configuration replication requires kv_fsm:true");
     if (!config.heartbeat_interval_ms() || config.heartbeat_interval_ms() > 60000) {
         throw std::invalid_argument("FHA heartbeat interval must be 1..60000 ms");
     }
@@ -134,7 +152,9 @@ control::Config load_control_config(const std::filesystem::path& path) {
         if (!ids.insert(shard.id()).second || !roots.insert(shard.root_chunk_id()).second) {
             throw std::invalid_argument("duplicate shard ID or Paxos root");
         }
-        if (shard.buckets().empty()) throw std::invalid_argument("shard requires bucket ranges");
+        if (named && (!shard.has_space_id() || shard.space_id() > 255 || !shard.id() || shard.id() > 256 || !shard.buckets().empty()))
+            throw std::invalid_argument("invalid named FHA shard");
+        if (!named && (shard.has_space_id() || shard.provisioning() || shard.buckets().empty())) throw std::invalid_argument("invalid legacy FHA shard");
         for (const auto& range : shard.buckets()) {
             if (range.begin() >= range.end() || range.end() > config.bucket_count()) throw std::invalid_argument("invalid bucket range");
             ranges.emplace_back(range.begin(), range.end());
@@ -147,10 +167,24 @@ control::Config load_control_config(const std::filesystem::path& path) {
         end = range.second;
     }
     if (end != config.bucket_count()) throw std::invalid_argument("bucket mapping does not cover the configured pool");
+    if (!config.has_configuration_shard_id()) config.set_configuration_shard_id(*ids.begin());
+    if (!ids.contains(config.configuration_shard_id())) throw std::invalid_argument("configuration shard must be locally configured");
     return config;
 }
 
-struct ControlService::Impl {
+control::Config load_control_config(const std::filesystem::path& path) {
+    if (std::filesystem::file_size(path) > 1024 * 1024) throw std::invalid_argument("FHA config exceeds 1 MiB");
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::invalid_argument("cannot read FHA config");
+    const std::string data((std::istreambuf_iterator<char>(input)), {});
+    control::Config config;
+    if (!google::protobuf::TextFormat::ParseFromString(data, &config)) throw std::invalid_argument("invalid FHA textproto config");
+    return validate_control_config(std::move(config));
+}
+
+struct ShardService::Impl : master::ConfigurationReplication {
+    inline static thread_local const Impl* owner = nullptr;
+    static constexpr std::string_view configuration_key = "fmaster/configuration";
     using Clock = std::chrono::steady_clock;
     struct Diagnostics {
         const Progress* observed = nullptr;
@@ -160,11 +194,11 @@ struct ControlService::Impl {
     };
     struct Runtime {
         ProgressLease lease;
-        Clock::time_point next_tick;
+        Clock::time_point next_tick, election_not_before{};
         std::optional<Clock::time_point> election_due;
         std::optional<Progress> observed;
         // Legacy opaque mode retains recovery for diagnostics on this owner.
-        // Typed mode applies recovery inside Shard before becoming leader.
+        // Typed mode applies recovery inside the FHA instance before becoming leader.
         std::optional<CampaignResult> automatic_recovery;
         std::string last_error;
         std::uint64_t attempts = 0, successes = 0, random;
@@ -196,8 +230,8 @@ struct ControlService::Impl {
                 static_cast<std::uint64_t>(lease.remaining(now).count()), last_error.c_str(), attempts, successes};
         }
     };
-    enum class Operation { Bootstrap, Campaign, Status, Append, Checkpoint, Propose, LocalGet, Snapshot,
-        CreateBlob, AllocateBlobs, AllocateChunks, GetBlob, ListBlobChunks, LocateChunk };
+    enum class Operation { Bootstrap, Campaign, StepDown, Status, Append, Checkpoint, Propose, LocalGet, Snapshot, ConfigurationBarrier,
+        CreateBlob, AllocateBlobs, AllocateChunks, GetBlob, ListBlobChunks, LocateChunk, CommitConfiguration, PutKV, DeleteKV, WriteKV, GetKV, ScanKV };
     struct Job {
         Operation operation;
         std::string_view data;
@@ -213,18 +247,21 @@ struct ControlService::Impl {
         master_wire::Code master_error = master_wire::OK;
         std::array<char, 1024> message{};
         const CampaignResult* campaign = nullptr;
-        const ShardStatus* status = nullptr;
+        const InstanceStatus* status = nullptr;
         const Diagnostics* diagnostics = nullptr;
         const std::string* result_value = nullptr;
         const google::protobuf::Message* blob_request = nullptr;
         const google::protobuf::Message* blob_response = nullptr;
-        std::uint64_t lsn = 0;
+        std::uint64_t lsn = 0, expected_revision = 0;
+        const master_wire::ConfigurationSnapshot* configuration = nullptr;
         explicit Job(Operation op, std::string_view value = {}, std::string_view second_value = {})
             : operation(op), data(value), second_data(second_value) {}
     };
     struct Worker {
-        const control::Config& config;
-        const control::ShardConfig& spec;
+        Impl& parent;
+        const control::Config config;
+        const control::ShardConfig spec;
+        std::atomic<bool> provisioning;
         master::Store* store;
         std::mutex mutex;
         std::condition_variable changed;
@@ -235,8 +272,8 @@ struct ControlService::Impl {
         std::array<char, 1024> startup_error{};
         std::jthread thread;
 
-        Worker(const control::Config& c, const control::ShardConfig& s, master::Store* attached)
-            : config(c), spec(s), store(attached), thread([this] { run(); }) {
+        Worker(Impl& p, const control::Config& c, const control::ShardConfig& s, master::Store* attached)
+            : parent(p), config(c), spec(s), provisioning(s.provisioning()), store(attached), thread([this] { run(); }) {
             std::unique_lock lock(mutex);
             changed.wait(lock, [&] { return started; });
             if (startup_error[0]) throw std::runtime_error(startup_error.data());
@@ -250,11 +287,27 @@ struct ControlService::Impl {
             const auto length = std::min(output.size() - 1, std::strlen(text));
             std::memcpy(output.data(), text, length); output[length] = '\0';
         }
-        void process(Shard& shard, master::BlobCatalog* catalog, Runtime& runtime, Job& job) {
+        bool configuration_owner() const { return store && config.replicate_configuration() && spec.id() == config.configuration_shard_id(); }
+        void sync_configuration(kv::DB* db, Runtime& runtime) {
+            if (!configuration_owner() || !parent.configuration_active.load()) return;
+            parent.configuration_leader.store(db->GetState().leader);
+            try {
+                auto value = db->Get(configuration_key, {kv::ReadConsistency::Local});
+                master_wire::ConfigurationSnapshot snapshot;
+                if (!value) {
+                    if (!db->GetState().leader) return;
+                    snapshot = store->configuration_seed();
+                    db->Put(configuration_key, snapshot.SerializeAsString());
+                } else if (!snapshot.ParseFromString(*value)) throw Corrupt("invalid FHA configuration value");
+                store->apply_configuration(snapshot);
+            } catch (const std::exception& error) { runtime.error(error); }
+            parent.configuration_leader.store(db->GetState().leader);
+        }
+        void process(Instance& instance, kv::DB* db, meta::Shard* catalog, Runtime& runtime, Job& job) {
             // These objects remain on the owner thread. The caller borrows them
             // only until it has copied results into its own RPC response.
             std::optional<CampaignResult> campaign;
-            std::optional<ShardStatus> status;
+            std::optional<InstanceStatus> status;
             std::optional<std::string> value;
             std::optional<master_wire::CreateBlobResponse> created_blob;
             std::optional<master_wire::AllocateBlobsResponse> allocated_blobs;
@@ -262,26 +315,78 @@ struct ControlService::Impl {
             std::optional<master_wire::GetBlobResponse> found_blob;
             std::optional<master_wire::ListBlobChunksResponse> listed_chunks;
             std::optional<master_wire::LocateChunkResponse> located_chunk;
+            std::optional<meta_wire::KVWriteResponse> kv_written;
+            std::optional<meta_wire::KVGetResponse> kv_found;
+            std::optional<meta_wire::KVScanResponse> kv_scanned;
             try {
+                if (parent.authorized && !parent.authorized()) throw Unavailable("FMeta configuration expired");
+                if (provisioning.load() && job.operation != Operation::Bootstrap && job.operation != Operation::Status)
+                    throw master::Error(master_wire::NOT_LEADER, "Shard is awaiting initial provisioning");
                 switch (job.operation) {
-                    case Operation::Bootstrap: shard.bootstrap(); status = shard.status(); break;
+                    case Operation::CommitConfiguration: {
+                        if (!configuration_owner() || !db || !job.configuration) throw Conflict("configuration shard unavailable");
+                        if (!db->GetState().leader) throw Conflict("configuration writes require the FHA configuration-shard leader");
+                        auto previous = db->Get(configuration_key, {kv::ReadConsistency::Local});
+                        master_wire::ConfigurationSnapshot current;
+                        if (!previous || !current.ParseFromString(*previous)) throw Corrupt("missing or invalid FHA configuration");
+                        if (current.revision() != job.expected_revision || job.expected_revision == UINT64_MAX ||
+                            job.configuration->revision() != job.expected_revision + 1 ||
+                            current.layout_identity() != job.configuration->layout_identity()) throw Conflict("FHA configuration revision changed; retry after refresh");
+                        job.lsn = db->Put(configuration_key, job.configuration->SerializeAsString());
+                        break;
+                    }
+                    case Operation::Bootstrap: instance.bootstrap(); status = instance.status(); break;
                     case Operation::Campaign:
-                        campaign = shard.campaign(); status = shard.status();
+                        campaign = instance.campaign();
                         runtime.automatic_recovery.reset(); runtime.election_due.reset(); runtime.last_error.clear();
+                        sync_configuration(db, runtime); status = instance.status();
                         runtime.next_tick = Clock::now();
                         break;
-                    case Operation::Status: status = shard.status(); break;
-                    case Operation::Append: job.lsn = shard.append(job.data); break;
-                    case Operation::Checkpoint: shard.checkpoint(job.data); job.lsn = shard.status().last_lsn; break;
+                    case Operation::StepDown:
+                        // A stepped-down node stays eligible for a later election,
+                        // but never immediately campaigns on an old expired timer.
+                        if (!instance.status().leader) throw Conflict("FHA instance has no active primary");
+                        runtime.election_not_before = Clock::now() + std::chrono::milliseconds(config.election_timeout_ms());
+                        runtime.election_due.reset();
+                        instance.step_down(); status = instance.status();
+                        break;
+                    case Operation::ConfigurationBarrier:
+                        if (!configuration_owner() || !db) throw Conflict("not a configuration shard");
+                        db->ReadBarrier(); break;
+                    case Operation::Status: status = instance.status(); break;
+                    case Operation::Append: job.lsn = instance.append(job.data); break;
+                    case Operation::Checkpoint: instance.checkpoint(job.data); job.lsn = instance.status().last_lsn; break;
                     case Operation::Propose: {
-                        const auto command = encode_set(job.data, job.second_data);
-                        job.lsn = shard.propose(command);
+                        if (!db) throw Conflict("KV Propose requires kv_fsm:true");
+                        job.lsn = db->Put(job.data, job.second_data);
                         break;
                     }
                     case Operation::LocalGet:
-                        value = shard.get(job.data); job.lsn = shard.status().last_applied; break;
+                        if (!db) throw Conflict("KV Get requires kv_fsm:true");
+                        value = db->Get(job.data, {kv::ReadConsistency::Local}); job.lsn = db->GetState().last_applied; break;
                     case Operation::Snapshot:
-                        shard.snapshot(); job.lsn = shard.status().last_applied; break;
+                        if (!db) throw Conflict("KV Checkpoint requires kv_fsm:true");
+                        db->Checkpoint(); job.lsn = db->GetState().last_applied; break;
+                    case Operation::PutKV:
+                        if (!catalog) throw Conflict("KV API requires a business shard");
+                        catalog->put_kv(*static_cast<const meta_wire::KVPutRequest*>(job.blob_request), kv_written.emplace());
+                        job.blob_response = &*kv_written; break;
+                    case Operation::DeleteKV:
+                        if (!catalog) throw Conflict("KV API requires a business shard");
+                        catalog->delete_kv(*static_cast<const meta_wire::KVDeleteRequest*>(job.blob_request), kv_written.emplace());
+                        job.blob_response = &*kv_written; break;
+                    case Operation::WriteKV:
+                        if (!catalog) throw Conflict("KV API requires a business shard");
+                        catalog->write_kv(*static_cast<const meta_wire::KVWriteRequest*>(job.blob_request), kv_written.emplace());
+                        job.blob_response = &*kv_written; break;
+                    case Operation::GetKV:
+                        if (!catalog) throw Conflict("KV API requires a business shard");
+                        catalog->get_kv(*static_cast<const meta_wire::KVGetRequest*>(job.blob_request), kv_found.emplace());
+                        job.blob_response = &*kv_found; break;
+                    case Operation::ScanKV:
+                        if (!catalog) throw Conflict("KV API requires a business shard");
+                        catalog->scan_kv(*static_cast<const meta_wire::KVScanRequest*>(job.blob_request), kv_scanned.emplace());
+                        job.blob_response = &*kv_scanned; break;
                     case Operation::CreateBlob:
                         if (!catalog) throw Conflict("FHA Blob catalog requires an attached Store and kv_fsm:true");
                         catalog->create_blob(*static_cast<const master_wire::CreateBlobRequest*>(job.blob_request), created_blob.emplace());
@@ -313,6 +418,7 @@ struct ControlService::Impl {
               catch (const NotFound& e) { job.error = wire::NOT_FOUND; message(job.message, e.what()); }
               catch (const std::invalid_argument& e) { job.error = wire::INVALID_ARGUMENT; message(job.message, e.what()); }
               catch (const std::exception& e) { job.error = wire::UNAVAILABLE; message(job.message, e.what()); }
+            if (configuration_owner()) parent.configuration_leader.store(instance.status().leader);
             if (job.error != wire::OK) runtime.last_error = job.message.data();
             std::unique_lock lock(job.mutex);
             const auto diagnostics = runtime.diagnostics(Clock::now());
@@ -323,14 +429,24 @@ struct ControlService::Impl {
             job.completed.signal();
             job.changed.wait(lock, [&] { return job.consumed; });
         }
-        void maintain(Shard& shard, Runtime& runtime) {
+        void maintain(Instance& instance, Runtime& runtime) {
             const auto interval = std::chrono::milliseconds(config.heartbeat_interval_ms());
+            if (provisioning.load()) { runtime.next_tick = Clock::now() + interval; return; }
+            if (parent.authorized && !parent.authorized()) {
+                // Fence locally before attempting the terminal log record;
+                // never keep renewing an unassigned/expired owner.
+                if (instance.status().leader) {
+                    try { instance.step_down(); } catch (const std::exception& error) { runtime.error(error); }
+                }
+                runtime.election_due.reset(); runtime.next_tick = Clock::now() + interval;
+                return;
+            }
             bool heartbeat_written = false;
-            if (shard.status().leader) {
+            if (instance.status().leader) {
                 try {
                     // The quorum-acknowledged write already proves the new
                     // tail. Primaries do not reread root/manifest/log headers.
-                    auto progress = shard.heartbeat();
+                    auto progress = instance.heartbeat();
                     runtime.observe(std::move(progress), Clock::now());
                     heartbeat_written = true;
                 }
@@ -338,7 +454,7 @@ struct ControlService::Impl {
             }
             if (!heartbeat_written) {
                 try {
-                    auto progress = config.kv_fsm() ? shard.catch_up() : shard.observe();
+                    auto progress = config.kv_fsm() ? instance.catch_up() : instance.observe();
                     if (progress) runtime.observe(std::move(*progress), Clock::now());
                 } catch (const std::exception& e) { runtime.error(e); }
             }
@@ -346,17 +462,17 @@ struct ControlService::Impl {
             // Network calls can take a material fraction of the timeout. Never
             // make election/renewal decisions using a timestamp from before IO.
             const auto now = Clock::now();
-            if (!shard.status().leader && config.automatic_election() && runtime.lease.expired(now)) {
+            if (!instance.status().leader && config.automatic_election() && now >= runtime.election_not_before && runtime.lease.expired(now)) {
                 if (!runtime.election_due) runtime.election_due = now + runtime.jitter(config.heartbeat_interval_ms());
                 if (now >= *runtime.election_due) {
                     ++runtime.attempts;
                     try {
-                        auto recovery = shard.campaign();
+                        auto recovery = instance.campaign();
                         if (!config.kv_fsm()) runtime.automatic_recovery = std::move(recovery);
                         else runtime.automatic_recovery.reset();
                         ++runtime.successes;
                         runtime.election_due.reset(); runtime.last_error.clear();
-                        if (auto progress = shard.observe()) runtime.observe(std::move(*progress), Clock::now());
+                        if (auto progress = instance.observe()) runtime.observe(std::move(*progress), Clock::now());
                     } catch (const std::exception& e) {
                         runtime.error(e);
                         runtime.election_due = Clock::now() + std::chrono::milliseconds(config.election_timeout_ms()) +
@@ -367,19 +483,24 @@ struct ControlService::Impl {
             runtime.next_tick = Clock::now() + interval;
         }
         void run() noexcept {
+            owner = &parent;
             try {
                 std::vector<std::shared_ptr<Replica>> replicas;
                 for (const auto& endpoint : config.meta_endpoints()) replicas.push_back(std::make_shared<RpcReplica>(endpoint, config.rpc_timeout_ms()));
                 std::unique_ptr<Fsm> fsm;
                 if (config.kv_fsm()) fsm = std::make_unique<KvFsm>();
-                Shard shard(std::move(replicas), spec.root_chunk_id(), config.node_id(), config.capacity(), std::move(fsm));
-                std::unique_ptr<master::BlobCatalog> catalog;
-                if (store && config.kv_fsm()) {
+                Instance instance(std::move(replicas), spec.root_chunk_id(), config.node_id(), config.capacity(), std::move(fsm));
+                std::unique_ptr<kv::DB> db;
+                if (config.kv_fsm()) db = std::make_unique<kv::DB>(instance);
+                std::unique_ptr<meta::Shard> catalog;
+                if (store && config.kv_fsm() && parent.role != ServiceRole::Topology) {
                     std::vector<std::pair<std::uint32_t, std::uint32_t>> owned;
                     for (const auto& range : spec.buckets()) owned.emplace_back(range.begin(), range.end());
                     std::sort(owned.begin(), owned.end());
-                    catalog = std::make_unique<master::BlobCatalog>(shard, *store, spec.id(), config.bucket_count(),
-                        std::move(owned), catalog_layout(config));
+                    catalog = std::make_unique<meta::Shard>(*db, *store, spec.id(), config.bucket_count(),
+                        std::move(owned), catalog_layout(config) + (config.routing_version() == 2 ?
+                            "|shard=" + std::to_string(spec.id()) + "|root=" + spec.root_chunk_id() : ""),
+                        config.routing_version(), spec.has_space_id() ? std::optional(spec.space_id()) : std::nullopt);
                 }
                 Runtime runtime(config, spec.id(), Clock::now());
                 { std::lock_guard lock(mutex); started = true; }
@@ -392,13 +513,14 @@ struct ControlService::Impl {
                         if (!first && stopping) break;
                         if (!stopping && Clock::now() >= runtime.next_tick) {
                             lock.unlock();
-                            maintain(shard, runtime);
+                            maintain(instance, runtime);
+                            sync_configuration(db.get(), runtime);
                             continue;
                         }
                         if (!first) continue;
                         job = first; first = first->next; if (!first) last = nullptr; --pending;
                     }
-                    process(shard, catalog.get(), runtime, *job);
+                    process(instance, db.get(), catalog.get(), runtime, *job);
                     // All owner-allocated response temporaries are destroyed
                     // before allowing the caller's stack descriptor to exit.
                     job->released.signal();
@@ -417,18 +539,50 @@ struct ControlService::Impl {
         }
     };
     struct Range { std::uint32_t begin, end, shard; };
-    const control::Config config;
+    control::Config config;
     master::Store* const store;
+    const ServiceRole role;
+    const std::function<bool()> authorized;
+    std::atomic<bool> configuration_active{false}, configuration_leader{false};
     std::map<std::uint32_t, std::unique_ptr<Worker>> workers;
     std::vector<Range> ranges;
 
-    explicit Impl(const std::filesystem::path& path, master::Store* attached) : config(load_control_config(path)), store(attached) {
+    Impl(control::Config input, master::Store* attached, ServiceRole service_role, const std::vector<std::uint32_t>& local, std::function<bool()> authorization = {})
+        : config(validate_control_config(std::move(input))), store(attached), role(service_role), authorized(std::move(authorization)) {
+        if (role == ServiceRole::Topology && (!config.kv_fsm() || !config.replicate_configuration() || config.shards_size() != 1))
+            throw std::invalid_argument("FMaster topology role requires exactly one KV/FHA configuration shard");
+        if (role == ServiceRole::Metadata && (!config.kv_fsm() || config.replicate_configuration()))
+            throw std::invalid_argument("FMeta requires KV/FHA with external configuration ownership");
+        if (store && role == ServiceRole::Topology) store->reserve_configuration_root(config.shards(0).root_chunk_id());
         if (store && config.kv_fsm()) store->enable_fha_blob_catalog();
+        if (store && config.replicate_configuration()) store->enable_fha_configuration(
+            catalog_layout(config) + "|configuration-shard=" + std::to_string(config.configuration_shard_id()));
         for (const auto& spec : config.shards()) {
             for (const auto& range : spec.buckets()) ranges.push_back({range.begin(), range.end(), spec.id()});
-            workers.emplace(spec.id(), std::make_unique<Worker>(config, spec, store));
+            if (role != ServiceRole::Metadata || std::find(local.begin(), local.end(), spec.id()) != local.end())
+                workers.emplace(spec.id(), std::make_unique<Worker>(*this, config, spec, store));
         }
         std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
+        if (store && config.replicate_configuration()) {
+            store->attach_configuration(this); configuration_active.store(true);
+        }
+    }
+    ~Impl() override {
+        workers.clear();
+        if (configuration_active.load()) store->attach_configuration(nullptr);
+    }
+    bool leader() const noexcept override { return configuration_leader.load(); }
+    bool on_owner_thread() const noexcept override { return owner == this; }
+    void commit(const master_wire::ConfigurationSnapshot& snapshot, std::uint64_t revision) override {
+        Job job(Operation::CommitConfiguration); job.configuration = &snapshot; job.expected_revision = revision;
+        try {
+            execute_on_owner(config.configuration_shard_id(), job, [](const Job& completed) {
+                if (completed.error == wire::CONFLICT) throw master::Error(master_wire::CONFLICT, completed.message.data());
+                if (completed.error == wire::INVALID_ARGUMENT) throw master::Error(master_wire::INVALID_ARGUMENT, completed.message.data());
+                if (completed.error != wire::OK) throw master::Error(master_wire::STORAGE_ERROR, completed.message.data());
+            });
+        } catch (const master::Error&) { throw; }
+          catch (const std::exception& error) { throw master::Error(master_wire::STORAGE_ERROR, error.what()); }
     }
     template<class Copy>
     void execute_on_owner(std::uint32_t shard, Job& job, Copy copy) {
@@ -459,7 +613,7 @@ struct ControlService::Impl {
         });
     }
     void require_catalog() const {
-        if (!store || !config.kv_fsm()) {
+        if (!store || !config.kv_fsm() || role == ServiceRole::Topology) {
             throw master::Error(master_wire::CONFLICT, "FHA Blob catalog requires an attached Store and kv_fsm:true");
         }
     }
@@ -471,9 +625,15 @@ struct ControlService::Impl {
         }
         return std::prev(found)->shard;
     }
+    std::uint32_t route_named(const std::string& space, std::string_view key) const {
+        require_catalog();
+        if (config.routing_version() != 2) throw master::Error(master_wire::INVALID_ARGUMENT, "named routing requires Space shard layout");
+        return meta::name_shard(store->space_metadata(space), key);
+    }
     std::uint32_t route_sequence(std::uint64_t seq_id) const {
         require_catalog();
         if (!seq_id || seq_id > ChunkId::max_sequence) throw std::invalid_argument("invalid 48-bit Blob sequence");
+        if (config.routing_version() == 2) return meta::sequence_shard(seq_id);
         return route_bucket(static_cast<std::uint32_t>(hash_chunk_index(seq_id) % config.bucket_count()));
     }
     std::uint32_t select_blob_shard(std::optional<std::uint32_t> specified, std::string_view request_id) {
@@ -490,7 +650,7 @@ struct ControlService::Impl {
             return route_bucket(static_cast<std::uint32_t>(hash_chunk_index(hash) % config.bucket_count()));
         }
         // These are read-only role probes. Once a shard is selected, an error
-        // is returned to the caller; mutations never retry on another shard.
+        // is returned to the caller; mutations never retry on another instance.
         for (const auto& [id, worker] : workers) {
             (void)worker;
             bool leader = false;
@@ -507,6 +667,7 @@ struct ControlService::Impl {
     template<class Response>
     void execute_blob(std::uint32_t shard, Job& job, Response& response) {
         require_catalog();
+        if (role == ServiceRole::Metadata && !workers.contains(shard)) throw master::Error(master_wire::WRONG_SHARD, "Shard is not hosted by this FMeta");
         const auto prefix = "FHA shard " + std::to_string(shard) + ": ";
         try {
             execute_on_owner(shard, job, [&](const Job& completed) {
@@ -530,7 +691,7 @@ struct ControlService::Impl {
           catch (const std::invalid_argument& error) { throw master::Error(master_wire::INVALID_ARGUMENT, prefix + error.what()); }
           catch (const std::exception& error) { throw master::Error(master_wire::STORAGE_ERROR, prefix + error.what()); }
     }
-    void copy_status(std::uint32_t id, const ShardStatus& from, const Diagnostics& diagnostics, control::ShardStatus* to) const {
+    void copy_status(std::uint32_t id, const InstanceStatus& from, const Diagnostics& diagnostics, control::ShardStatus* to) const {
         to->set_shard_id(id); to->set_node_id(config.node_id()); to->set_leader(from.leader);
         to->set_slot(from.slot); to->set_last_lsn(from.last_lsn); to->set_manifest_id(from.manifest_id);
         to->set_last_applied(from.last_applied); to->set_fsm_enabled(from.fsm_enabled);
@@ -548,10 +709,52 @@ struct ControlService::Impl {
     }
 };
 
-ControlService::ControlService(const std::filesystem::path& path, master::Store* store) : impl_(std::make_unique<Impl>(path, store)) {}
-ControlService::~ControlService() = default;
+ShardService::ShardService(const std::filesystem::path& path, master::Store* store, ServiceRole role)
+    : impl_(std::make_unique<Impl>(load_control_config(path), store, role, std::vector<std::uint32_t>{})) {}
+ShardService::ShardService(const control::Config& config, master::Store* store, ServiceRole role,
+                               const std::vector<std::uint32_t>& local, std::function<bool()> authorized)
+    : impl_(std::make_unique<Impl>(config, store, role, local, std::move(authorized))) {}
+void ShardService::configuration_barrier() {
+    Impl::Job job(Impl::Operation::ConfigurationBarrier);
+    impl_->execute_on_owner(impl_->config.configuration_shard_id(), job, [](const Impl::Job& completed) {
+        if (completed.error != wire::OK) throw Unavailable(completed.message.data());
+    });
+}
+ShardService::~ShardService() = default;
+void ShardService::set_local_shards(const std::vector<std::uint32_t>& local) { reconfigure(impl_->config, local); }
+void ShardService::reconfigure(const control::Config& input, const std::vector<std::uint32_t>& local) {
+    if (impl_->role != ServiceRole::Metadata) throw std::invalid_argument("reconfiguration requires FMeta role");
+    auto config = validate_control_config(input);
+    auto old_base = impl_->config, new_base = config;
+    old_base.clear_shards(); new_base.clear_shards();
+    if (old_base.SerializeAsString() != new_base.SerializeAsString()) throw std::invalid_argument("FHA storage/runtime identity cannot change online");
+    for (const auto& old : impl_->config.shards()) {
+        const control::ShardConfig* next = nullptr;
+        for (const auto& candidate : config.shards()) if (candidate.id() == old.id()) next = &candidate;
+        if (!next) throw std::invalid_argument("metadata shards cannot be deleted online");
+        auto before = old, after = *next; before.clear_provisioning(); after.clear_provisioning();
+        if (before.SerializeAsString() != after.SerializeAsString() || (!old.provisioning() && next->provisioning()))
+            throw std::invalid_argument("metadata shard identity cannot change online");
+    }
+    std::map<std::uint32_t, std::unique_ptr<Impl::Worker>> added;
+    for (auto id : local) {
+        const control::ShardConfig* spec = nullptr;
+        for (const auto& s : config.shards()) if (s.id() == id) { spec = &s; break; }
+        if (!spec) throw std::invalid_argument("unknown local metadata shard");
+        if (!impl_->workers.contains(id) && !added.contains(id)) added.emplace(id, std::make_unique<Impl::Worker>(*impl_, config, *spec, impl_->store));
+    }
+    impl_->workers.merge(added);
+    for (auto it = impl_->workers.begin(); it != impl_->workers.end();) {
+        if (std::find(local.begin(), local.end(), it->first) == local.end()) it = impl_->workers.erase(it);
+        else {
+            for (const auto& spec : config.shards()) if (spec.id() == it->first) it->second->provisioning.store(spec.provisioning());
+            ++it;
+        }
+    }
+    impl_->config.Swap(&config);
+}
 
-void ControlService::Bootstrap(google::protobuf::RpcController* controller, const control::ShardRequest* request,
+void ShardService::Bootstrap(google::protobuf::RpcController* controller, const control::ShardRequest* request,
                               control::StatusResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
         Impl::Job job(Impl::Operation::Bootstrap);
@@ -561,7 +764,7 @@ void ControlService::Bootstrap(google::protobuf::RpcController* controller, cons
     });
 }
 
-void ControlService::Campaign(google::protobuf::RpcController* controller, const control::ShardRequest* request,
+void ShardService::Campaign(google::protobuf::RpcController* controller, const control::ShardRequest* request,
                              control::CampaignResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
         Impl::Job job(Impl::Operation::Campaign);
@@ -575,7 +778,16 @@ void ControlService::Campaign(google::protobuf::RpcController* controller, const
         });
     });
 }
-void ControlService::Status(google::protobuf::RpcController* controller, const control::ShardRequest* request,
+void ShardService::StepDown(google::protobuf::RpcController* controller, const control::ShardRequest* request,
+                             control::StatusResponse* response, google::protobuf::Closure* done) {
+    complete(controller, done, response, [&] {
+        Impl::Job job(Impl::Operation::StepDown);
+        impl_->execute(request->shard_id(), job, response->mutable_status(), [&](const Impl::Job& completed) {
+            impl_->copy_status(request->shard_id(), *completed.status, *completed.diagnostics, response->mutable_shard());
+        });
+    });
+}
+void ShardService::Status(google::protobuf::RpcController* controller, const control::ShardRequest* request,
                            control::StatusResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
         Impl::Job job(Impl::Operation::Status);
@@ -584,10 +796,11 @@ void ControlService::Status(google::protobuf::RpcController* controller, const c
         });
     });
 }
-void ControlService::Propose(google::protobuf::RpcController* controller, const control::ProposeRequest* request,
+void ShardService::Propose(google::protobuf::RpcController* controller, const control::ProposeRequest* request,
                             control::DataResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
-        if (std::string_view(request->key()).starts_with("fmaster/")) {
+        if (impl_->role == ServiceRole::Topology) throw Conflict("FMaster accepts topology resource mutations only");
+        if (std::string_view(request->key()).starts_with("fmaster/") || std::string_view(request->key()).starts_with("fuser/")) {
             throw std::invalid_argument("fmaster/ keys are reserved for the FMaster Blob catalog");
         }
         if (request->key().size() > max_chunk_bytes || request->value().size() > max_chunk_bytes - request->key().size()) {
@@ -601,7 +814,7 @@ void ControlService::Propose(google::protobuf::RpcController* controller, const 
         });
     });
 }
-void ControlService::LocalGet(google::protobuf::RpcController* controller, const control::LocalGetRequest* request,
+void ShardService::LocalGet(google::protobuf::RpcController* controller, const control::LocalGetRequest* request,
                              control::LocalGetResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
         if (request->key().size() > max_chunk_bytes) throw std::invalid_argument("KV key exceeds 8 MiB");
@@ -613,7 +826,7 @@ void ControlService::LocalGet(google::protobuf::RpcController* controller, const
         });
     });
 }
-void ControlService::Snapshot(google::protobuf::RpcController* controller, const control::ShardRequest* request,
+void ShardService::Snapshot(google::protobuf::RpcController* controller, const control::ShardRequest* request,
                              control::DataResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
         Impl::Job job(Impl::Operation::Snapshot);
@@ -622,7 +835,7 @@ void ControlService::Snapshot(google::protobuf::RpcController* controller, const
         });
     });
 }
-void ControlService::Append(google::protobuf::RpcController* controller, const control::DataRequest* request,
+void ShardService::Append(google::protobuf::RpcController* controller, const control::DataRequest* request,
                            control::DataResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
         if (request->data().size() > max_chunk_bytes) throw std::invalid_argument("metadata payload exceeds 8 MiB");
@@ -630,7 +843,7 @@ void ControlService::Append(google::protobuf::RpcController* controller, const c
         impl_->execute(request->shard_id(), job, response->mutable_status(), [&](const Impl::Job& completed) { response->set_lsn(completed.lsn); });
     });
 }
-void ControlService::Checkpoint(google::protobuf::RpcController* controller, const control::DataRequest* request,
+void ShardService::Checkpoint(google::protobuf::RpcController* controller, const control::DataRequest* request,
                                control::DataResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
         if (request->data().size() > max_chunk_bytes) throw std::invalid_argument("checkpoint payload exceeds 8 MiB");
@@ -638,10 +851,15 @@ void ControlService::Checkpoint(google::protobuf::RpcController* controller, con
         impl_->execute(request->shard_id(), job, response->mutable_status(), [&](const Impl::Job& completed) { response->set_lsn(completed.lsn); });
     });
 }
-void ControlService::RouteBlob(google::protobuf::RpcController* controller, const control::RouteBlobRequest* request,
+void ShardService::RouteBlob(google::protobuf::RpcController* controller, const control::RouteBlobRequest* request,
                               control::RouteBlobResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
         if (!request->seq_id() || request->seq_id() > ChunkId::max_sequence) throw std::invalid_argument("invalid 48-bit Blob sequence");
+        if (impl_->config.routing_version() == 2) {
+            const auto id = meta::sequence_shard(request->seq_id());
+            if (std::none_of(impl_->config.shards().begin(), impl_->config.shards().end(), [&](const auto& shard) { return shard.id() == id; })) throw NotFound("Shard not found");
+            response->mutable_status(); response->set_seq_id(request->seq_id()); response->set_shard_id(id); return;
+        }
         const auto bucket = static_cast<std::uint32_t>(hash_chunk_index(request->seq_id()) % impl_->config.bucket_count());
         const auto found = std::upper_bound(impl_->ranges.begin(), impl_->ranges.end(), bucket,
             [](std::uint32_t value, const auto& range) { return value < range.begin; });
@@ -653,36 +871,58 @@ void ControlService::RouteBlob(google::protobuf::RpcController* controller, cons
     });
 }
 
-void ControlService::create_blob(const master_wire::CreateBlobRequest& request, master_wire::CreateBlobResponse& response) {
-    const auto target = impl_->select_blob_shard(request.has_shard_id() ? std::optional(request.shard_id()) : std::nullopt,
-        request.request_id());
+void ShardService::create_blob(const master_wire::CreateBlobRequest& request, master_wire::CreateBlobResponse& response) {
+    const auto target = impl_->config.routing_version() == 2 ? impl_->route_named(request.space(), request.blob_name()) :
+        impl_->select_blob_shard(request.has_shard_id() ? std::optional(request.shard_id()) : std::nullopt, request.request_id());
     Impl::Job job(Impl::Operation::CreateBlob); job.blob_request = &request;
     impl_->execute_blob(target, job, response);
 }
-void ControlService::allocate_blobs(const master_wire::AllocateBlobsRequest& request, master_wire::AllocateBlobsResponse& response) {
+void ShardService::allocate_blobs(const master_wire::AllocateBlobsRequest& request, master_wire::AllocateBlobsResponse& response) {
+    if (impl_->config.routing_version() == 2) throw master::Error(master_wire::INVALID_ARGUMENT, "use CreateBlob with blob_name for named Spaces");
     const auto target = impl_->select_blob_shard(request.has_shard_id() ? std::optional(request.shard_id()) : std::nullopt,
         request.request_id());
     Impl::Job job(Impl::Operation::AllocateBlobs); job.blob_request = &request;
     impl_->execute_blob(target, job, response);
 }
-void ControlService::allocate_chunks(const master_wire::AllocateChunksRequest& request, master_wire::AllocateChunksResponse& response) {
+void ShardService::allocate_chunks(const master_wire::AllocateChunksRequest& request, master_wire::AllocateChunksResponse& response) {
     const auto target = impl_->route_sequence(request.seq_id());
     Impl::Job job(Impl::Operation::AllocateChunks); job.blob_request = &request;
     impl_->execute_blob(target, job, response);
 }
-void ControlService::get_blob(const master_wire::GetBlobRequest& request, master_wire::GetBlobResponse& response) {
-    const auto target = impl_->route_sequence(request.seq_id());
+void ShardService::get_blob(const master_wire::GetBlobRequest& request, master_wire::GetBlobResponse& response) {
+    const auto target = request.blob_name().empty() ? impl_->route_sequence(request.seq_id()) : impl_->route_named(request.space(), request.blob_name());
     Impl::Job job(Impl::Operation::GetBlob); job.blob_request = &request;
     impl_->execute_blob(target, job, response);
 }
-void ControlService::list_blob_chunks(const master_wire::ListBlobChunksRequest& request, master_wire::ListBlobChunksResponse& response) {
+void ShardService::list_blob_chunks(const master_wire::ListBlobChunksRequest& request, master_wire::ListBlobChunksResponse& response) {
     const auto target = impl_->route_sequence(request.seq_id());
     Impl::Job job(Impl::Operation::ListBlobChunks); job.blob_request = &request;
     impl_->execute_blob(target, job, response);
 }
-void ControlService::locate_chunk(const master_wire::LocateChunkRequest& request, master_wire::LocateChunkResponse& response) {
+void ShardService::locate_chunk(const master_wire::LocateChunkRequest& request, master_wire::LocateChunkResponse& response) {
     const auto target = impl_->route_sequence(ChunkId::parse(request.chunk_id()).seq_id);
     Impl::Job job(Impl::Operation::LocateChunk); job.blob_request = &request;
     impl_->execute_blob(target, job, response);
 }
-} // namespace chunkstore::fha
+void ShardService::put_kv(const meta_wire::KVPutRequest& request, meta_wire::KVWriteResponse& response) {
+    const auto target = impl_->route_named(request.space(), request.key());
+    Impl::Job job(Impl::Operation::PutKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::delete_kv(const meta_wire::KVDeleteRequest& request, meta_wire::KVWriteResponse& response) {
+    const auto target = impl_->route_named(request.space(), request.key());
+    Impl::Job job(Impl::Operation::DeleteKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::write_kv(const meta_wire::KVWriteRequest& request, meta_wire::KVWriteResponse& response) {
+    if (request.mutations().empty()) throw std::invalid_argument("KV batch is empty");
+    const auto target = impl_->route_named(request.space(), request.mutations(0).key());
+    Impl::Job job(Impl::Operation::WriteKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::get_kv(const meta_wire::KVGetRequest& request, meta_wire::KVGetResponse& response) {
+    const auto target = impl_->route_named(request.space(), request.key());
+    Impl::Job job(Impl::Operation::GetKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::scan_kv(const meta_wire::KVScanRequest& request, meta_wire::KVScanResponse& response) {
+    const auto target = request.shard_id();
+    Impl::Job job(Impl::Operation::ScanKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+} // namespace chunkstore

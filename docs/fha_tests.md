@@ -11,15 +11,17 @@
 | Paxos | `tests/fha_paxos.cpp` | 选主、并发竞争、最高 accepted ballot 恢复、跨 slot 恢复、丢回复、缺失 chosen 标记、bootstrap 部分失败、容量耗尽和非法确认位图 |
 | Manifest 与日志 | `tests/fha_manifest.cpp`、`tests/fha_manifest_faults.cpp` | 日志滚动、checkpoint 发布、接管复制与 Activation/Ready、旧主隔离、隐藏少数派尾部、读错误以及各持久化阶段中断 |
 | KV FSM | `tests/fha_fsm.cpp` | Set/Batch Set 混用、二进制数据、连续 LSN、重复 apply、批次重复 key/容量边界、逐分配点失败时的原子性、快照恢复、排他游标扫描及线程归属 |
-| Shard 与 FSM | `tests/fha_shard.cpp`、`tests/fha_fsm_shard.cpp`、`tests/fha_shard_faults.cpp` | 日志多数派成功后才 apply；apply/restore 失败隔离；follower 不回退、不重复执行；未激活时不应用；不同 quorum 间接管 |
+| 复制 KV API | `tests/replicated_kv.cpp` | Put/Delete/有序 WriteBatch、缺失与空值区分、强读屏障与 Local 读、分页、快照接管、旧主隔离、丢持久化确认后的整批恢复、容量与 owner 线程保护 |
+| FHA Instance 与 FSM | `tests/fha_shard.cpp`、`tests/fha_fsm_shard.cpp`、`tests/fha_shard_faults.cpp` | 日志多数派成功后才 apply；apply/restore 失败隔离；follower 不回退、不重复执行；未激活时不应用；不同 quorum 间接管 |
 | 参考模型 | `tests/fha_model.cpp` | 三个固定种子、360 步混合操作，使用真实 FileReplica，并逐步对照独立 KV 和 LSN 模型 |
 | 选主计时 | `tests/fha_lease.cpp` | 启动等待、精确超时边界、重复/倒退进度、日志滚动、729 组进度顺序、截止时间和时长溢出 |
 | 配置 | `tests/fha_control.cpp` | 默认值、合法边界、端点和桶映射、40 组非法配置、异常文件 |
 | bRPC | `tests/fha_storage_rpc.cpp`、`tests/fha_control_rpc.cpp` | 响应协议校验、错误码、二进制 KV、shard 隔离、follower apply、快照接管、旧模式及失去多数派 |
 | Blob 预规划与模式保护 | `tests/fmaster_blob_planner.cpp` | 零/多 Chunk 预规划不消耗旧序号、失败不修改结果和目录、健康/repair 检查、Space/PG/ID 校验、FSPACE05 重启保护、持久化失败和旧目录迁移边界 |
-| Blob 复制目录 | `tests/fmaster_blob_catalog.cpp` | Blob/准确 ID/游标原子提交、请求去重、分页、PG 扩展后批次重试、快照接管、强读与陈旧读、跨 shard 唯一序号及布局/Space 不一致拒绝 |
+| 业务 Shard → KV → FHA | `tests/fmaster_blob_catalog.cpp` | Blob/准确 ID/游标原子提交、请求去重、分页、PG 扩展后批次重试、快照接管、强读与陈旧读、跨 shard 唯一序号及布局/Space 不一致拒绝 |
 | 进程级故障 | `tests/fha_onebox.py`、`tests/fha_lease_onebox.py`、`tests/fha_fsm_onebox.py` | 五个 FServer、两个 FMaster，SIGKILL/SIGSTOP/SIGCONT、真实 RPC 超时、旧主恢复、全进程重启 |
 | Blob 进程级集群 | `tests/fmaster_blob_fha_onebox.py` | 五个 FServer、两个 FMaster、两个 shard，真实 Blob 分配/查询/分页/去重、主进程退出后接管、checkpoint 和全进程重启、3/5 与 2/5 行为 |
+| Blob 自动接管 | `tests/fmaster_blob_failover_onebox.py` | 五个 FServer、两个 FMaster；逐字段核对 Blob 和完整 ID 清单，最后一次分配确认后立即 SIGKILL，自动接管后查询、重试和续分配，旧主追尾恢复及第二次切换；按副本核对实际 Chunk 内容 |
 
 Paxos 分别在有/无 chosen 标记时遍历全部 `10 × 10` 种三副本 quorum 交集；Shard 再遍历 `10 × 10` 种三副本接管组合。只有两个可用副本时，测试要求拒绝提交，且 leader 不得提前 apply。
 
@@ -33,6 +35,8 @@ Manifest 故障矩阵先记录正常调用实际经过的存储边界，再逐�
 参考模型直接从测试输入更新一个独立 KV，不解码生产日志来生成预期值。它混合执行 Set、重复追尾、checkpoint、换主、FHA 对象重建、副本暂时失联和丢回复，并在每一步比较全部已知 key、缺失 key 与 applied LSN。失败消息包含 seed 和 step，可直接复现。
 
 ## 原子 Batch Set 与 Blob 目录
+
+复制 KV 的 Put/Delete 混合批次另外覆盖重复 key 的最后操作生效、删除不存在 key、删除全部 key 后非零 LSN 的快照恢复、损坏的操作类型及 Delete 非空 value 拒绝。逐分配点故障注入要求失败时 Delete 和 Put 都不生效，成功时整批一个 LSN。旧的纯 Put 批次与历史编码逐字节相等；checkpoint 校验最后一次 Delete 对应的 key 必须不存在。FMaster Blob 目录测试通过 `kv::DB` 运行，自动接管 onebox 覆盖迁移后的业务链路。
 
 `fha_fsm` 对 batch 同时更新已有 key 和插入新 key，验证只消耗一个 LSN、相同末条命令可重复 apply、旧 Set 编码继续兼容。测试拒绝空批次、重复 key、伪造条数、截断/损坏内容和超过总容量的命令，覆盖 4096 项上限。快照恢复逐项校验最后一批 key/value，与实际 KV 不一致时整体拒绝。前缀扫描覆盖二进制 key、空 key、无游标与空字符串游标的区别、排他分页及查询越界。
 
@@ -51,7 +55,20 @@ Blob 目录测试分别检查以下业务约束：
 
 `fha_control_rpc` 还通过真实 bRPC handler 并发交替发送参数冲突和正常重试，随后提交新 Blob，验证错误路径不会终止进程或重复分配。控制层在等待 owner 释放结果前退出 `catch`，通过 `exception_ptr` 在等待后重新抛出，避免 bthread 跨 OS 工作线程恢复时破坏 C++ 的线程局部异常状态。
 
-`fmaster_blob_fha_onebox` 在两个 FMaster 上分别创建一致的本地 Space/PG 配置，再让两个 shard 分别由不同 FMaster 主持。它通过真实 CLI/bRPC 检查默认查询与 `--stale`、分页、去重、PG 扩展、未登记 ID 拒绝和重启续分配。主进程被终止后显式 campaign 接管，保存 checkpoint 后终止并重启全部七个进程，再核对清单；随后依次停止两个、三个 FServer，检查 3/5 可提交、2/5 不得提前 apply，恢复副本后用原 request_id 重试。这里使用空 Blob 分配隔离元数据 quorum 与普通数据放置健康检查，不能据此声称所有 Chunk 文件已经创建，也不把此用例当作自动选主计时验证。
+`fmaster_blob_fha_onebox` 只在配置主节点创建 Space 和绑定 PG，等待备节点从 FHA 同步；两个 Blob shard 分别由不同 FMaster 主持。它通过真实 CLI/bRPC 检查默认查询与 `--stale`、分页、去重、PG 扩展、未登记 ID 拒绝和重启续分配。主进程被终止后显式 campaign 接管，保存 checkpoint 后终止并重启全部七个进程，再核对清单；随后依次停止两个、三个 FServer，检查 3/5 可提交、2/5 不得提前 apply，恢复副本后用原 request_id 重试。这里使用空 Blob 分配隔离元数据 quorum 与普通数据放置健康检查，不能据此声称所有 Chunk 文件已经创建，也不把此用例当作自动选主计时验证。
+
+`fmaster_blob_failover_onebox` 则启用自动选主，全程不调用 `campaign`。它先比较主备 Blob 的全部字段与分页后的准确 ID 清单，再在最后一次分配取得成功回复后立即杀掉主节点；不会等待该次操作先进入 follower 内存。新主需要从多数派日志恢复该次操作，随后继续强读、新建 Blob、追加分配及去重重试，重试不得增加业务 LSN。测试记录从发出 SIGKILL 到观察到 leader、首次成功读取和首次成功写入的时间，并检查重启旧主追尾和第二次自动切换。第二次先 SIGSTOP 备节点并确认进程已暂停，再让主节点完成最后一笔分配，杀掉主节点后 SIGCONT 备节点，确保覆盖内存 FSM 确实落后的恢复场景。真实 Chunk 样本分别通过三个副本读取并按字节比较，切换后用新主返回的路由继续读写。
+
+自动接管测试保持五个 metadata 投票节点可用。新主接管后继续绑定 PG，两次重新加入前都删除旧主整个本地目录并移除 `--config`，比较恢复后的拓扑、Space、PG 和备份文件字节一致性；还检查备节点拒绝配置写。CLI 在接管后显式连接新主地址，因此验证的是备节点能够恢复并继续服务，不代表 SDK 已实现自动发现新主或透明重试。测试耗时是本机该次样本，不能作为故障切换时延承诺。
+
+`fmaster_configuration` 新增六组配置测试：FHA 提交先于备份、空目录重建和重启等待 FHA、quorum 失败不发布、已提交但回复丢失后的刷新、FHA 已提交但本地备份写失败后重启恢复、版本/布局冲突和所有权标记、owner try-lock 避免等待环，以及故障时间/修复进度复制。进程级 Blob quorum 测试同时验证 2/5 可用时配置修改失败且备份不变。
+
+用户/内部操作新增验证：
+
+- `fha_fsm_shard` 用带计数的 FSM 验证 Put、Delete、重复 key 的 WriteBatch 均进入 apply，心跳、checkpoint barrier、退主不进入 apply；追尾重复读取不重复执行，checkpoint 后的用户 LSN 连续。
+- `fha_manifest` 验证内部记录导致的 LogChunk 滚动、退主后禁止追加、新代恢复续写，以及带正确 CRC 的未知操作、错误控制 LSN/载荷、退主后还有记录都被拒绝。
+- `fha_shard_faults` 分别在 barrier/退主持久化前失败、持久化后丢失全部确认，要求停止主写、不调用用户 apply；checkpoint 意图不能被误认为已完成快照，接管后仍能恢复用户数据。
+- 原 checkpoint 逐持久化边界故障矩阵自动覆盖新增 barrier；`fha_control_rpc` 检查退主 RPC 的成功、非主拒绝、失去多数派仍本地退主及新主续写；`fha_fsm_onebox` 通过实际 CLI 退主、接管并继续复制用户数据。
 
 ## 故障注入的范围
 
@@ -65,16 +82,23 @@ Blob 目录测试分别检查以下业务约束：
 cmake --build build -j 4
 
 # FHA 和 Blob 目录的 C++ 单元测试，不监听网络端口。
-ctest --test-dir build -R '^(fha_|fmaster_blob_)' -L unit --output-on-failure -j 2
+ctest --test-dir build -R '^(fha_|fmaster_blob_|fmaster_configuration)' -L unit --output-on-failure -j 2
+
+# 复制 KV API 与 FSM 的 Put/Delete、原子性和恢复。
+ctest --test-dir build -R '^(replicated_kv|fha_fsm)$' --output-on-failure
 
 # FHA 和 Blob 目录回归，包含 bRPC 和实际进程集群。
-ctest --test-dir build -R '^(fha_|fmaster_blob_)' --output-on-failure -j 2
+ctest --test-dir build -R '^(fha_|fmaster_blob_|fmaster_configuration)' --output-on-failure -j 2
 
 # 只运行 Blob 进程级集群测试。
 ctest --test-dir build -R '^fmaster_blob_fha_onebox$' --output-on-failure
+
+# 自动主备切换，保留各进程日志和 JSON 测试结果到指定目录。
+FSTORE_TEST_ARTIFACT_DIR=/tmp/fstore-blob-failover \
+  ctest --test-dir build -R '^fmaster_blob_failover_onebox$' -V
 
 # 仓库完整回归，保存测试报告。
 python3 -B tools/run_tests.py --build-dir build --skip-build --jobs 2
 ```
 
-文件 I/O 故障测试使用链接器 `--wrap`，只作用于对应测试程序，不修改生产系统调用路径。所有临时文件、监听端口及子进程均由测试创建和清理。
+文件 I/O 故障测试使用链接器 `--wrap`，只作用于对应测试程序，不修改生产系统调用路径。测试默认清理临时目录并停止子进程；自动接管测试指定 `FSTORE_TEST_ARTIFACT_DIR` 时保留现场和结果文件，仍会停止所有进程。

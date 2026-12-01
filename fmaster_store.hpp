@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -18,6 +19,16 @@ public:
     wire::Code code() const noexcept { return code_; }
 private:
     wire::Code code_;
+};
+
+// Implementations serialize CAS commits on a fixed FHA owner thread. Inputs
+// are borrowed until commit returns; no owner allocation escapes to the caller.
+class ConfigurationReplication {
+public:
+    virtual ~ConfigurationReplication() = default;
+    virtual void commit(const wire::ConfigurationSnapshot&, std::uint64_t expected_revision) = 0;
+    virtual bool leader() const noexcept = 0;
+    virtual bool on_owner_thread() const noexcept = 0;
 };
 
 // Bootstrap is used only when the data directory has no persisted configuration.
@@ -39,7 +50,14 @@ public:
     std::uint64_t remove_server(const wire::RemoveServerRequest& request);
     std::uint64_t remove_disk(const wire::RemoveDiskRequest& request);
     std::uint64_t apply_config(const wire::ApplyConfigRequest& request);
+    std::uint64_t set_shard_scheduling(const wire::SetShardSchedulingRequest&);
+    std::uint64_t set_meta(const wire::SetMetaRequest&);
+    std::uint64_t remove_meta(const wire::RemoveMetaRequest&);
+    std::uint64_t set_shard_hosts(const wire::SetShardHostsRequest&);
+    std::uint64_t set_metadata_layout(const wire::SetMetadataLayoutRequest&);
     void validate_config(const wire::ValidateConfigRequest& request, wire::ValidateConfigResponse& response) const;
+    wire::Space space_metadata(const std::string& name) const;
+    std::uint64_t complete_shard_provisioning(std::uint32_t id, std::uint64_t expected_revision);
     void create_space(const wire::CreateSpaceRequest&, wire::SpaceResponse&);
     void bind_pgs(const wire::BindPGsRequest&, wire::SpaceResponse&);
     void unbind_pgs(const wire::BindPGsRequest&, wire::SpaceResponse&);
@@ -65,12 +83,22 @@ public:
     // omits FHA configuration. Existing legacy reservations require an external
     // migration; their historical Blob/Chunk records cannot be inferred.
     void enable_fha_blob_catalog();
+    void reserve_configuration_root(const std::string& root);
+    void enable_fha_configuration(const std::string& layout_identity);
+    void attach_configuration(ConfigurationReplication* replication);
+    wire::ConfigurationSnapshot configuration_seed() const;
+    wire::ConfigurationSnapshot configuration_snapshot() const;
+    // Avoid copying a large catalog on unchanged FConfigSync refresh rounds.
+    std::optional<wire::ConfigurationSnapshot> configuration_update(std::uint64_t known_revision) const;
+    void apply_configuration(const wire::ConfigurationSnapshot& snapshot);
+    bool configuration_writable() const;
     void list_recoveries(const wire::ListRecoveriesRequest&, wire::ListRecoveriesResponse&) const;
     void plan_recoveries(std::uint64_t now_ms, std::uint64_t grace_ms = 600000, std::uint32_t scan_limit = 256);
     void advance_recovery(std::uint64_t id, wire::RecoveryPhase expected, wire::RecoveryPhase next,
                           const std::string& cursor = {}, std::uint64_t chunks = 0, std::uint64_t bytes = 0);
     void recovery_error(std::uint64_t id, const std::string& error);
     void retirement_directives(const std::string& server, wire::ServerHeartbeatRequest&) const;
+    void record_meta(const std::string& id, const std::string& endpoint, const wire::MetaObservation&);
     void record_heartbeat(const wire::HeartbeatReport& report);
     void record_probe_failure(const std::string& server_id, const std::string& endpoint,
                               std::uint64_t config_revision, const std::string& error);

@@ -1,4 +1,4 @@
-#include "fha_shard.hpp"
+#include "fha_instance.hpp"
 #include "unit.hpp"
 
 #include <array>
@@ -98,14 +98,14 @@ private:
     Directory directory_;
     std::array<std::shared_ptr<Voter>, 5> voters_;
     std::vector<std::shared_ptr<Replica>> replicas_;
-    std::array<std::unique_ptr<Shard>, 2> nodes_;
+    std::array<std::unique_ptr<Instance>, 2> nodes_;
     std::array<std::string, 12> keys_;
     std::map<std::string, std::string> expected_;
     unsigned leader_ = 0;
     std::uint64_t lsn_ = 0, seed_, random_;
 
-    std::unique_ptr<Shard> make_node(unsigned node) {
-        return std::make_unique<Shard>(replicas_, "model-root", "model-node-" + std::to_string(node),
+    std::unique_ptr<Instance> make_node(unsigned node) {
+        return std::make_unique<Instance>(replicas_, "model-root", "model-node-" + std::to_string(node),
                                        256 * 1024, std::make_unique<KvFsm>());
     }
     std::uint64_t next() {
@@ -119,7 +119,7 @@ private:
     }
     void heal() { for (auto& voter : voters_) { voter->online = true; voter->lose_log_ack = false; } }
     void record(unsigned key, const std::string& data) { expected_[keys_[key]] = data; ++lsn_; }
-    void verify(Shard& node) const {
+    void verify(Instance& node) const {
         check(node.status().last_applied == lsn_, "applied LSN differs from reference model");
         for (const auto& key : keys_) {
             const auto expected = expected_.find(key);

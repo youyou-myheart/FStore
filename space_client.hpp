@@ -3,6 +3,7 @@
 #include "chunk_client.hpp"
 #include "chunk_id.hpp"
 #include "fmaster_client.hpp"
+#include "fmeta_client.hpp"
 
 namespace chunkstore {
 
@@ -42,6 +43,8 @@ private:
 class SpaceClient {
 public:
     SpaceClient(const std::string& master_endpoint, std::string space, ClientOptions options = {});
+    // Split deployment: Blob/Chunk metadata goes directly to this FMeta.
+    SpaceClient(const std::string& master_endpoint, const std::string& meta_endpoint, std::string space, ClientOptions options = {});
     struct CreatedBlob {
         std::uint64_t seq_id;
         std::uint32_t space_id;
@@ -93,6 +96,7 @@ private:
     ChunkBatch allocate_chunks_impl(std::uint64_t seq_id, std::optional<std::uint64_t> start_cursor,
                                    std::uint32_t count, std::string_view request_id) const;
     master::Client master_;
+    std::unique_ptr<meta::Client> meta_;
     std::string space_;
     ClientOptions options_;
     std::shared_ptr<ReplicaPool> pool_;

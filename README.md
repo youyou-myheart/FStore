@@ -1,6 +1,6 @@
 # FStore
 
-Linux C++20 存储服务，包含 FMaster 集群配置与状态管理，以及 FServer Chunk 服务，使用 Apache bRPC 的二进制 `baidu_std` 协议。每个 Chunk 对应一个普通文件，文件中存放原始字节，`.open` 和 `.frozen` 后缀表示可写/只读；只读文件通过扩展属性区分用户 Freeze 与后台 Seal。数据目录由服务进程独占。
+Linux C++20 存储服务，包含 FMaster 集群资源管理、FMeta 分片 Blob/Chunk 目录和 FServer Chunk 服务，使用 Apache bRPC 的二进制 `baidu_std` 协议。每个 Chunk 对应一个普通文件，文件中存放原始字节，`.open` 和 `.frozen` 后缀表示可写/只读；只读文件通过扩展属性区分用户 Freeze 与后台 Seal。数据目录由服务进程独占。
 
 ## 编译与启动
 
@@ -47,9 +47,17 @@ C++ 使用 `client.sync_chunk(id, expected_length)`，单节点与多副本客�
 
 调用方应先等待所需追加请求成功，再调用 SyncChunk。网络请求尚未到达、或正在等待 offset 缺口的追加不在此次保证范围内。可选的 `expected_length` 在写锁内做精确检查，包括显式传入 0；不匹配返回 `LENGTH_MISMATCH`，不会等待未来追加或截断文件。同步失败返回错误，该 Chunk 后续修改和同步被阻止，沿用存储错误后的重启检查机制；RPC 超时表示结果未知。旧 epoch、TARGET/RETIRED PG 被拒绝，SOURCE PG 可同步已有数据。删除后重建或修复替换得到的新文件版本不继承此前返回长度的保证。
 
+## FMaster 与 FMeta
+
+创建 Space 支持 `--shards=N --initial-pgs=N`，分配专属 Shard 并自动在 FMeta 初始化、选主。新布局按 Blob 名称 / KV key 哈希路由；`meta::DistributedClient` 和 `fkv_cli` 提供分布式 `Put/Get/Delete/WriteBatch/Scan`，用户 KV 与 Blob 目录隔离。新集群配置、接口语义及兼容边界见 [Space Shard 与分布式 KV](docs/distributed_kv.md)。
+
+FMaster 管理 FServer、盘、FMeta、shard 承载关系、Space、PG 和修复资源，使用独立的一组 FHA 保存拓扑；FConfigSync 按各 FMeta 已确认的版本增量推送配置；首次同步、版本断档和重启使用全量，无变化时发送轻量刷新和健康状态。FMeta 承载多组业务 Shard，每组按 `Shard → KV → FHA → LOG/FSM` 分层，保存 Blob 和准确 Chunk ID。配置超时后暂停目录服务和 FHA 续租，重启须收到新推送。启动配置、命令、SDK、故障行为和迁移边界见 [FMeta 说明](docs/fmeta.md)。
+
+新部署默认使用分离角色；下面未配置 FHA 的历史演示显式使用 `--role=legacy`。
+
 ## FMaster 配置与状态管理
 
-`fmaster` 使用 bRPC `baidu_std` 管理 FServer 清单和每台 FServer 的盘配置。每台服务有稳定 ID、RPC 地址和启用状态，每块盘有 ID、绝对路径和启用状态。盘路径位于对应 FServer 主机上。当前版本运行一个 FMaster，配置保存在独占的数据目录中，变更成功响应前完成持久化。
+`fmaster` 使用 bRPC `baidu_std` 管理 FServer 清单和每台 FServer 的盘配置。每台服务有稳定 ID、RPC 地址和启用状态，每块盘有 ID、绝对路径和启用状态。盘路径位于对应 FServer 主机上。分离模式的 FMaster 主备共用一组拓扑 FHA，每个进程使用独立本地目录保存备份；配置多数派持久化后返回成功。
 
 首次启动可通过 protobuf 文本配置导入服务和盘，例如 `cluster.pbtxt`。
 
@@ -64,7 +72,7 @@ servers {
 
 ```sh
 mkdir -p master-data
-./build/fmaster --data-dir=master-data --listen=10.0.0.10:8090 --config=cluster.pbtxt
+./build/fmaster --role=legacy --data-dir=master-data --listen=10.0.0.10:8090 --config=cluster.pbtxt
 ./build/fmaster_cli 10.0.0.10:8090 list
 ./build/fmaster_cli 10.0.0.10:8090 server-set fs2 10.0.0.2:8080 enabled
 ./build/fmaster_cli 10.0.0.10:8090 disk-set fs2 disk1 /data/fstore enabled
@@ -114,13 +122,17 @@ FMaster 默认每 2 秒探测一次，单次 RPC 超时 1 秒，10 秒未成功�
 
 ## FHA 分片一致性基础模块
 
-FHA 通过独立 meta space 的五副本 PaxosChunk 选定 Manifest ID，Manifest 可追加引用日志和 checkpoint。FMaster 用 `--fha-config=PATH` 启用静态 Blob 分桶、分片工作线程及默认 KV 状态机：leader 的 `Propose` 先取得日志 3/5 持久化确认，再 apply 到 FSM 后回复；follower 只读追尾日志并顺序 apply。`CreateBlob`、`AllocateBlobs`、`AllocateChunks` 已通过原子 Batch Set 保存序号游标、Blob 元数据和准确 Chunk ID，支持 follower 追尾、checkpoint、重启与主备切换恢复。
+FMaster 通过 `replicated_kv.hpp` 的 `kv::DB` 调用 `Put/Get/Delete/Write/Scan/Checkpoint`，由该层封装 FHA。`WriteBatch` 支持原子 Put/Delete 和同 key 最后操作生效；写入取得 3/5 持久化确认并 apply 后返回 LSN。默认 Get/Scan 建立强读屏障，显式 `Local` 才允许备节点陈旧读。DB 和批次在 shard 固定 owner 线程创建、使用和释放；接口用法、错误和格式兼容边界见 [复制 KV 说明](docs/fha.md#复制-kv-接口)。
+
+FHA 通过独立 meta space 的五副本 PaxosChunk 选定 Manifest ID，Manifest 可追加引用日志和 checkpoint。分离模式由 FMeta 从 FConfigSync 接收 Blob 分桶和 shard 配置；legacy FMaster 用 `--fha-config=PATH` 启用相同目录能力：leader 的 `Propose` 先取得日志 3/5 持久化确认，再 apply 到 FSM 后回复；follower 只读追尾日志并顺序 apply。`CreateBlob`、`AllocateBlobs`、`AllocateChunks` 已通过原子 Batch Set 保存序号游标、Blob 元数据和准确 Chunk ID，支持 follower 追尾、checkpoint、重启与主备切换恢复。
 
 主节点默认每 100 ms 追加日志心跳，连续 1 s 无进度后 follower 触发自动选主。Prepare/Accept 由普通条件写实现；接管通过多数派封存旧 Manifest 和日志隔离旧主，完成恢复与 FSM apply 后才能提交。旧的任意字节日志模式须显式设置 `kv_fsm: false`，同一 shard 的所有节点配置一致，没有自动数据迁移。配置、C++ FSM 接口及故障语义见 [FHA 说明](docs/fha.md)。
 
-`fmaster_cli` 新增 `blob-get` 和 `blob-chunks`，默认在 leader 上建立多数派心跳读取屏障；`--stale` 可查看 follower 已应用的数据。分配支持稳定 `--request-id` 去重，创建可指定 `--shard`。`fha_cli set/get/snapshot` 仍提供通用 KV 控制，其中 `get` 始终是允许陈旧结果的本地读取。CLI/SDK 没有自动主节点发现、重定向或重试。
+`fmeta_cli` 提供 `blob-get` 和 `blob-chunks`（legacy 部署使用 `fmaster_cli`），默认在 leader 上建立多数派心跳读取屏障；`--stale` 可查看 follower 已应用的数据。分配支持稳定 `--request-id` 去重，创建可指定 `--shard`。`fha_cli set/get/snapshot` 在 FMeta/legacy 仍提供通用 KV 控制，分离模式 FMaster 拒绝通用 set，其中 `get` 始终是允许陈旧结果的本地读取。CLI/SDK 没有自动主节点发现、重定向或重试。
 
-**Space/PG 配置、拓扑和恢复调度尚未接入 FHA 复制。** 主备必须具有相同 Space 身份、规格和兼容的 PG/拓扑配置，当前 FHA 模式禁止 PG 解绑。已有旧式 Blob 序号预留的目录不能直接切换 FHA；`FSPACE05` 持久化模式标记防止回退旧分配器。checkpoint 当前限单个最大 8 MiB Chunk，目录增长后的分片快照、记录回收和在线布局迁移尚未实现。
+FMaster 可通过 `scheduler-set` 开启 FMeta Shard 自动调度：副本补齐/故障迁出、Shard 数量均衡、Leader 数量均衡，支持 draining、持久化迁移任务和超时保护。默认保留手工放置；详见 [Shard 自动调度](docs/fmeta.md#shard-自动调度)。
+
+**Space/PG、FServer/磁盘拓扑及恢复进度默认通过 KV/FHA 复制。** 本地 `configuration.pb` 只备份已提交配置；配置写发往 `configuration_shard_id` 的主节点，备节点及空目录重启从 FHA 重建，主备无需分别创建 Space。配置查询读取可落后的本地投影，FHA 不可用时不回退文件独立写。已有旧式 Blob 预留不能直接迁移；`FSPACE06` 标记防止回退，当前仍禁止 PG 解绑。完整配置 value 和 checkpoint 仍受单个最大 8 MiB Chunk 限制，记录回收和在线布局迁移尚未实现。详见 [FHA 配置备份语义](docs/fha.md#配置以-kvfha-为准本地文件为备份)。
 
 ## Space 与 PG
 
@@ -132,12 +144,12 @@ Chunk ID 为 `seq_id:48 | space_id:8 | index:64`，共 120 位。PG 由固定的
 ./build/fmaster_cli 10.0.0.10:8090 space-create logs 3 67108864 --placement=single-dc
 ./build/fmaster_cli 10.0.0.10:8090 pg-pool 0 500
 ./build/fmaster_cli 10.0.0.10:8090 pg-bind logs 7000000 200
-./build/fmaster_cli 10.0.0.10:8090 blob-create logs 10
+./build/fmeta_cli 10.0.0.11:8091 blob-create logs 10
 # 后续沿用返回的 Blob seq_id 和 next_cursor 继续分配。
-./build/fmaster_cli 10.0.0.10:8090 allocate logs SEQ_ID NEXT_CURSOR 10
+./build/fmeta_cli 10.0.0.11:8091 allocate logs SEQ_ID NEXT_CURSOR 10
 ```
 
-`CreateBlob(space, preallocate_chunks)` 一次 RPC 申请 Blob 序号和首批 Chunk ID/路由，数量为 1..1024，省略时为 1。SDK 使用 `SpaceClient(master, space).create_blob(count, request_id, shard_id)`，后两个参数可省略；实际文件通过返回的 Chunk 句柄调用 `create()` 创建。FHA 中省略续分配游标会继续 Blob 已保存的 next_cursor，旧批次按相同游标和数量重试仍返回原 ID。`get_blob()` 和 `list_blob_chunks()` 查询已分配元数据，不确认 FServer 文件存在。
+`CreateBlob(space, preallocate_chunks)` 一次 RPC 申请 Blob 序号和首批 Chunk ID/路由，数量为 1..1024，省略时为 1。SDK 使用 `SpaceClient(master, meta, space).create_blob(count, request_id, shard_id)`，后两个参数可省略；实际文件通过返回的 Chunk 句柄调用 `create()` 创建。FHA 中省略续分配游标会继续 Blob 已保存的 next_cursor，旧批次按相同游标和数量重试仍返回原 ID。`get_blob()` 和 `list_blob_chunks()` 查询已分配元数据，不确认 FServer 文件存在。
 
 索引通过可逆哈希直接生成，使用 `next_cursor` 分批分配；index 本身不保证递增。默认起点按 Blob 分散到已绑定 PG，避免小 Blob 集中在第一个 PG。`SpaceClient` 根据路由执行多副本读写，并缓存最多 256 套副本客户端供不同 Chunk 复用。元数据、独占绑定、分配游标与 SDK 用法见 [Space 与 PG 说明](docs/spaces.md)。
 
@@ -155,7 +167,7 @@ FServer 启动时扫描活动 Chunk 文件，重建内存中的 `PG → Chunk` �
 
 ## Onebox 与测试
 
-本机 onebox 默认启动 1 个 FMaster、3 个 FServer，每个 FServer 登记 2 个盘目录。各进程有独立的数据目录和日志，端口自动分配。Chunk 数据使用每台 FServer 的第一个目录，全部盘目录参加状态探测。
+历史本机 onebox 以 `--role=legacy` 默认启动 1 个 FMaster、3 个 FServer，每个 FServer 登记 2 个盘目录。各进程有独立的数据目录和日志，端口自动分配。Chunk 数据使用每台 FServer 的第一个目录，全部盘目录参加状态探测。
 
 ```sh
 python3 tools/onebox.py up --build-dir build --root /tmp/fstore-onebox

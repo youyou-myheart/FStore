@@ -1,0 +1,74 @@
+#pragma once
+
+#include "fha_control.pb.h"
+#include "fmaster.pb.h"
+#include "fmeta.pb.h"
+
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace chunkstore::master { class Store; }
+namespace chunkstore {
+enum class ServiceRole { LegacyCombined, Topology, Metadata };
+// Validation has no network side effects beyond endpoint name resolution.
+// Returns canonical endpoint strings so aliases cannot become extra votes.
+::fstore::fha::control::v1::Config load_control_config(const std::filesystem::path& path);
+
+// Application assembly above Shard/KV/FHA. Owns RPC dispatch and OS workers;
+// creates Instance -> DB -> meta::Shard on each owner and destroys in reverse.
+// Keeping this service outside namespace/target fha prevents core FHA from
+// depending on FMaster/FMeta business requests or resource configuration.
+class ShardService final : public ::fstore::fha::control::v1::FhaService {
+public:
+    explicit ShardService(const std::filesystem::path& config_path, master::Store* store = nullptr,
+                            ServiceRole role = ServiceRole::LegacyCombined);
+    ShardService(const ::fstore::fha::control::v1::Config& config, master::Store* store,
+                   ServiceRole role, const std::vector<std::uint32_t>& local_shards,
+                   std::function<bool()> authorized = {});
+    void configuration_barrier();
+    // Runtime must drain external calls before changing this metadata-only set.
+    // Unchanged workers retain their FHA/FSM and leadership.
+    void reconfigure(const ::fstore::fha::control::v1::Config&, const std::vector<std::uint32_t>& local_shards);
+    void set_local_shards(const std::vector<std::uint32_t>& local_shards);
+    ~ShardService() override;
+    void Bootstrap(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
+                   ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
+    void Campaign(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
+                  ::fstore::fha::control::v1::CampaignResponse*, google::protobuf::Closure*) override;
+    void StepDown(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
+                  ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
+    void Status(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
+                ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
+    void Propose(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ProposeRequest*,
+                 ::fstore::fha::control::v1::DataResponse*, google::protobuf::Closure*) override;
+    void LocalGet(google::protobuf::RpcController*, const ::fstore::fha::control::v1::LocalGetRequest*,
+                  ::fstore::fha::control::v1::LocalGetResponse*, google::protobuf::Closure*) override;
+    void Snapshot(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
+                  ::fstore::fha::control::v1::DataResponse*, google::protobuf::Closure*) override;
+    void Append(google::protobuf::RpcController*, const ::fstore::fha::control::v1::DataRequest*,
+                ::fstore::fha::control::v1::DataResponse*, google::protobuf::Closure*) override;
+    void Checkpoint(google::protobuf::RpcController*, const ::fstore::fha::control::v1::DataRequest*,
+                    ::fstore::fha::control::v1::DataResponse*, google::protobuf::Closure*) override;
+    void RouteBlob(google::protobuf::RpcController*, const ::fstore::fha::control::v1::RouteBlobRequest*,
+                   ::fstore::fha::control::v1::RouteBlobResponse*, google::protobuf::Closure*) override;
+
+    // FMeta business dispatch (also used by legacy FMaster): borrow the request while the fixed shard owner
+    // executes, then copy the owner's response before it releases allocations.
+    void put_kv(const ::fstore::meta::v1::KVPutRequest&, ::fstore::meta::v1::KVWriteResponse&);
+    void delete_kv(const ::fstore::meta::v1::KVDeleteRequest&, ::fstore::meta::v1::KVWriteResponse&);
+    void write_kv(const ::fstore::meta::v1::KVWriteRequest&, ::fstore::meta::v1::KVWriteResponse&);
+    void get_kv(const ::fstore::meta::v1::KVGetRequest&, ::fstore::meta::v1::KVGetResponse&);
+    void scan_kv(const ::fstore::meta::v1::KVScanRequest&, ::fstore::meta::v1::KVScanResponse&);
+    void create_blob(const ::fstore::master::v1::CreateBlobRequest&, ::fstore::master::v1::CreateBlobResponse&);
+    void allocate_blobs(const ::fstore::master::v1::AllocateBlobsRequest&, ::fstore::master::v1::AllocateBlobsResponse&);
+    void allocate_chunks(const ::fstore::master::v1::AllocateChunksRequest&, ::fstore::master::v1::AllocateChunksResponse&);
+    void get_blob(const ::fstore::master::v1::GetBlobRequest&, ::fstore::master::v1::GetBlobResponse&);
+    void list_blob_chunks(const ::fstore::master::v1::ListBlobChunksRequest&, ::fstore::master::v1::ListBlobChunksResponse&);
+    void locate_chunk(const ::fstore::master::v1::LocateChunkRequest&, ::fstore::master::v1::LocateChunkResponse&);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+} // namespace chunkstore

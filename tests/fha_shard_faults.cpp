@@ -1,4 +1,4 @@
-#include "fha_shard.hpp"
+#include "fha_instance.hpp"
 #include "unit.hpp"
 
 #include <array>
@@ -119,12 +119,40 @@ public:
 constexpr std::uint64_t capacity = 8192;
 constexpr unsigned all = 0b11111;
 
+void internal_control_failure_never_applies_or_keeps_leadership() {
+    for (const auto kind : {JournalOperation::CheckpointBarrier, JournalOperation::StepDown}) {
+        for (const auto fault : {WriteFault::before_write, WriteFault::lose_ack}) {
+            Cluster c;
+            auto machine = std::make_unique<ScriptedFsm>(); auto* spy = machine.get();
+            Instance leader(c.replicas, "root-control-fault", "leader", capacity, std::move(machine));
+            leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "committed"));
+            std::string prefix = "FJM1"; prefix.push_back(static_cast<char>(kind));
+            c.fault_everywhere(prefix, fault);
+            unit::expect<Unavailable>([&] {
+                if (kind == JournalOperation::StepDown) leader.step_down(); else leader.snapshot();
+            });
+            check(!leader.status().leader && spy->apply_attempts == 1 && spy->kv.get("key") == "committed",
+                  "failed internal operation mutated user FSM or kept leader");
+            check(c.durable_copies(prefix) == (fault == WriteFault::lose_ack ? 5U : 0U), "wrong durable fault boundary");
+            unit::expect<Conflict>([&] { leader.propose(encode_set("bad", "after failed control")); });
+            Instance follower(c.replicas, "root-control-fault", "follower", capacity, std::make_unique<KvFsm>());
+            const auto mutations = c.mutations(); follower.catch_up();
+            check(c.mutations() == mutations && follower.get("key") == "committed" && follower.status().last_applied == 1,
+                  "failed internal control entered follower apply or hid committed user data");
+            const auto recovered = follower.campaign();
+            check(!recovered.recovery.has_checkpoint && recovered.recovery.entries.size() == 1,
+                  "checkpoint intent was mistaken for completion or control entered replay");
+            check(follower.propose(encode_set("key", "new primary")) == 2, "control fault prevented takeover writes");
+        }
+    }
+}
+
 void every_three_voter_quorum_commits_tails_and_restarts() {
     unsigned cases = 0;
     for (unsigned mask = 0; mask <= all; ++mask) {
         if (std::popcount(mask) != 3) continue;
         Cluster c;
-        Shard leader(c.replicas, "root-matrix", "leader", capacity, std::make_unique<KvFsm>());
+        Instance leader(c.replicas, "root-matrix", "leader", capacity, std::make_unique<KvFsm>());
         leader.bootstrap();
         c.reachable(mask);
         leader.campaign();
@@ -132,12 +160,12 @@ void every_three_voter_quorum_commits_tails_and_restarts() {
         check(leader.propose(command) == 1 && c.durable_copies(command) == 3 &&
               leader.get("quorum") == std::to_string(mask) && leader.status().last_applied == 1,
               "one three-voter membership failed to commit and apply");
-        Shard follower(c.replicas, "root-matrix", "follower", capacity, std::make_unique<KvFsm>());
+        Instance follower(c.replicas, "root-matrix", "follower", capacity, std::make_unique<KvFsm>());
         const auto writes = c.mutations();
         follower.catch_up();
         check(c.mutations() == writes && follower.get("quorum") == std::to_string(mask) &&
               follower.status().last_applied == 1, "three-voter follower tail changed storage or lost data");
-        Shard restarted(c.replicas, "root-matrix", "restarted", capacity, std::make_unique<KvFsm>());
+        Instance restarted(c.replicas, "root-matrix", "restarted", capacity, std::make_unique<KvFsm>());
         const auto recovery = restarted.campaign();
         check(recovery.recovery.last_lsn == 1 && restarted.status().last_applied == 1 && restarted.status().leader &&
               restarted.get("quorum") == std::to_string(mask), "restart did not recover one three-voter quorum");
@@ -152,7 +180,7 @@ void every_two_voter_partition_rejects_speculative_apply() {
     for (unsigned mask = 0; mask <= all; ++mask) {
         if (std::popcount(mask) != 2) continue;
         Cluster c;
-        Shard leader(c.replicas, "root-minority-matrix", "leader", capacity, std::make_unique<KvFsm>());
+        Instance leader(c.replicas, "root-minority-matrix", "leader", capacity, std::make_unique<KvFsm>());
         leader.bootstrap(); leader.campaign();
         leader.propose(encode_set("key", "acknowledged"));
         c.reachable(mask);
@@ -164,7 +192,7 @@ void every_two_voter_partition_rejects_speculative_apply() {
         unit::expect<Conflict>([&] { leader.propose(encode_set("key", "forbidden retry")); });
         check(c.mutations() == attempts, "failed generation sent another write before recovery");
         c.reachable(all);
-        Shard successor(c.replicas, "root-minority-matrix", "successor", capacity, std::make_unique<KvFsm>());
+        Instance successor(c.replicas, "root-minority-matrix", "successor", capacity, std::make_unique<KvFsm>());
         const auto recovered = successor.campaign();
         check(recovered.recovery.last_lsn == 2 && successor.get("key") == "unacknowledged" &&
               successor.status().last_applied == 2, "takeover failed to adopt a complete uncertain minority suffix");
@@ -175,7 +203,7 @@ void every_two_voter_partition_rejects_speculative_apply() {
 
 void failure_before_write_leaves_no_new_history() {
     Cluster c;
-    Shard leader(c.replicas, "root-no-write", "leader", capacity, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-no-write", "leader", capacity, std::make_unique<KvFsm>());
     leader.bootstrap(); leader.campaign();
     leader.propose(encode_set("key", "old"));
     const auto rejected = encode_set("key", "never persisted");
@@ -183,7 +211,7 @@ void failure_before_write_leaves_no_new_history() {
     unit::expect<Unavailable>([&] { leader.propose(rejected); });
     check(c.durable_copies(rejected) == 0 && !leader.status().leader && leader.status().last_applied == 1 &&
           leader.get("key") == "old", "pre-write failure introduced new visible history");
-    Shard successor(c.replicas, "root-no-write", "successor", capacity, std::make_unique<KvFsm>());
+    Instance successor(c.replicas, "root-no-write", "successor", capacity, std::make_unique<KvFsm>());
     check(successor.campaign().recovery.last_lsn == 1 && successor.get("key") == "old",
           "recovery invented a write that no replica persisted");
     check(successor.propose(encode_set("key", "replacement")) == 2 && successor.get("key") == "replacement",
@@ -192,7 +220,7 @@ void failure_before_write_leaves_no_new_history() {
 
 void lost_acknowledgements_adopt_durable_write_on_takeover() {
     Cluster c;
-    Shard leader(c.replicas, "root-lost-ack", "leader", capacity, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-lost-ack", "leader", capacity, std::make_unique<KvFsm>());
     leader.bootstrap(); leader.campaign();
     leader.propose(encode_set("key", "old"));
     const auto uncertain = encode_set("key", "durable without response");
@@ -200,7 +228,7 @@ void lost_acknowledgements_adopt_durable_write_on_takeover() {
     unit::expect<Unavailable>([&] { leader.propose(uncertain); });
     check(c.durable_copies(uncertain) == 5 && !leader.status().leader && leader.status().last_applied == 1 &&
           leader.get("key") == "old", "lost ACK caused speculative leader apply or lost durable data");
-    Shard successor(c.replicas, "root-lost-ack", "successor", capacity, std::make_unique<KvFsm>());
+    Instance successor(c.replicas, "root-lost-ack", "successor", capacity, std::make_unique<KvFsm>());
     check(successor.campaign().recovery.last_lsn == 2 && successor.status().last_applied == 2 &&
           successor.get("key") == "durable without response", "quorum-durable unacknowledged write was not recovered");
     check(successor.propose(encode_set("key", "after takeover")) == 3,
@@ -209,14 +237,14 @@ void lost_acknowledgements_adopt_durable_write_on_takeover() {
 
 void follower_apply_failure_rebuilds_on_retry_without_writes() {
     Cluster c;
-    Shard leader(c.replicas, "root-tail-failure", "leader", capacity, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-tail-failure", "leader", capacity, std::make_unique<KvFsm>());
     leader.bootstrap(); leader.campaign();
     leader.propose(encode_set("key", "one"));
     leader.propose(encode_set("key", "two"));
     leader.propose(encode_set("other", "three"));
     auto fsm = std::make_unique<ScriptedFsm>();
     auto* spy = fsm.get(); spy->fail_apply_once = 2;
-    Shard follower(c.replicas, "root-tail-failure", "follower", capacity, std::move(fsm));
+    Instance follower(c.replicas, "root-tail-failure", "follower", capacity, std::move(fsm));
     const auto writes = c.mutations();
     unit::expect<Unavailable>([&] { follower.catch_up(); });
     check(!follower.status().leader && follower.status().last_applied == 1 && spy->kv.get("key") == "one" &&
@@ -232,13 +260,13 @@ void follower_apply_failure_rebuilds_on_retry_without_writes() {
 
 void checkpoint_restore_failure_blocks_leadership_until_retry() {
     Cluster c;
-    Shard leader(c.replicas, "root-restore-failure", "leader", capacity, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-restore-failure", "leader", capacity, std::make_unique<KvFsm>());
     leader.bootstrap(); leader.campaign();
     leader.propose(encode_set("key", "checkpointed")); leader.snapshot();
     leader.propose(encode_set("other", "logged"));
     auto fsm = std::make_unique<ScriptedFsm>();
     auto* spy = fsm.get(); spy->fail_restore_once = 1;
-    Shard successor(c.replicas, "root-restore-failure", "successor", capacity, std::move(fsm));
+    Instance successor(c.replicas, "root-restore-failure", "successor", capacity, std::move(fsm));
     spy->before_apply = [&] { check(!successor.status().leader, "recovery enabled leader before FSM apply"); };
     unit::expect<Unavailable>([&] { successor.campaign(); });
     check(!successor.status().leader && successor.status().last_applied == 0 && spy->apply_attempts == 0,
@@ -261,12 +289,12 @@ void checkpoint_restore_failure_blocks_leadership_until_retry() {
 
 void stale_quorum_polls_never_roll_back_or_duplicate_apply() {
     Cluster c;
-    Shard leader(c.replicas, "root-stale-tail", "leader", capacity, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-stale-tail", "leader", capacity, std::make_unique<KvFsm>());
     leader.bootstrap(); leader.campaign();
     leader.propose(encode_set("key", "one"));
     auto fsm = std::make_unique<ScriptedFsm>();
     auto* spy = fsm.get();
-    Shard follower(c.replicas, "root-stale-tail", "follower", capacity, std::move(fsm));
+    Instance follower(c.replicas, "root-stale-tail", "follower", capacity, std::move(fsm));
     follower.catch_up();
     c.reachable(0b00111);
     leader.propose(encode_set("key", "two"));
@@ -293,12 +321,12 @@ void every_quorum_pair_preserves_history_and_fences_old_leader() {
         for (unsigned new_mask = 0; new_mask <= all; ++new_mask) {
             if (std::popcount(new_mask) != 3) continue;
             Cluster c;
-            Shard leader(c.replicas, "root-quorum-pair", "leader", capacity, std::make_unique<KvFsm>());
+            Instance leader(c.replicas, "root-quorum-pair", "leader", capacity, std::make_unique<KvFsm>());
             leader.bootstrap(); c.reachable(old_mask); leader.campaign();
             leader.propose(encode_set("first", "acknowledged"));
             leader.propose(encode_set("second", "also acknowledged"));
             c.reachable(new_mask);
-            Shard successor(c.replicas, "root-quorum-pair", "successor", capacity, std::make_unique<KvFsm>());
+            Instance successor(c.replicas, "root-quorum-pair", "successor", capacity, std::make_unique<KvFsm>());
             const auto recovered = successor.campaign();
             check(recovered.recovery.last_lsn == 2 && successor.status().last_applied == 2 && successor.status().leader &&
                   successor.get("first") == "acknowledged" && successor.get("second") == "also acknowledged",
@@ -309,7 +337,7 @@ void every_quorum_pair_preserves_history_and_fences_old_leader() {
             unit::expect<Error>([&] { leader.propose(encode_set("first", "stale leader")); });
             check(!leader.status().leader && leader.status().last_applied == 2 && leader.get("first") == "acknowledged",
                   "fenced old leader applied despite the successor's quorum seal");
-            Shard follower(c.replicas, "root-quorum-pair", "follower", capacity, std::make_unique<KvFsm>());
+            Instance follower(c.replicas, "root-quorum-pair", "follower", capacity, std::make_unique<KvFsm>());
             const auto writes = c.mutations(); follower.catch_up();
             check(c.mutations() == writes && follower.status().last_applied == 3 && follower.get("first") == "acknowledged" &&
                   follower.get("third") == "new leader", "post-takeover tail lost or mutated acknowledged history");
@@ -322,6 +350,7 @@ void every_quorum_pair_preserves_history_and_fences_old_leader() {
 
 int main() {
     return unit::run({
+        {"internal_control_failure_never_applies_or_keeps_leadership", internal_control_failure_never_applies_or_keeps_leadership},
         {"every_three_voter_quorum_commits_tails_and_restarts", every_three_voter_quorum_commits_tails_and_restarts},
         {"every_two_voter_partition_rejects_speculative_apply", every_two_voter_partition_rejects_speculative_apply},
         {"failure_before_write_leaves_no_new_history", failure_before_write_leaves_no_new_history},

@@ -1,0 +1,109 @@
+#include "fmeta_runtime.hpp"
+#include <array>
+#include <brpc/closure_guard.h>
+#include <brpc/server.h>
+#include <charconv>
+#include <iostream>
+#include <map>
+
+namespace {
+namespace meta = chunkstore::meta;
+namespace wire = fstore::master::v1;
+namespace control = fstore::fha::control::v1;
+namespace fha_wire = fstore::fha::v1;
+template<class Response, class Fn> void complete(google::protobuf::Closure* done, Response* response, Fn fn) {
+    brpc::ClosureGuard guard(done);
+    try { fn(); response->mutable_status()->set_code(wire::OK); }
+    catch (const chunkstore::master::Error& error) { response->mutable_status()->set_code(error.code()); response->mutable_status()->set_message(error.what()); }
+    catch (const std::invalid_argument& error) { response->mutable_status()->set_code(wire::INVALID_ARGUMENT); response->mutable_status()->set_message(error.what()); }
+    catch (const std::exception& error) { response->mutable_status()->set_code(wire::STORAGE_ERROR); response->mutable_status()->set_message(error.what()); }
+}
+class Sync final : public meta::wire::FConfigSyncService {
+    meta::Runtime& runtime_;
+public:
+    explicit Sync(meta::Runtime& runtime) : runtime_(runtime) {}
+    void PushConfiguration(google::protobuf::RpcController*, const meta::wire::PushConfigurationRequest* request,
+                           meta::wire::MetaStatus* response, google::protobuf::Closure* done) override {
+        complete(done, response, [&] { runtime_.push(*request, *response); });
+    }
+};
+class Data final : public meta::wire::FMetaService {
+    meta::Runtime& runtime_;
+public:
+    explicit Data(meta::Runtime& runtime) : runtime_(runtime) {}
+    void Status(google::protobuf::RpcController*, const meta::wire::Empty*, meta::wire::MetaStatus* response, google::protobuf::Closure* done) override {
+        complete(done, response, [&] { runtime_.status(*response); });
+    }
+#define DATA_RPC(Method, method) \
+    void Method(google::protobuf::RpcController*, const wire::Method##Request* request, wire::Method##Response* response, google::protobuf::Closure* done) override { \
+        complete(done, response, [&] { meta::Runtime::Call call(runtime_); call.control().method(*request, *response); }); \
+    }
+    DATA_RPC(CreateBlob, create_blob)
+    DATA_RPC(AllocateBlobs, allocate_blobs)
+    DATA_RPC(AllocateChunks, allocate_chunks)
+    DATA_RPC(GetBlob, get_blob)
+    DATA_RPC(ListBlobChunks, list_blob_chunks)
+    DATA_RPC(LocateChunk, locate_chunk)
+#define KV_RPC(Method, method, Request, Response) \
+    void Method(google::protobuf::RpcController*, const meta::wire::Request* request, meta::wire::Response* response, google::protobuf::Closure* done) override { \
+        complete(done, response, [&] { meta::Runtime::Call call(runtime_); call.control().method(*request, *response); }); \
+    }
+    KV_RPC(PutKV, put_kv, KVPutRequest, KVWriteResponse)
+    KV_RPC(DeleteKV, delete_kv, KVDeleteRequest, KVWriteResponse)
+    KV_RPC(WriteKV, write_kv, KVWriteRequest, KVWriteResponse)
+    KV_RPC(GetKV, get_kv, KVGetRequest, KVGetResponse)
+    KV_RPC(ScanKV, scan_kv, KVScanRequest, KVScanResponse)
+#undef KV_RPC
+#undef DATA_RPC
+};
+class FhaProxy final : public control::FhaService {
+    meta::Runtime& runtime_;
+public:
+    explicit FhaProxy(meta::Runtime& runtime) : runtime_(runtime) {}
+#define FHA_RPC(Method, Request, Response) \
+    void Method(google::protobuf::RpcController* controller, const control::Request* request, control::Response* response, google::protobuf::Closure* done) override { \
+        brpc::ClosureGuard guard(done); \
+        try { meta::Runtime::Call call(runtime_); call.control().Method(controller, request, response, nullptr); } \
+        catch (const std::exception& error) { response->mutable_status()->set_code(fha_wire::UNAVAILABLE); response->mutable_status()->set_message(error.what()); } \
+    }
+    FHA_RPC(Bootstrap, ShardRequest, StatusResponse)
+    FHA_RPC(Campaign, ShardRequest, CampaignResponse)
+    FHA_RPC(StepDown, ShardRequest, StatusResponse)
+    FHA_RPC(Status, ShardRequest, StatusResponse)
+    FHA_RPC(Propose, ProposeRequest, DataResponse)
+    FHA_RPC(LocalGet, LocalGetRequest, LocalGetResponse)
+    FHA_RPC(Snapshot, ShardRequest, DataResponse)
+    FHA_RPC(Append, DataRequest, DataResponse)
+    FHA_RPC(Checkpoint, DataRequest, DataResponse)
+    FHA_RPC(RouteBlob, RouteBlobRequest, RouteBlobResponse)
+#undef FHA_RPC
+};
+}
+int main(int argc, char** argv) {
+    try {
+        std::map<std::string, std::string> args;
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i]; const auto at = arg.find('=');
+            if (at == arg.npos || !args.emplace(arg.substr(0, at), arg.substr(at + 1)).second) throw std::invalid_argument("expected unique --option=value");
+        }
+        for (const auto& [key, value] : args) {
+            (void)value;
+            if (key != "--data-dir" && key != "--node-id" && key != "--cluster-id" && key != "--listen" && key != "--advertise" && key != "--config-timeout-ms") throw std::invalid_argument("unknown option " + key);
+        }
+        if (args["--data-dir"].empty() || args["--node-id"].empty() || args["--cluster-id"].empty()) throw std::invalid_argument("data-dir, node-id and cluster-id required");
+        unsigned timeout = 5000;
+        if (args.contains("--config-timeout-ms")) {
+            const auto& text = args.at("--config-timeout-ms"); auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), timeout);
+            if (error != std::errc{} || end != text.data() + text.size() || timeout < 500 || timeout > 3600000) throw std::invalid_argument("invalid config timeout");
+        }
+        const auto listen = args.contains("--listen") ? args["--listen"] : "127.0.0.1:8091";
+        const auto advertise = args.contains("--advertise") ? args["--advertise"] : listen;
+        meta::Runtime runtime(args["--data-dir"], args["--node-id"], args["--cluster-id"], advertise, std::chrono::milliseconds(timeout));
+        Sync sync(runtime); Data data(runtime); FhaProxy fha(runtime); brpc::Server server;
+        for (google::protobuf::Service* service : std::array<google::protobuf::Service*, 3>{&sync, &data, &fha})
+            if (server.AddService(service, brpc::SERVER_DOESNT_OWN_SERVICE)) return 1;
+        brpc::ServerOptions options; options.has_builtin_services = false; options.enabled_protocols = "baidu_std"; options.max_concurrency = 256;
+        if (server.Start(listen.c_str(), &options)) return 1;
+        server.RunUntilAskedToQuit();
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

@@ -27,6 +27,12 @@ constexpr std::string_view usage =
     "usage: fmaster_cli ENDPOINT COMMAND [ARGUMENTS] [OPTIONS]\n"
     "       fmaster_cli --help\n"
     "\n"
+    "  metas | meta ID | shards | shard ID   FMeta resources and shard placement (JSON)\n"
+    "  meta-set ID ENDPOINT [enabled|disabled|draining] | meta-remove ID\n"
+    "  schedulers                       Shard scheduling configuration and operator (JSON)\n"
+    "  scheduler-set FILE               Apply ShardScheduling protobuf text\n"
+    "  shard-hosts SHARD_ID [FMETA_ID...]  Replace host assignment (empty unassigns)\n"
+    "  metadata-set FILE                 Initialize MetadataLayout from protobuf text\n"
     "  list                              Full configuration and status as JSON\n"
     "  status                            Cluster server and disk counts\n"
     "  servers [--online|--offline] [--enabled|--disabled]\n"
@@ -47,7 +53,7 @@ constexpr std::string_view usage =
     "  apply CONFIG_FILE\n"
     "  recoveries [SPACE [AFTER_ID [LIMIT]]]  Recovery progress and failed-server timers\n"
     "  spaces | space NAME\n"
-    "  space-create NAME REPLICAS CHUNK_BYTES\n"
+    "  space-create NAME REPLICAS CHUNK_BYTES [--shards=N] [--initial-pgs=200]\n"
     "       [--placement=single-dc|balanced-dc|distinct-dc] [--min-datacenters=N] [--datacenters=DC1,DC2]\n"
     "  pg-bind NAME START COUNT | pg-unbind NAME START COUNT\n"
     "  pg-pool [START=0 [LIMIT=100]]       Global PG ownership and free slots\n"
@@ -66,6 +72,7 @@ constexpr std::string_view usage =
     "Mutation commands accept a trailing --expected-revision=N.\n";
 
 enum class Command {
+    Metas, Meta, Shards, ShardInfo, MetaSet, MetaRemove, ShardHosts, MetadataSet, Schedulers, SchedulerSet,
     List, Status, Servers, Server, Disks, Disk, Capacity, Errors, Config, Validate,
     Probe, Watch, ServerSet, ServerEnable, ServerDisable, ServerRemove,
     DiskSet, DiskEnable, DiskDisable, DiskRemove, Apply,
@@ -74,7 +81,7 @@ enum class Command {
 };
 enum Option : unsigned { Json = 1, Revision = 2, Online = 4, Enabled = 8, Health = 16, Watch = 32,
                          Location = 64, SpacePolicy = 128, Inactive = 256,
-                         Shard = 512, RequestId = 1024, Stale = 2048, BlobPage = 4096 };
+                         Shard = 512, RequestId = 1024, Stale = 2048, BlobPage = 4096, SpaceShards = 8192 };
 struct Specification {
     std::string_view name;
     Command command;
@@ -83,6 +90,16 @@ struct Specification {
     unsigned options;
 };
 constexpr std::array specifications{
+    Specification{"metas", Command::Metas, 0, 0, Json},
+    Specification{"meta", Command::Meta, 1, 1, Json},
+    Specification{"shards", Command::Shards, 0, 0, Json},
+    Specification{"shard", Command::ShardInfo, 1, 1, Json},
+    Specification{"meta-set", Command::MetaSet, 2, 3, Revision},
+    Specification{"meta-remove", Command::MetaRemove, 1, 1, Revision},
+    Specification{"shard-hosts", Command::ShardHosts, 1, 257, Revision},
+    Specification{"metadata-set", Command::MetadataSet, 1, 1, Revision},
+    Specification{"schedulers", Command::Schedulers, 0, 0, Json},
+    Specification{"scheduler-set", Command::SchedulerSet, 1, 1, Revision},
     Specification{"list", Command::List, 0, 0, Json},
     Specification{"status", Command::Status, 0, 0, Json},
     Specification{"servers", Command::Servers, 0, 0, Json | Online | Enabled},
@@ -107,7 +124,7 @@ constexpr std::array specifications{
     Specification{"recoveries", Command::Recoveries, 0, 3, Json},
     Specification{"spaces", Command::Spaces, 0, 0, Json},
     Specification{"space", Command::Space, 1, 1, Json},
-    Specification{"space-create", Command::SpaceCreate, 3, 3, Revision | SpacePolicy | Json},
+    Specification{"space-create", Command::SpaceCreate, 3, 3, Revision | SpacePolicy | SpaceShards | Json},
     Specification{"pg-bind", Command::PGBind, 3, 3, Revision | Json},
     Specification{"pg-unbind", Command::PGUnbind, 3, 3, Revision | Json},
     Specification{"pg-pool", Command::PGPool, 0, 2, Json},
@@ -174,7 +191,7 @@ struct Arguments {
     std::optional<wire::PlacementPolicy::Mode> placement;
     std::optional<std::string> datacenters;
     bool include_inactive = false;
-    std::optional<std::uint32_t> shard_id;
+    std::optional<std::uint32_t> shard_id, shard_count, initial_pgs;
     std::optional<std::string> request_id;
     std::optional<std::uint64_t> after_cursor;
     std::optional<std::uint32_t> page_limit;
@@ -219,6 +236,10 @@ Arguments parse(int argc, char** argv) {
         } else if (value.starts_with("--datacenter=")) {
             once(args.datacenter, std::string(value.substr(13)), value);
             category = Location;
+        } else if (value.starts_with("--shards=")) {
+            once(args.shard_count, number32(value.substr(9)), value); category = SpaceShards;
+        } else if (value.starts_with("--initial-pgs=")) {
+            once(args.initial_pgs, number32(value.substr(14)), value); category = SpaceShards;
         } else if (value.starts_with("--placement=")) {
             const auto mode = value.substr(12);
             if (mode != "single-dc" && mode != "balanced-dc" && mode != "distinct-dc") {
@@ -522,6 +543,42 @@ void show_capacity(const wire::ListResponse& response, bool as_json) {
 std::uint64_t mutate(const master::Client& client, const Arguments& args) {
     const auto& parameters = args.parameters;
     switch (args.specification.command) {
+    case Command::MetaSet: {
+        wire::SetMetaRequest request;
+        request.mutable_meta()->set_id(parameters[0]);
+        request.mutable_meta()->set_endpoint(parameters[1]);
+        const bool draining = parameters.size() == 3 && parameters[2] == "draining";
+        request.mutable_meta()->set_draining(draining);
+        request.mutable_meta()->set_disabled(parameters.size() == 3 && !draining && disabled(parameters[2]));
+        set_revision(request, args); return client.set_meta(request);
+    }
+    case Command::MetaRemove: {
+        wire::RemoveMetaRequest request; request.set_id(parameters[0]);
+        set_revision(request, args); return client.remove_meta(request);
+    }
+    case Command::ShardHosts: {
+        wire::SetShardHostsRequest request; request.set_shard_id(number32(parameters[0]));
+        for (std::size_t i = 1; i < parameters.size(); ++i) request.add_fmeta_ids(parameters[i]);
+        set_revision(request, args); return client.set_shard_hosts(request);
+    }
+    case Command::SchedulerSet: {
+        std::ifstream input(parameters[0]);
+        if (!input) throw std::invalid_argument("cannot open scheduling file");
+        const std::string text{std::istreambuf_iterator<char>(input), {}};
+        wire::SetShardSchedulingRequest request;
+        if (!google::protobuf::TextFormat::ParseFromString(text, request.mutable_scheduling()))
+            throw std::invalid_argument("invalid ShardScheduling protobuf text");
+        set_revision(request, args); return client.set_shard_scheduling(request);
+    }
+    case Command::MetadataSet: {
+        std::ifstream input(parameters[0]);
+        if (!input) throw std::invalid_argument("cannot open metadata layout file");
+        const std::string text{std::istreambuf_iterator<char>(input), {}};
+        wire::SetMetadataLayoutRequest request;
+        if (!google::protobuf::TextFormat::ParseFromString(text, request.mutable_layout()))
+            throw std::invalid_argument("invalid MetadataLayout protobuf text");
+        set_revision(request, args); return client.set_metadata_layout(request);
+    }
     case Command::ServerSet: {
         wire::SetServerRequest request;
         request.set_id(parameters[0]);
@@ -584,6 +641,29 @@ std::uint64_t mutate(const master::Client& client, const Arguments& args) {
 void execute(const master::Client& client, const Arguments& args) {
     const auto command = args.specification.command;
     const auto& p = args.parameters;
+    if (command == Command::Schedulers) {
+        const auto response = client.list();
+        wire::Topology result;
+        result.set_revision(response.topology().revision());
+        *result.mutable_scheduling() = response.topology().scheduling();
+        *result.mutable_schedule_state() = response.topology().schedule_state();
+        json(result); return;
+    }
+    if (command == Command::Metas || command == Command::Meta || command == Command::Shards || command == Command::ShardInfo) {
+        const auto response = client.list();
+        if (command == Command::Meta) {
+            for (const auto& node : response.topology().fmetas()) if (node.id() == p[0]) { json(node); return; }
+            throw std::invalid_argument("FMeta not found");
+        }
+        if (command == Command::ShardInfo) {
+            const auto id = number32(p[0]);
+            for (const auto& shard : response.topology().metadata().shards()) if (shard.id() == id) { json(shard); return; }
+            throw std::invalid_argument("metadata shard not found");
+        }
+        if (command == Command::Shards) json(response.topology().metadata());
+        else json(response);
+        return;
+    }
     if (command == Command::Recoveries) {
         wire::ListRecoveriesRequest request;
         if (!p.empty()) request.set_space_name(p[0]);
@@ -596,6 +676,8 @@ void execute(const master::Client& client, const Arguments& args) {
         request.set_name(p[0]);
         request.mutable_spec()->set_replicas(number32(p[1]));
         request.mutable_spec()->set_chunk_size(number(p[2], "chunk size"));
+        if (args.shard_count) request.set_shard_count(*args.shard_count);
+        if (args.initial_pgs) request.set_initial_pg_count(*args.initial_pgs);
         auto* policy = request.mutable_spec()->mutable_placement_policy();
         if (args.placement) policy->set_mode(*args.placement);
         if (args.min_datacenters) policy->set_min_datacenters(*args.min_datacenters);

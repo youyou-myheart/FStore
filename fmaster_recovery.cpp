@@ -134,11 +134,15 @@ struct RecoveryMonitor::Impl {
         std::mutex mutex; std::condition_variable_any timer; std::unique_lock lock(mutex);
         while (!stop.stop_requested()) {
             try {
+                if (!store.configuration_writable()) {
+                    timer.wait_for(lock, stop, interval, [] { return false; });
+                    continue;
+                }
                 store.plan_recoveries(now_ms(), grace.count());
                 wire::ListRecoveriesRequest request; request.set_active_only(true); request.set_limit(1000);
                 wire::ListRecoveriesResponse response; store.list_recoveries(request, response);
                 for (const auto& job : response.recoveries()) {
-                    if (stop.stop_requested()) break;
+                    if (stop.stop_requested() || !store.configuration_writable()) break;
                     try { step(job, stop); }
                     catch (const std::exception& error) { if (!stop.stop_requested()) store.recovery_error(job.id(), error.what()); }
                 }

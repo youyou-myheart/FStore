@@ -98,7 +98,7 @@ class Cluster:
         data = self.root / "master"
         data.mkdir(exist_ok=True)
         records = [{"id": "master", "endpoint": endpoints[0], "data_dir": str(data),
-                    "log": str(self.root / "master.log"), "command": [str(build / "fmaster"),
+                    "log": str(self.root / "master.log"), "command": [str(build / "fmaster"), "--role=legacy",
                     f"--data-dir={data}", f"--listen={endpoints[0]}", f"--config={config}",
                     "--heartbeat-interval-ms=100", "--heartbeat-timeout-ms=1000", "--probe-timeout-ms=300"]}]
         topology = []

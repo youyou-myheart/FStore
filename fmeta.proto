@@ -1,0 +1,79 @@
+syntax = "proto3";
+package fstore.meta.v1;
+option cc_generic_services = true;
+import "fmaster.proto";
+message Empty {}
+message MetaStatus {
+  fstore.master.v1.Status status = 1;
+  string node_id = 2;
+  uint64 configuration_revision = 3;
+  bool ready = 4;
+  repeated uint32 local_shards = 5;
+  bool supports_delta = 6;
+  bool need_snapshot = 7; // Base absent/mismatched; nothing applied or refreshed.
+  fixed32 configuration_checksum = 8;
+  uint64 full_pushes = 9;
+  uint64 delta_pushes = 10;
+  uint64 refresh_pushes = 11;
+  uint64 sync_bytes = 12; // Accepted protobuf payload bytes, since process start.
+}
+// Schema-aware protobuf patch. Field numbers are stable wire tags, not offsets.
+// Replacement contains only the selected field, encoded as its parent message;
+// empty replacement clears it. Otherwise recurse into message-valued elements.
+// Repeated message fields may resize and patch individual elements, so appending
+// one PG override does not retransmit every existing override in the Space.
+message MessagePatch { repeated FieldPatch fields = 1; }
+message FieldPatch {
+  uint32 number = 1;
+  bool replace = 2;
+  bytes replacement = 3;
+  optional uint32 size = 4;
+  repeated ElementPatch elements = 5;
+}
+message ElementPatch { uint32 index = 1; MessagePatch patch = 2; }
+message ConfigurationDelta {
+  uint64 base_revision = 1;
+  uint64 revision = 2;
+  fixed32 base_checksum = 3;
+  fixed32 checksum = 4;
+  MessagePatch patch = 5;
+}
+message PushConfigurationRequest {
+  fstore.master.v1.ConfigurationSnapshot snapshot = 1;
+  fstore.master.v1.ListResponse observations = 2;
+  uint32 protocol_version = 3; // 0: legacy full push; 1: full/delta/refresh.
+  ConfigurationDelta delta = 4;
+  uint64 configuration_revision = 5;
+  fixed32 configuration_checksum = 6;
+  // For v1, observations contains the complete latest FServer status list;
+  // its duplicate topology/FMeta observations are omitted. No snapshot or delta
+  // means a lightweight freshness refresh against this exact revision/checksum.
+}
+service FConfigSyncService {
+  rpc PushConfiguration(PushConfigurationRequest) returns (MetaStatus);
+}
+message KVMutation { enum Operation { PUT = 0; DELETE = 1; } Operation operation = 1; bytes key = 2; bytes value = 3; }
+message KVPutRequest { string space = 1; bytes key = 2; bytes value = 3; string request_id = 4; }
+message KVDeleteRequest { string space = 1; bytes key = 2; string request_id = 3; }
+message KVWriteRequest { string space = 1; repeated KVMutation mutations = 2; string request_id = 3; }
+message KVWriteResponse { fstore.master.v1.Status status = 1; uint32 shard_id = 2; uint64 lsn = 3; }
+message KVGetRequest { string space = 1; bytes key = 2; bool allow_stale = 3; }
+message KVGetResponse { fstore.master.v1.Status status = 1; bool found = 2; bytes value = 3; uint32 shard_id = 4; uint64 applied_lsn = 5; bool leader = 6; }
+message KVEntry { bytes key = 1; bytes value = 2; }
+// Scan is ordered within one shard, not a cross-shard transaction/snapshot.
+message KVScanRequest { string space = 1; uint32 shard_id = 2; bytes prefix = 3; optional bytes start_after = 4; uint32 limit = 5; bool allow_stale = 6; }
+message KVScanResponse { fstore.master.v1.Status status = 1; repeated KVEntry entries = 2; optional bytes next_after = 3; uint32 shard_id = 4; uint64 applied_lsn = 5; bool leader = 6; }
+service FMetaService {
+  rpc PutKV(KVPutRequest) returns (KVWriteResponse);
+  rpc DeleteKV(KVDeleteRequest) returns (KVWriteResponse);
+  rpc WriteKV(KVWriteRequest) returns (KVWriteResponse);
+  rpc GetKV(KVGetRequest) returns (KVGetResponse);
+  rpc ScanKV(KVScanRequest) returns (KVScanResponse);
+  rpc Status(Empty) returns (MetaStatus);
+  rpc CreateBlob(fstore.master.v1.CreateBlobRequest) returns (fstore.master.v1.CreateBlobResponse);
+  rpc AllocateBlobs(fstore.master.v1.AllocateBlobsRequest) returns (fstore.master.v1.AllocateBlobsResponse);
+  rpc AllocateChunks(fstore.master.v1.AllocateChunksRequest) returns (fstore.master.v1.AllocateChunksResponse);
+  rpc GetBlob(fstore.master.v1.GetBlobRequest) returns (fstore.master.v1.GetBlobResponse);
+  rpc ListBlobChunks(fstore.master.v1.ListBlobChunksRequest) returns (fstore.master.v1.ListBlobChunksResponse);
+  rpc LocateChunk(fstore.master.v1.LocateChunkRequest) returns (fstore.master.v1.LocateChunkResponse);
+}

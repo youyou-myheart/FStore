@@ -33,7 +33,7 @@ servers {{
   disks {{ id: "unknown" path: {json.dumps(str(root / "offline-disk"))} }}
 }}
 ''')
-    master = Process([BUILD / "fmaster", f"--data-dir={master_data}", f"--listen={master_address}",
+    master = Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={master_data}", f"--listen={master_address}",
                       f"--config={config}", "--heartbeat-interval-ms=5000", "--heartbeat-timeout-ms=10000",
                       "--probe-timeout-ms=300"], master_address, root / "master.log")
     first = Process([BUILD / "chunk_server", first_disk, first_address, "--server-id=s1"],

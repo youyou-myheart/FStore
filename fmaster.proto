@@ -9,6 +9,8 @@ enum Code {
   NOT_FOUND = 2;
   CONFLICT = 3;
   STORAGE_ERROR = 4;
+  NOT_LEADER = 5; // Rejected before a business mutation.
+  WRONG_SHARD = 6; // Route/configuration mismatch; no mutation applied.
 }
 
 message Status {
@@ -33,7 +35,79 @@ message FServer {
 message Topology {
   uint64 revision = 1;
   repeated FServer servers = 2;
+  string cluster_id = 3;
+  repeated FMeta fmetas = 4;
+  MetadataLayout metadata = 5;
+  ShardScheduling scheduling = 6;
+  ShardScheduleState schedule_state = 7;
 }
+
+message FMeta { string id = 1; string endpoint = 2; bool disabled = 3; bool draining = 4; }
+// Explicit opt-in preserves existing manually assigned deployments.
+message ShardScheduling {
+  bool enabled = 1;
+  optional uint32 replicas = 2; // FMeta instances, default 2; unrelated to five storage voters.
+  optional bool check_replicas = 3; // Default true; includes drain/failure evacuation.
+  optional bool balance_shards = 4; // Default true.
+  optional bool balance_leaders = 5; // Default true.
+  optional uint64 failure_grace_ms = 6; // Default 60000.
+  optional uint64 cooldown_ms = 7; // Default 5000 between operators.
+  optional uint64 operator_timeout_ms = 8; // Default 120000.
+}
+enum ShardOperatorKind { ADD_HOST = 0; MOVE_HOST = 1; REMOVE_HOST = 2; TRANSFER_LEADER = 3; }
+message ShardOperator {
+  uint64 id = 1;
+  ShardOperatorKind kind = 2;
+  uint32 shard_id = 3;
+  string source = 4;
+  string target = 5;
+  string scheduler = 6;
+  uint64 started_unix_ms = 7;
+  uint64 minimum_lsn = 8;
+  uint64 last_attempt_unix_ms = 9;
+  uint32 attempts = 10;
+  string result = 11;
+  repeated string expected_hosts = 12; // Detect manual placement changes.
+}
+message ShardScheduleState {
+  uint64 sequence = 1;
+  ShardOperator active = 2; // First version: one durable operator at a time.
+  ShardOperator last = 3;
+  uint64 finished_unix_ms = 4;
+  uint64 completed = 5;
+  uint64 failed = 6;
+}
+message SetShardSchedulingRequest { ShardScheduling scheduling = 1; optional uint64 expected_revision = 2; }
+message MetaShardObservation {
+  uint32 shard_id = 1;
+  bool leader = 2;
+  uint64 slot = 3;
+  string manifest_id = 4;
+  uint64 last_lsn = 5;
+  uint64 last_applied = 6;
+  string error = 7;
+}
+message MetadataBucketRange { uint32 begin = 1; uint32 end = 2; }
+message MetadataShard {
+  uint32 id = 1;
+  string root_chunk_id = 2;
+  repeated MetadataBucketRange buckets = 3;
+  repeated string fmeta_ids = 4;
+  optional uint32 space_id = 5; // Present for named Space shards.
+  bool provisioning = 6; // FMaster must initialize the fresh root before elections.
+}
+// Static storage/bucket identity; hosting FMeta assignments can change online.
+message MetadataLayout {
+  uint32 bucket_count = 1;
+  repeated string voter_endpoints = 2;
+  uint64 capacity = 3;
+  repeated MetadataShard shards = 4;
+  uint32 routing_version = 5; // 0: legacy global buckets; 2: Space/name hashing.
+}
+message SetMetaRequest { FMeta meta = 1; optional uint64 expected_revision = 2; }
+message RemoveMetaRequest { string id = 1; optional uint64 expected_revision = 2; }
+message SetShardHostsRequest { uint32 shard_id = 1; repeated string fmeta_ids = 2; optional uint64 expected_revision = 3; }
+message SetMetadataLayoutRequest { MetadataLayout layout = 1; optional uint64 expected_revision = 2; }
 
 enum DiskHealth {
   DISK_UNKNOWN = 0;
@@ -66,6 +140,19 @@ message ServerStatus {
   uint64 chunk_count = 9;
 }
 
+message MetaObservation {
+  string node_id = 1;
+  bool online = 2;
+  bool ready = 3;
+  uint64 configuration_revision = 4;
+  repeated uint32 local_shards = 5;
+  uint64 observed_unix_ms = 6;
+  string error = 7;
+  uint64 topology_revision = 8;
+  repeated MetaShardObservation shards = 9;
+  uint64 failure_since_unix_ms = 10;
+}
+
 message ListRequest {
   // Empty selects all configured servers.
   string server_id = 1;
@@ -74,6 +161,7 @@ message ListResponse {
   Status status = 1;
   Topology topology = 2;
   repeated ServerStatus servers = 3;
+  repeated MetaObservation fmetas = 4;
 }
 
 message SetServerRequest {
@@ -176,6 +264,11 @@ service FServerStatusService {
 }
 
 service FMasterService {
+  rpc SetShardScheduling(SetShardSchedulingRequest) returns (MutationResponse);
+  rpc SetMeta(SetMetaRequest) returns (MutationResponse);
+  rpc RemoveMeta(RemoveMetaRequest) returns (MutationResponse);
+  rpc SetShardHosts(SetShardHostsRequest) returns (MutationResponse);
+  rpc SetMetadataLayout(SetMetadataLayoutRequest) returns (MutationResponse);
   rpc ListRecoveries(ListRecoveriesRequest) returns (ListRecoveriesResponse);
   rpc List(ListRequest) returns (ListResponse);
   rpc SetServer(SetServerRequest) returns (MutationResponse);
@@ -224,6 +317,9 @@ message Space {
   SpaceSpec spec = 3;
   uint32 total_pgs = 4; // Fixed GLOBAL namespace: 10,000,000 PGs.
   uint32 bound_pgs = 5; // Number of PGs bound to this Space, not a prefix length.
+  repeated uint32 shard_ids = 6; // Immutable ordered name/key hash destinations.
+  uint32 routing_version = 7;
+  uint32 initial_pgs = 8;
 }
 message ReplicaTarget {
   string server_id = 1;
@@ -245,8 +341,10 @@ message ChunkRoute {
 message CreateSpaceRequest {
   string name = 1;
   SpaceSpec spec = 2;
-  reserved 3; // Creation always binds 200 globally free PGs.
+  reserved 3; // Never reuse the former PG field tag.
   optional uint64 expected_revision = 4; // Space catalog revision, not topology revision.
+  optional uint32 shard_count = 5; // Required in named-routing mode; 1..256 cluster-wide.
+  optional uint32 initial_pg_count = 6; // Default 200, allocated from globally free PGs.
 }
 message BindPGsRequest {
   string name = 1;
@@ -317,6 +415,7 @@ message Blob {
   uint32 shard_id = 8;
   uint64 created_unix_ms = 9;
   SpaceSpec spec = 10;
+  string blob_name = 11;
 }
 message AllocateBlobsRequest {
   string name = 1;
@@ -332,6 +431,7 @@ message CreateBlobRequest {
   optional uint32 preallocate_chunks = 2; // Default 1; explicit values must be 1..1024.
   optional uint32 shard_id = 3;
   string request_id = 4;
+  string blob_name = 5; // Required in named Space mode; unique within Space.
 }
 message CreateBlobResponse {
   Status status = 1;
@@ -346,6 +446,7 @@ message GetBlobRequest {
   uint64 seq_id = 1;
   string space = 2;
   bool allow_stale = 3;
+  string blob_name = 4; // May resolve by name instead of seq_id.
 }
 message GetBlobResponse {
   Status status = 1;
@@ -398,6 +499,16 @@ message SpaceCatalog {
   // Persist the FHA Blob-catalog ownership decision so a later legacy start
   // cannot resume its independent sequence allocator and reuse assigned IDs.
   bool fha_blob_catalog = 8;
+  bool fha_configuration = 9; // Local files cannot independently mutate this catalog.
+}
+
+// One atomic KV value covers topology, placement and durable recovery progress.
+// revision advances even when the public topology/Space revision is unchanged.
+message ConfigurationSnapshot {
+  uint64 revision = 1;
+  Topology topology = 2;
+  SpaceCatalog catalog = 3;
+  string layout_identity = 4;
 }
 
 message ServerFailure { string server_id = 1; uint64 since_unix_ms = 2; }

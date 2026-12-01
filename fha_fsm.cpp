@@ -56,7 +56,7 @@ std::string_view checked_payload(std::string_view bytes, std::string_view magic,
     if (crc32(bytes.substr(0, bytes.size() - 4)) != expected) throw Corrupt("FSM record checksum mismatch");
     return bytes.substr(magic.size(), bytes.size() - magic.size() - 4);
 }
-struct Set { std::string_view key, value; };
+struct Set { std::string_view key, value; bool deleted = false; };
 struct DecodedCommand {
     Set single{};
     std::vector<Set> batch;
@@ -78,17 +78,40 @@ DecodedCommand decode_command(std::string_view command) {
     DecodedCommand decoded;
     if (operation == 1) {
         decoded.single = take_set(bytes);
-    } else if (operation == 2) {
+    } else if (operation == 2 || operation == 3) {
         decoded.is_batch = true;
         const auto count = take32(bytes);
         if (!count || count > max_set_batch_entries || count > bytes.size() / 8) {
             throw Corrupt("invalid FSM Set batch size");
         }
         decoded.batch.reserve(count);
-        for (std::uint32_t i = 0; i != count; ++i) decoded.batch.push_back(take_set(bytes));
-        std::sort(decoded.batch.begin(), decoded.batch.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
-        for (std::size_t i = 1; i != decoded.batch.size(); ++i) {
-            if (decoded.batch[i - 1].key == decoded.batch[i].key) throw Corrupt("duplicate key in FSM Set batch");
+        for (std::uint32_t i = 0; i != count; ++i) {
+            unsigned kind = 1;
+            if (operation == 3) {
+                kind = static_cast<unsigned char>(take_bytes(bytes, 1).front());
+                if (kind != 1 && kind != 2) throw Corrupt("unknown FSM batch operation");
+            }
+            auto entry = take_set(bytes);
+            entry.deleted = kind == 2;
+            if (entry.deleted && !entry.value.empty()) throw Corrupt("FSM Delete contains a value");
+            decoded.batch.push_back(entry);
+        }
+        const auto order = [](const auto& a, const auto& b) { return a.key < b.key; };
+        if (operation == 2) {
+            std::sort(decoded.batch.begin(), decoded.batch.end(), order);
+            for (std::size_t i = 1; i != decoded.batch.size(); ++i) {
+                if (decoded.batch[i - 1].key == decoded.batch[i].key) throw Corrupt("duplicate key in FSM Set batch");
+            }
+        } else {
+            std::stable_sort(decoded.batch.begin(), decoded.batch.end(), order);
+            std::size_t kept = 0;
+            for (std::size_t begin = 0; begin < decoded.batch.size();) {
+                auto end = begin + 1;
+                while (end < decoded.batch.size() && decoded.batch[end].key == decoded.batch[begin].key) ++end;
+                decoded.batch[kept++] = decoded.batch[end - 1];
+                begin = end;
+            }
+            decoded.batch.resize(kept);
         }
     } else throw Corrupt("unknown FSM operation");
     if (!bytes.empty()) throw Corrupt("trailing bytes in FSM Set command");
@@ -144,6 +167,46 @@ std::string encode_set_batch(const std::vector<SetEntry>& entries) {
     return result;
 }
 
+std::string encode_write_batch(const std::vector<KvMutation>& entries) {
+    if (entries.empty() || entries.size() > max_set_batch_entries) throw std::invalid_argument("KV batch requires 1..4096 operations");
+    bool legacy = true;
+    std::vector<std::string_view> keys;
+    keys.reserve(entries.size());
+    for (const auto& entry : entries) {
+        if (entry.operation != KvOperation::Put && entry.operation != KvOperation::Delete) {
+            throw std::invalid_argument("unknown KV batch operation");
+        }
+        if (entry.operation == KvOperation::Delete) {
+            if (!entry.value.empty()) throw std::invalid_argument("KV Delete contains a value");
+            legacy = false;
+        }
+        keys.push_back(entry.key);
+    }
+    std::sort(keys.begin(), keys.end());
+    if (std::adjacent_find(keys.begin(), keys.end()) != keys.end()) legacy = false;
+    std::size_t total = 13;
+    const std::size_t overhead = legacy ? 8 : 9;
+    for (const auto& entry : entries) {
+        if (max_payload - total < overhead || entry.key.size() > max_payload - total - overhead ||
+            entry.value.size() > max_payload - total - overhead - entry.key.size()) {
+            throw std::invalid_argument("KV batch exceeds metadata Chunk capacity");
+        }
+        total += overhead + entry.key.size() + entry.value.size();
+    }
+    std::string result;
+    result.reserve(total);
+    result.append(command_magic); result.push_back(legacy ? 2 : 3);
+    put32(result, static_cast<std::uint32_t>(entries.size()));
+    for (const auto& entry : entries) {
+        if (!legacy) result.push_back(static_cast<char>(entry.operation));
+        put32(result, static_cast<std::uint32_t>(entry.key.size()));
+        put32(result, static_cast<std::uint32_t>(entry.value.size()));
+        result.append(entry.key); result.append(entry.value);
+    }
+    put32(result, crc32(result));
+    return result;
+}
+
 void validate_set(std::string_view command) { (void)decode_command(command); }
 
 KvFsm::KvFsm() : owner_(std::this_thread::get_id()) {}
@@ -176,7 +239,14 @@ void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
         // comparator: node transfer and string swap below cannot allocate.
         decltype(values_) replacements;
         for (const auto& operation : decoded.entries()) {
-            replacements.emplace_hint(replacements.end(), std::string(operation.key), std::string(operation.value));
+            if (!operation.deleted) replacements.emplace_hint(replacements.end(), std::string(operation.key), std::string(operation.value));
+        }
+        // All allocations are complete before either erasing or replacing live keys.
+        for (const auto& operation : decoded.entries()) {
+            if (operation.deleted) {
+                const auto found = values_.find(operation.key);
+                if (found != values_.end()) values_.erase(found);
+            }
         }
         for (auto current = replacements.begin(); current != replacements.end();) {
             const auto existing = values_.find(current->first);
@@ -248,7 +318,7 @@ void KvFsm::restore(std::uint64_t lsn, std::string_view snapshot_bytes) {
         const auto decoded = decode_command(command);
         for (const auto& operation : decoded.entries()) {
             const auto entry = restored.find(operation.key);
-            if (entry == restored.end() || entry->second != operation.value) {
+            if (operation.deleted ? entry != restored.end() : (entry == restored.end() || entry->second != operation.value)) {
                 throw Corrupt("FSM snapshot disagrees with its last command");
             }
         }
@@ -267,17 +337,23 @@ std::optional<std::string> KvFsm::get(std::string_view key) const {
     return found->second;
 }
 std::vector<SetEntry> KvFsm::scan(std::string_view prefix, std::optional<std::string_view> start_after,
-                                 std::size_t limit) const {
+                                 std::size_t limit, std::size_t max_bytes, bool* has_more) const {
     check_owner();
     if (limit > max_set_batch_entries) throw std::invalid_argument("FSM scan limit exceeds 4096");
     std::vector<SetEntry> result;
-    if (!limit) return result;
+    if (has_more) *has_more = false;
+    if (!limit || !max_bytes) return result;
     result.reserve(std::min(limit, values_.size()));
     auto current = start_after && *start_after >= prefix ? values_.upper_bound(*start_after) : values_.lower_bound(prefix);
+    std::size_t used = 0;
     while (current != values_.end() && std::string_view(current->first).starts_with(prefix) && result.size() < limit) {
+        const auto bytes = current->first.size() + current->second.size() + 16;
+        if (!result.empty() && (used >= max_bytes || bytes > max_bytes - used)) break;
         result.push_back({current->first, current->second});
+        used += bytes;
         ++current;
     }
+    if (has_more) *has_more = current != values_.end() && std::string_view(current->first).starts_with(prefix);
     return result;
 }
 std::size_t KvFsm::size() const { check_owner(); return values_.size(); }

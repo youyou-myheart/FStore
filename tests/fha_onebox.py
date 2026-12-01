@@ -45,7 +45,7 @@ def verify(root):
             'shards { id: 1 root_chunk_id: "root.1" buckets { begin: 0 end: 8 } }',
             'shards { id: 2 root_chunk_id: "root.2" buckets { begin: 8 end: 16 } }',
         ]))
-        masters.append(Process([BUILD / "fmaster", f"--data-dir={directory}", f"--listen={addresses[5 + i]}",
+        masters.append(Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={directory}", f"--listen={addresses[5 + i]}",
                                 f"--fha-config={config}"], addresses[5 + i], root / f"{name}.log"))
 
     def cli(peer, command, *args, success=True):

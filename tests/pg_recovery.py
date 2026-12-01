@@ -18,7 +18,7 @@ def verify(root):
     config.write_text("\n".join(
         f'servers {{ id: "s{i}" endpoint: {json.dumps(addresses[i + 1])} datacenter: "a" '
         f'disks {{ id: "d" path: {json.dumps(str(disks[i]))} }} }}' for i in range(3)))
-    master = Process([BUILD / "fmaster", f"--data-dir={root / 'master'}", f"--config={config}",
+    master = Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={root / 'master'}", f"--config={config}",
                       f"--listen={addresses[0]}", "--heartbeat-interval-ms=100", "--heartbeat-timeout-ms=1000",
                       "--probe-timeout-ms=300", "--recovery-grace-ms=1500", "--recovery-interval-ms=300"],
                      addresses[0], root / "master.log")

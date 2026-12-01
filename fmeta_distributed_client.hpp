@@ -1,0 +1,40 @@
+#pragma once
+#include "fmeta_client.hpp"
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace chunkstore::meta {
+// Space-scoped distributed metadata/KV client. Cached topology and reusable
+// bRPC channels; no FMaster call on a successful cached request. Thread safe.
+// Retries only explicit pre-mutation NOT_LEADER/WRONG_SHARD rejections. A write
+// transport failure is ambiguous and is returned; reuse request_id to retry.
+class DistributedClient {
+public:
+    DistributedClient(const std::string& master_endpoint, std::string space,
+                      int connect_timeout_ms = 1000, int timeout_ms = 5000);
+    ~DistributedClient();
+    void Refresh() const;
+    std::uint32_t ShardFor(std::string_view key) const;
+    std::vector<std::uint32_t> Shards() const;
+    std::uint64_t Put(std::string_view key, std::string_view value, std::string_view request_id = {}) const;
+    std::uint64_t Delete(std::string_view key, std::string_view request_id = {}) const;
+    std::uint64_t Write(const std::vector<wire::KVMutation>& mutations, std::string_view request_id = {}) const;
+    std::optional<std::string> Get(std::string_view key, bool allow_stale = false) const;
+    wire::KVScanResponse Scan(std::uint32_t shard_id, std::string_view prefix = {},
+                             std::optional<std::string_view> start_after = std::nullopt,
+                             std::uint32_t limit = 100, bool allow_stale = false) const;
+    data::CreateBlobResponse create_blob(std::string_view name, std::uint32_t preallocate_chunks = 1,
+                                       std::string_view request_id = {}) const;
+    data::GetBlobResponse get_blob(std::string_view name, bool allow_stale = false) const;
+    data::GetBlobResponse get_blob(std::uint64_t seq_id, bool allow_stale = false) const;
+    data::AllocateChunksResponse allocate_chunks(std::uint64_t seq_id, std::uint32_t count,
+                                                std::string_view request_id = {}) const;
+    data::ListBlobChunksResponse list_blob_chunks(std::uint64_t seq_id, std::uint32_t limit = 100,
+        std::optional<std::uint64_t> after_cursor = std::nullopt, bool allow_stale = false) const;
+    data::LocateChunkResponse locate_chunk(std::string_view chunk_id) const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+}

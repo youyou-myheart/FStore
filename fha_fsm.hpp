@@ -34,7 +34,16 @@ inline constexpr std::size_t max_set_batch_entries = 4096;
 // One atomic FSM operation and one LSN. Empty batches and duplicate keys are
 // rejected. The complete encoded batch must fit the same journal payload cap.
 std::string encode_set_batch(const std::vector<SetEntry>& entries);
-// Validates both the original Set operation and an atomic Set batch.
+enum class KvOperation : std::uint8_t { Put = 1, Delete = 2 };
+struct KvMutation {
+    KvOperation operation;
+    std::string key;
+    std::string value;
+};
+// Atomic ordered Put/Delete batch. Repeated keys use the last operation.
+// Unique Put-only batches retain the original Set batch wire encoding.
+std::string encode_write_batch(const std::vector<KvMutation>& entries);
+// Validates legacy Set/Set batch and ordered Put/Delete batch commands.
 void validate_set(std::string_view command);
 
 class KvFsm final : public Fsm {
@@ -55,8 +64,10 @@ public:
     // Byte-ordered prefix scan. nullopt starts at the first matching key;
     // a present cursor is exclusive, including a present empty-string cursor.
     // Zero limit returns no rows. Limits above max_set_batch_entries reject.
+    // A nonzero byte budget admits at least one row to guarantee progress;
+    // has_more reports whether another matching row remains without copying it.
     std::vector<SetEntry> scan(std::string_view prefix, std::optional<std::string_view> start_after,
-                               std::size_t limit) const;
+                               std::size_t limit, std::size_t max_bytes = SIZE_MAX, bool* has_more = nullptr) const;
     std::size_t size() const;
 
 private:

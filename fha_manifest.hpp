@@ -10,6 +10,16 @@
 
 namespace chunkstore::fha {
 
+// FJM1 outer operation namespace. UserCommand payloads are opaque to FHA and
+// must reach Fsm::apply after commitment. All other kinds belong to FHA. Never
+// reuse a number: older readers reject unknown operations instead of skipping.
+enum class JournalOperation : std::uint8_t {
+    Header = 1, LogRef = 2, CheckpointRef = 3, UserCommand = 4,
+    Checkpoint = 5, Heartbeat = 6, BaseCheckpointRef = 7,
+    Activation = 8, Ready = 9, HeaderV2 = 10,
+    CheckpointBarrier = 11, StepDown = 12,
+};
+
 // A newly elected V2 generation is still publishing its copied baseline. A
 // standby may observe its quorum progress for failure detection, but must not
 // initialize, reset, or apply the FSM from its incomplete recovery contents.
@@ -61,6 +71,12 @@ public:
     void append(std::uint64_t lsn, std::string_view data);
     // Durable liveness record, retaining the current business LSN.
     void heartbeat();
+    // Terminal record for this generation. Does not consume a user LSN. A
+    // failed/ambiguous step-down still prohibits all subsequent local writes.
+    void step_down();
+    // Emits CheckpointBarrier before publishing the sealed snapshot/reference.
+    // A barrier alone does not mean checkpoint completion and is never applied
+    // as a user command, nor re-executed by a follower.
     void checkpoint(std::uint64_t lsn, std::string_view data);
 
     const std::string& manifest_id() const noexcept;

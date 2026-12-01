@@ -11,6 +11,8 @@ message ShardConfig {
   uint32 id = 1;
   string root_chunk_id = 2;
   repeated BucketRange buckets = 3;
+  optional uint32 space_id = 4;
+  bool provisioning = 5;
 }
 message Config {
   string node_id = 1;
@@ -23,6 +25,9 @@ message Config {
   optional uint32 election_timeout_ms = 8; // Default 1000; at least 3 heartbeats.
   optional bool automatic_election = 9; // Default true; false keeps manual campaigns.
   optional bool kv_fsm = 10; // Default true. False is the legacy opaque journal mode.
+  optional bool replicate_configuration = 11; // Default kv_fsm; false is legacy/foundation-test mode.
+  uint32 routing_version = 13;
+  optional uint32 configuration_shard_id = 12; // Default smallest shard ID; identical on all peers.
 }
 
 message ShardRequest { uint32 shard_id = 1; }
@@ -93,6 +98,10 @@ service FhaService {
   // Explicit empty-cluster initialization; never used to repair a lost voter.
   rpc Bootstrap(ShardRequest) returns (StatusResponse);
   rpc Campaign(ShardRequest) returns (CampaignResponse);
+  // Ends the current writer generation; success means the control record is
+  // quorum durable. Failure still stops local writes. Automatic election may
+  // elect this node again after its normal failure-detection timeout.
+  rpc StepDown(ShardRequest) returns (StatusResponse);
   rpc Status(ShardRequest) returns (StatusResponse);
   rpc Propose(ProposeRequest) returns (DataResponse);
   // Reads the local FSM, including on followers. May be stale; no read lease.

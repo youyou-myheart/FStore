@@ -324,6 +324,84 @@ void prefix_scan_orders_binary_keys_and_paginates_exclusively() {
     check(fsm.last_applied() == 1, "read-only scan changed applied LSN");
 }
 
+
+void ordered_put_delete_batches_and_snapshot() {
+    KvFsm fsm;
+    fsm.apply(1, encode_set_batch({{"old", "v"}, {"keep", "original"}}));
+    const std::string binary("k\0z", 3);
+    const auto command = encode_write_batch({
+        {KvOperation::Delete, "old", ""}, {KvOperation::Put, "keep", "new"},
+        {KvOperation::Put, binary, "first"}, {KvOperation::Delete, binary, ""},
+        {KvOperation::Put, binary, "last"}, {KvOperation::Put, "temporary", "gone"},
+        {KvOperation::Delete, "temporary", ""}, {KvOperation::Delete, "absent", ""}});
+    check(command[4] == 3, "mixed batch did not use ordered format");
+    fsm.apply(2, command);
+    check(fsm.size() == 2 && !fsm.get("old") && !fsm.get("temporary") &&
+          fsm.get(binary) == "last" && fsm.get("keep") == "new", "ordered Put/Delete state incorrect");
+    const auto image = fsm.snapshot();
+    fsm.apply(2, command);
+    check(image == fsm.snapshot(), "mixed batch retry applied twice");
+    KvFsm restored; restored.restore(2, image);
+    check(restored.snapshot() == image, "mixed batch snapshot lost deletes or retry identity");
+    const auto erase = encode_write_batch({{KvOperation::Delete, "keep", ""}, {KvOperation::Delete, binary, ""}});
+    restored.apply(3, erase);
+    check(restored.size() == 0, "delete all keys failed");
+    fsm.restore(3, restored.snapshot()); fsm.apply(3, erase);
+    check(fsm.size() == 0 && fsm.last_applied() == 3, "empty map with nonzero LSN failed restore");
+    check(encode_write_batch({{KvOperation::Put, "a", "1"}, {KvOperation::Put, "b", "2"}}) ==
+          encode_set_batch({{"a", "1"}, {"b", "2"}}), "Put-only encoding changed legacy wire bytes");
+}
+
+void malformed_ordered_commands_and_deleted_snapshot_keys() {
+    KvFsm fsm; fsm.apply(1, encode_set("keep", "original"));
+    const auto before = fsm.snapshot();
+    const auto command = encode_write_batch({{KvOperation::Delete, "keep", ""}, {KvOperation::Put, "new", "v"}});
+    auto rejected = [&](const std::string& bad) {
+        unit::expect<Corrupt>([&] { fsm.apply(2, bad); });
+        check(fsm.snapshot() == before, "invalid mixed command mutated FSM");
+    };
+    for (std::size_t size = 0; size < command.size(); ++size) rejected(command.substr(0, size));
+    auto bad = command; bad[9] = 9; checksum(bad); rejected(bad);
+    bad = command; replace32(bad, 5, 0); checksum(bad); rejected(bad);
+    bad = command; replace32(bad, 10, UINT32_MAX); checksum(bad); rejected(bad);
+    bad = encode_write_batch({{KvOperation::Put, "key", "v"}, {KvOperation::Put, "key", "last"}});
+    bad[9] = 2; checksum(bad); rejected(bad); // Delete with a nonempty value.
+    unit::expect<std::invalid_argument>([] { (void)encode_write_batch({}); });
+    unit::expect<std::invalid_argument>([] { (void)encode_write_batch({{KvOperation::Delete, "x", "v"}}); });
+    unit::expect<std::invalid_argument>([] { (void)encode_write_batch({{static_cast<KvOperation>(42), "x", ""}}); });
+    // Replace the last command in a valid snapshot with Delete(keep), leaving
+    // the key present in the map: checksum alone must not authorize resurrection.
+    auto image = before;
+    const auto deletion = encode_write_batch({{KvOperation::Delete, "keep", ""}});
+    image.replace(24, encode_set("keep", "original").size(), deletion);
+    replace32(image, 20, static_cast<std::uint32_t>(deletion.size())); checksum(image);
+    unit::expect<Corrupt>([&] { fsm.restore(1, image); });
+    check(fsm.snapshot() == before, "failed deleted-key validation replaced live state");
+}
+
+void allocation_failure_never_exposes_deletes_before_puts() {
+    const std::string victim(60, 'v'), inserted(60, 'i');
+    const auto command = encode_write_batch({{KvOperation::Delete, victim, ""},
+        {KvOperation::Put, inserted, std::string(90, 'n')}, {KvOperation::Put, "keep", std::string(90, 'k')}});
+    unsigned failures = 0;
+    bool completed = false;
+    for (std::ptrdiff_t budget = 0; budget < 128; ++budget) {
+        KvFsm fsm; fsm.apply(1, encode_set_batch({{victim, "old"}, {"keep", "old"}}));
+        const auto before = fsm.snapshot();
+        allocation_failure::remaining = budget;
+        try { fsm.apply(2, command); allocation_failure::remaining = -1; completed = true; }
+        catch (const std::bad_alloc&) { allocation_failure::remaining = -1; ++failures; }
+        catch (...) { allocation_failure::remaining = -1; throw; }
+        if (completed) {
+            check(!fsm.get(victim) && fsm.get(inserted) == std::string(90, 'n') &&
+                  fsm.get("keep") == std::string(90, 'k') && fsm.last_applied() == 2, "mixed batch partially committed");
+            break;
+        }
+        check(fsm.snapshot() == before && fsm.last_applied() == 1, "allocation failure exposed Delete before Put");
+    }
+    check(completed && failures > 5, "mixed allocation failure sweep was incomplete");
+}
+
 void owner_thread_is_enforced() {
     KvFsm fsm;
     fsm.apply(1, encode_set("k", "v"));
@@ -357,5 +435,8 @@ int main() {
         {"allocation_failure_cannot_partially_commit_batch", allocation_failure_cannot_partially_commit_batch},
         {"maximum_batch_entry_count_and_payload_bounds", maximum_batch_entry_count_and_payload_bounds},
         {"prefix_scan_orders_binary_keys_and_paginates_exclusively", prefix_scan_orders_binary_keys_and_paginates_exclusively},
+        {"ordered_put_delete_batches_and_snapshot", ordered_put_delete_batches_and_snapshot},
+        {"malformed_ordered_commands_and_deleted_snapshot_keys", malformed_ordered_commands_and_deleted_snapshot_keys},
+        {"allocation_failure_never_exposes_deletes_before_puts", allocation_failure_never_exposes_deletes_before_puts},
         {"owner_thread_is_enforced", owner_thread_is_enforced}});
 }

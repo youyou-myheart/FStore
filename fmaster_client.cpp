@@ -41,6 +41,27 @@ Client::Client(const std::string& endpoint, int connect_timeout_ms, int timeout_
     : impl_(std::make_unique<Impl>(endpoint, connect_timeout_ms, timeout_ms)) {}
 Client::~Client() = default;
 
+std::uint64_t Client::set_shard_scheduling(const wire::SetShardSchedulingRequest& request) const {
+    brpc::Controller controller; wire::MutationResponse response;
+    impl_->stub.SetShardScheduling(&controller, &request, &response, nullptr); check_response(controller, response); return response.revision();
+}
+std::uint64_t Client::set_meta(const wire::SetMetaRequest& request) const {
+    wire::MutationResponse response; brpc::Controller controller;
+    impl_->stub.SetMeta(&controller, &request, &response, nullptr); check_response(controller, response); return response.revision();
+}
+std::uint64_t Client::remove_meta(const wire::RemoveMetaRequest& request) const {
+    wire::MutationResponse response; brpc::Controller controller;
+    impl_->stub.RemoveMeta(&controller, &request, &response, nullptr); check_response(controller, response); return response.revision();
+}
+std::uint64_t Client::set_shard_hosts(const wire::SetShardHostsRequest& request) const {
+    wire::MutationResponse response; brpc::Controller controller;
+    impl_->stub.SetShardHosts(&controller, &request, &response, nullptr); check_response(controller, response); return response.revision();
+}
+std::uint64_t Client::set_metadata_layout(const wire::SetMetadataLayoutRequest& request) const {
+    wire::MutationResponse response; brpc::Controller controller;
+    impl_->stub.SetMetadataLayout(&controller, &request, &response, nullptr); check_response(controller, response); return response.revision();
+}
+
 wire::ListResponse Client::list(const std::string& server_id) const {
     wire::ListRequest request;
     request.set_server_id(server_id);

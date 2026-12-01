@@ -34,6 +34,11 @@ public:
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
 
+    std::uint64_t set_shard_scheduling(const wire::SetShardSchedulingRequest&) const;
+    std::uint64_t set_meta(const wire::SetMetaRequest&) const;
+    std::uint64_t remove_meta(const wire::RemoveMetaRequest&) const;
+    std::uint64_t set_shard_hosts(const wire::SetShardHostsRequest&) const;
+    std::uint64_t set_metadata_layout(const wire::SetMetadataLayoutRequest&) const;
     wire::ListResponse list(const std::string& server_id = {}) const;
     std::uint64_t set_server(const wire::SetServerRequest& request) const;
     std::uint64_t set_disk(const wire::SetDiskRequest& request) const;
