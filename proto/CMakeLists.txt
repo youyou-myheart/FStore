@@ -1,0 +1,15 @@
+# Keep protobuf package/import names and generated *.pb.h names stable.
+function(fstore_proto target filename)
+    protobuf_generate_cpp(sources headers "${filename}")
+    add_library(${target} STATIC ${sources} ${headers})
+    target_include_directories(${target} PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(${target} PUBLIC fstore_common protobuf::libprotobuf PkgConfig::BRPC Threads::Threads)
+endfunction()
+
+fstore_proto(chunk_rpc chunk.proto)
+fstore_proto(fmaster_rpc fmaster.proto)
+fstore_proto(fha_storage_proto fha_storage.proto)
+fstore_proto(fha_control_proto fha_control.proto)
+target_link_libraries(fha_control_proto PUBLIC fha_storage_proto)
+fstore_proto(fmeta_rpc fmeta.proto)
+target_link_libraries(fmeta_rpc PUBLIC fmaster_rpc)

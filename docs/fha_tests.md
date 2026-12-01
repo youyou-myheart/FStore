@@ -6,22 +6,22 @@
 
 | 层次 | 测试文件 | 主要验证 |
 | --- | --- | --- |
-| 存储记录 | `tests/fha_storage.cpp` | 条件写与重试、二进制数据、精确容量和 offset 边界、封存、重启、完整记录损坏拒绝服务、不完整尾部截断、错误锁存 |
-| 文件 I/O 故障 | `tests/fha_storage_faults.cpp` | 在真实 FileReplica 的系统调用边界注入错误，验证短写/EINTR 重试、空间不足及 fsync 失败后的确认和恢复行为 |
-| Paxos | `tests/fha_paxos.cpp` | 选主、并发竞争、最高 accepted ballot 恢复、跨 slot 恢复、丢回复、缺失 chosen 标记、bootstrap 部分失败、容量耗尽和非法确认位图 |
-| Manifest 与日志 | `tests/fha_manifest.cpp`、`tests/fha_manifest_faults.cpp` | 日志滚动、checkpoint 发布、接管复制与 Activation/Ready、旧主隔离、隐藏少数派尾部、读错误以及各持久化阶段中断 |
-| KV FSM | `tests/fha_fsm.cpp` | Set/Batch Set 混用、二进制数据、连续 LSN、重复 apply、批次重复 key/容量边界、逐分配点失败时的原子性、快照恢复、排他游标扫描及线程归属 |
-| 复制 KV API | `tests/replicated_kv.cpp` | Put/Delete/有序 WriteBatch、缺失与空值区分、强读屏障与 Local 读、分页、快照接管、旧主隔离、丢持久化确认后的整批恢复、容量与 owner 线程保护 |
-| FHA Instance 与 FSM | `tests/fha_shard.cpp`、`tests/fha_fsm_shard.cpp`、`tests/fha_shard_faults.cpp` | 日志多数派成功后才 apply；apply/restore 失败隔离；follower 不回退、不重复执行；未激活时不应用；不同 quorum 间接管 |
-| 参考模型 | `tests/fha_model.cpp` | 三个固定种子、360 步混合操作，使用真实 FileReplica，并逐步对照独立 KV 和 LSN 模型 |
-| 选主计时 | `tests/fha_lease.cpp` | 启动等待、精确超时边界、重复/倒退进度、日志滚动、729 组进度顺序、截止时间和时长溢出 |
-| 配置 | `tests/fha_control.cpp` | 默认值、合法边界、端点和桶映射、40 组非法配置、异常文件 |
-| bRPC | `tests/fha_storage_rpc.cpp`、`tests/fha_control_rpc.cpp` | 响应协议校验、错误码、二进制 KV、shard 隔离、follower apply、快照接管、旧模式及失去多数派 |
-| Blob 预规划与模式保护 | `tests/fmaster_blob_planner.cpp` | 零/多 Chunk 预规划不消耗旧序号、失败不修改结果和目录、健康/repair 检查、Space/PG/ID 校验、FSPACE05 重启保护、持久化失败和旧目录迁移边界 |
-| 业务 Shard → KV → FHA | `tests/fmaster_blob_catalog.cpp` | Blob/准确 ID/游标原子提交、请求去重、分页、PG 扩展后批次重试、快照接管、强读与陈旧读、跨 shard 唯一序号及布局/Space 不一致拒绝 |
-| 进程级故障 | `tests/fha_onebox.py`、`tests/fha_lease_onebox.py`、`tests/fha_fsm_onebox.py` | 五个 FServer、两个 FMaster，SIGKILL/SIGSTOP/SIGCONT、真实 RPC 超时、旧主恢复、全进程重启 |
-| Blob 进程级集群 | `tests/fmaster_blob_fha_onebox.py` | 五个 FServer、两个 FMaster、两个 shard，真实 Blob 分配/查询/分页/去重、主进程退出后接管、checkpoint 和全进程重启、3/5 与 2/5 行为 |
-| Blob 自动接管 | `tests/fmaster_blob_failover_onebox.py` | 五个 FServer、两个 FMaster；逐字段核对 Blob 和完整 ID 清单，最后一次分配确认后立即 SIGKILL，自动接管后查询、重试和续分配，旧主追尾恢复及第二次切换；按副本核对实际 Chunk 内容 |
+| 存储记录 | `tests/fha/fha_storage.cpp` | 条件写与重试、二进制数据、精确容量和 offset 边界、封存、重启、完整记录损坏拒绝服务、不完整尾部截断、错误锁存 |
+| 文件 I/O 故障 | `tests/fha/fha_storage_faults.cpp` | 在真实 FileReplica 的系统调用边界注入错误，验证短写/EINTR 重试、空间不足及 fsync 失败后的确认和恢复行为 |
+| Paxos | `tests/fha/fha_paxos.cpp` | 选主、并发竞争、最高 accepted ballot 恢复、跨 slot 恢复、丢回复、缺失 chosen 标记、bootstrap 部分失败、容量耗尽和非法确认位图 |
+| Manifest 与日志 | `tests/fha/fha_manifest.cpp`、`tests/fha/fha_manifest_faults.cpp` | 日志滚动、checkpoint 发布、接管复制与 Activation/Ready、旧主隔离、隐藏少数派尾部、读错误以及各持久化阶段中断 |
+| KV FSM | `tests/fha/fha_fsm.cpp` | Set/Batch Set 混用、二进制数据、连续 LSN、重复 apply、批次重复 key/容量边界、逐分配点失败时的原子性、快照恢复、排他游标扫描及线程归属 |
+| 复制 KV API | `tests/kv/replicated_kv.cpp` | Put/Delete/有序 WriteBatch、缺失与空值区分、强读屏障与 Local 读、分页、快照接管、旧主隔离、丢持久化确认后的整批恢复、容量与 owner 线程保护 |
+| FHA Instance 与 FSM | `tests/fha/fha_shard.cpp`、`tests/fha/fha_fsm_shard.cpp`、`tests/fha/fha_shard_faults.cpp` | 日志多数派成功后才 apply；apply/restore 失败隔离；follower 不回退、不重复执行；未激活时不应用；不同 quorum 间接管 |
+| 参考模型 | `tests/fha/fha_model.cpp` | 三个固定种子、360 步混合操作，使用真实 FileReplica，并逐步对照独立 KV 和 LSN 模型 |
+| 选主计时 | `tests/fha/fha_lease.cpp` | 启动等待、精确超时边界、重复/倒退进度、日志滚动、729 组进度顺序、截止时间和时长溢出 |
+| 配置 | `tests/shard/fha_control.cpp` | 默认值、合法边界、端点和桶映射、40 组非法配置、异常文件 |
+| bRPC | `tests/fha/fha_storage_rpc.cpp`、`tests/shard/fha_control_rpc.cpp` | 响应协议校验、错误码、二进制 KV、shard 隔离、follower apply、快照接管、旧模式及失去多数派 |
+| Blob 预规划与模式保护 | `tests/common/fmaster_blob_planner.cpp` | 零/多 Chunk 预规划不消耗旧序号、失败不修改结果和目录、健康/repair 检查、Space/PG/ID 校验、FSPACE05 重启保护、持久化失败和旧目录迁移边界 |
+| 业务 Shard → KV → FHA | `tests/fmeta/fmaster_blob_catalog.cpp` | Blob/准确 ID/游标原子提交、请求去重、分页、PG 扩展后批次重试、快照接管、强读与陈旧读、跨 shard 唯一序号及布局/Space 不一致拒绝 |
+| 进程级故障 | `tests/integration/fha_onebox.py`、`tests/integration/fha_lease_onebox.py`、`tests/integration/fha_fsm_onebox.py` | 五个 FServer、两个 FMaster，SIGKILL/SIGSTOP/SIGCONT、真实 RPC 超时、旧主恢复、全进程重启 |
+| Blob 进程级集群 | `tests/integration/fmaster_blob_fha_onebox.py` | 五个 FServer、两个 FMaster、两个 shard，真实 Blob 分配/查询/分页/去重、主进程退出后接管、checkpoint 和全进程重启、3/5 与 2/5 行为 |
+| Blob 自动接管 | `tests/integration/fmaster_blob_failover_onebox.py` | 五个 FServer、两个 FMaster；逐字段核对 Blob 和完整 ID 清单，最后一次分配确认后立即 SIGKILL，自动接管后查询、重试和续分配，旧主追尾恢复及第二次切换；按副本核对实际 Chunk 内容 |
 
 Paxos 分别在有/无 chosen 标记时遍历全部 `10 × 10` 种三副本 quorum 交集；Shard 再遍历 `10 × 10` 种三副本接管组合。只有两个可用副本时，测试要求拒绝提交，且 leader 不得提前 apply。
 

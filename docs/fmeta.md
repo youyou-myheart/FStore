@@ -34,15 +34,15 @@ FMeta 的主备进程与五个存储投票节点是两种角色。例如两个 F
 
 | 层 | 类型 / 文件 | 职责和接口 |
 |---|---|---|
-| Shard | `meta::Shard` / `fmeta_shard.hpp` | `create_blob`、`allocate_blobs`（旧布局）、`allocate_chunks`、`get_blob`、`list_blob_chunks`、`locate_chunk`；以及用户 `put_kv/delete_kv/write_kv/get_kv/scan_kv`，全部通过 KV 层读写 |
-| KV | `kv::DB` / `replicated_kv.hpp` | `Put/Delete/Write/Get/Scan/ReadBarrier/Checkpoint/GetState`；编码 KV 操作，封装强读/本地读 |
-| FHA | `fha::Instance` / `fha_instance.hpp` | 选主、续租、退主、propose、追日志、恢复；协调日志多数派持久化与 FSM apply |
-| LOG | `ShardJournal` / `fha_manifest.hpp` | 有边界的日志记录、Manifest、checkpoint 引用和持久化 |
-| FSM | `Fsm/KvFsm` / `fha_fsm.hpp` | apply、内存查询、snapshot、restore；不负责选主或网络复制 |
+| Shard | `meta::Shard` / `src/fmeta/fmeta_shard.hpp` | `create_blob`、`allocate_blobs`（旧布局）、`allocate_chunks`、`get_blob`、`list_blob_chunks`、`locate_chunk`；以及用户 `put_kv/delete_kv/write_kv/get_kv/scan_kv`，全部通过 KV 层读写 |
+| KV | `kv::DB` / `src/kv/replicated_kv.hpp` | `Put/Delete/Write/Get/Scan/ReadBarrier/Checkpoint/GetState`；编码 KV 操作，封装强读/本地读 |
+| FHA | `fha::Instance` / `src/fha/fha_instance.hpp` | 选主、续租、退主、propose、追日志、恢复；协调日志多数派持久化与 FSM apply |
+| LOG | `ShardJournal` / `src/fha/fha_manifest.hpp` | 有边界的日志记录、Manifest、checkpoint 引用和持久化 |
+| FSM | `Fsm/KvFsm` / `src/fha/fha_fsm.hpp` | apply、内存查询、snapshot、restore；不负责选主或网络复制 |
 
 写路径是 `Shard → KV 编码 → FHA → LOG 多数派持久化 → FSM apply → 返回`。FHA 调度日志和 FSM，不把选主、propose 这些接口暴露为业务 Shard 接口。正常读通过 KV 的读屏障后读取 FHA 所管理的已应用 FSM，显式 Local 才允许陈旧读。Shard 额外读取只读的拓扑投影规划副本位置，不能修改集群配置。
 
-`ShardService`（`shard_service.hpp`）是位于这些层之上的 RPC/线程组装层，负责路由、生命周期和维护调度；每个固定 OS worker 依次创建 `FHA Instance → KV DB → 业务 Shard`，反序销毁。FHA 核心库不依赖 FMaster/FMeta 业务模块。旧 `fha::Shard`、`master::BlobCatalog`、`fha::ControlService` 仅作为源代码兼容别名保留，新实现使用上述名称。RPC 名称、shard_id、日志/备份格式和已有 KV key 不变；C++ 库需重新编译。
+`ShardService`（`src/shard/shard_service.hpp`）是位于这些层之上的 RPC/线程组装层，负责路由、生命周期和维护调度；每个固定 OS worker 依次创建 `FHA Instance → KV DB → 业务 Shard`，反序销毁。FHA 核心库不依赖 FMaster/FMeta 业务模块。旧 `fha::Shard`、`master::BlobCatalog`、`fha::ControlService` 仅作为源代码兼容别名保留，新实现使用上述名称。RPC 名称、shard_id、日志/备份格式和已有 KV key 不变；C++ 库需重新编译。
 
 ## 启动配置
 
@@ -141,7 +141,7 @@ FMeta 无需单独的 FHA 配置文件，启动参数只有本机身份、监听
 默认强读需相应 shard 的 leader，`--stale` 允许 follower 结果。分离模式的 FMaster 拒绝 Blob/Chunk 目录 RPC 和通用 KV Propose；FMeta 不注册集群资源修改 RPC。FMeta 的每组 KV 保存 Blob 目录，不写 `fmaster/configuration`。仅协议消息类型和部分内部实现为兼容旧模式复用 `fmaster` 命名。
 
 ```cpp
-#include "space_client.hpp"
+#include "sdk/space_client.hpp"
 chunkstore::SpaceClient client("127.0.0.1:8090", "127.0.0.1:8091", "logs");
 auto blob = client.create_blob(2, "upload-001", 1);
 auto& chunk = blob.chunks.front();
@@ -179,7 +179,7 @@ FMeta 的 `configuration.pb` 只是接收投影的备份。重启、空目录重
 
 ## Shard 自动调度
 
-FMaster 采用“观测 → 调度策略 → 持久化 Operator → 执行/确认”的结构。`shard_scheduler_policy.cpp` 是不执行 IO 的确定性策略，按优先级注册三个可独立开关的调度器；`fmaster_shard_scheduler.cpp` 在 FConfigSync owner 完成一轮观测后执行决策。
+FMaster 采用“观测 → 调度策略 → 持久化 Operator → 执行/确认”的结构。`src/fmaster/shard_scheduler_policy.cpp` 是不执行 IO 的确定性策略，按优先级注册三个可独立开关的调度器；`src/fmaster/fmaster_shard_scheduler.cpp` 在 FConfigSync owner 完成一轮观测后执行决策。
 
 | 调度器 | 决策 |
 |---|---|
@@ -237,7 +237,7 @@ FMaster 在修改前使用拓扑 revision CAS 和 FHA quorum barrier，任务、
 ctest --test-dir build -R '^(fconfig_delta|fmeta_)' --output-on-failure
 # 保留进程日志和数据目录以便检查（目录必须尚不存在）
 FSTORE_SPLIT_ARTIFACT_DIR=/tmp/fstore-split-run \
-  python3 -B tests/fmeta_onebox.py build
+  python3 -B tests/integration/fmeta_onebox.py build
 ```
 
 `fmeta_configuration` 覆盖布局校验、CAS、承载增删、旧快照/冲突版本/错误集群、配置超时、地址撤销和备份重启。`fmeta_onebox` 启动 2 个 FMaster、2 个 FMeta、5 个 FServer、2 个元数据 shard，覆盖双 shard 主备一致、真实 SDK 三副本写/同步/读/freeze、配置推送、禁用与承载调整、两个角色分别自动故障切换、空目录恢复以及配置过期停止后台 FHA 写入。

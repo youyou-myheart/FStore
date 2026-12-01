@@ -1,0 +1,6 @@
+add_library(shard_scheduler_policy STATIC shard_scheduler_policy.cpp)
+target_link_libraries(shard_scheduler_policy PUBLIC topology_configuration)
+add_library(fconfig_sync STATIC fconfig_sync.cpp fmaster_shard_scheduler.cpp)
+target_link_libraries(fconfig_sync PUBLIC fconfig_delta shard_service fmaster_store shard_scheduler_policy)
+add_executable(fmaster fmaster_server.cpp fmaster_monitor.cpp fmaster_recovery.cpp)
+target_link_libraries(fmaster PRIVATE fmaster_store chunk_rpc shard_service fconfig_sync)

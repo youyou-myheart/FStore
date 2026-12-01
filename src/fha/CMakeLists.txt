@@ -1,0 +1,6 @@
+add_library(fha_storage STATIC fha_storage.cpp)
+target_link_libraries(fha_storage PUBLIC fstore_common Threads::Threads)
+add_library(fha_storage_rpc STATIC fha_storage_rpc.cpp)
+target_link_libraries(fha_storage_rpc PUBLIC fha_storage fha_storage_proto)
+add_library(fha STATIC fha_paxos.cpp fha_manifest.cpp fha_instance.cpp fha_fsm.cpp)
+target_link_libraries(fha PUBLIC fha_storage)

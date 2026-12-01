@@ -2,6 +2,28 @@
 
 Linux C++20 存储服务，包含 FMaster 集群资源管理、FMeta 分片 Blob/Chunk 目录和 FServer Chunk 服务，使用 Apache bRPC 的二进制 `baidu_std` 协议。每个 Chunk 对应一个普通文件，文件中存放原始字节，`.open` 和 `.frozen` 后缀表示可写/只读；只读文件通过扩展属性区分用户 Freeze 与后台 Seal。数据目录由服务进程独占。
 
+## 代码目录
+
+```text
+src/
+  fmaster/   集群管理、探测、配置推送、PG 修复与 Shard 调度
+  fmeta/     Blob/KV 业务 Shard、配置接收与 FMeta 服务
+  fserver/   Chunk 存储、文件状态、复制、回收、限流与心跳
+  common/    公共类型、队列、路由、协议辅助、拓扑和配置编解码
+  fha/       Paxos、Manifest、日志、FSM、租约及元数据存储适配
+  kv/        FHA 上层的复制 KV 接口
+  shard/     FMaster/FMeta 共用的 RPC 与 owner 线程组装
+  sdk/       Chunk、FMaster、FMeta、Space 和分布式 KV 客户端
+  cli/       命令行程序
+proto/       共享 protobuf 协议
+tests/       按模块划分的 C++ 测试、integration 脚本和 support 夹具
+benchmarks/  性能基准
+tools/       测试入口、onebox 运维工具
+docs/        设计和使用文档
+```
+
+各模块有独立 `CMakeLists.txt`，顶层只组织构建。可执行文件继续输出到 `build/`，现有启动和 onebox 命令保持不变。公共边界、头文件用法与构建目标见 [代码结构](docs/code_structure.md)。
+
 ## 编译与启动
 
 需要 C++20 编译器、CMake 3.20+、pkg-config、Protobuf（包括 `protoc`）和已安装的 Apache bRPC 共享库。若 bRPC 安装在自定义目录，将其 `brpc.pc` 所在目录加入 `PKG_CONFIG_PATH`，并让动态链接器能找到 bRPC 及其依赖库。
@@ -122,7 +144,7 @@ FMaster 默认每 2 秒探测一次，单次 RPC 超时 1 秒，10 秒未成功�
 
 ## FHA 分片一致性基础模块
 
-FMaster 通过 `replicated_kv.hpp` 的 `kv::DB` 调用 `Put/Get/Delete/Write/Scan/Checkpoint`，由该层封装 FHA。`WriteBatch` 支持原子 Put/Delete 和同 key 最后操作生效；写入取得 3/5 持久化确认并 apply 后返回 LSN。默认 Get/Scan 建立强读屏障，显式 `Local` 才允许备节点陈旧读。DB 和批次在 shard 固定 owner 线程创建、使用和释放；接口用法、错误和格式兼容边界见 [复制 KV 说明](docs/fha.md#复制-kv-接口)。
+FMaster 通过 `src/kv/replicated_kv.hpp` 的 `kv::DB` 调用 `Put/Get/Delete/Write/Scan/Checkpoint`，由该层封装 FHA。`WriteBatch` 支持原子 Put/Delete 和同 key 最后操作生效；写入取得 3/5 持久化确认并 apply 后返回 LSN。默认 Get/Scan 建立强读屏障，显式 `Local` 才允许备节点陈旧读。DB 和批次在 shard 固定 owner 线程创建、使用和释放；接口用法、错误和格式兼容边界见 [复制 KV 说明](docs/fha.md#复制-kv-接口)。
 
 FHA 通过独立 meta space 的五副本 PaxosChunk 选定 Manifest ID，Manifest 可追加引用日志和 checkpoint。分离模式由 FMeta 从 FConfigSync 接收 Blob 分桶和 shard 配置；legacy FMaster 用 `--fha-config=PATH` 启用相同目录能力：leader 的 `Propose` 先取得日志 3/5 持久化确认，再 apply 到 FSM 后回复；follower 只读追尾日志并顺序 apply。`CreateBlob`、`AllocateBlobs`、`AllocateChunks` 已通过原子 Batch Set 保存序号游标、Blob 元数据和准确 Chunk ID，支持 follower 追尾、checkpoint、重启与主备切换恢复。
 
@@ -200,10 +222,10 @@ printf 'hello' | ./build/chunk_cli "$server" append "$id" 0 1000 -
 
 追加也接受文件路径。命令行 `append` 输出偏移和长度，`read` 将原始字节写到标准输出。失败时错误写到标准错误，退出码为非零。
 
-应用通过 CMake 链接 `chunk_client`，包含 `chunk_client.hpp`。同一个客户端实例可以跨线程复用，默认连接超时 1 秒、调用超时 5 秒，两者可用 `ClientOptions` 配置。
+应用通过 CMake 链接 `chunk_client`，包含 `src/sdk/chunk_client.hpp`。同一个客户端实例可以跨线程复用，默认连接超时 1 秒、调用超时 5 秒，两者可用 `ClientOptions` 配置。
 
 ```cpp
-#include "chunk_client.hpp"
+#include "sdk/chunk_client.hpp"
 
 chunkstore::ChunkClient client("127.0.0.1:8080");
 const std::string id = "0123456789abcdef0123456789abcdef";
@@ -226,7 +248,7 @@ printf 'hello' | ./build/chunk_cli "$replicas" append "$id" 0 1000 -
 ./build/chunk_cli 10.0.0.2:8080 read "$id" 0 5
 ```
 
-C++ 应用包含 `chunk_client.hpp`，链接 `chunk_client`。
+C++ 应用包含 `src/sdk/chunk_client.hpp`，链接 `chunk_client`。
 
 ```cpp
 chunkstore::ReplicatedChunkClient client({"10.0.0.1:8080", "10.0.0.2:8080", "10.0.0.3:8080"});
@@ -254,7 +276,7 @@ const auto replicas = client.read_replicas(id, offset, length);
 // replicas[i].endpoint、data、state、frozen、error 对应第 i 个配置副本。
 ```
 
-运行 `python3 tests/replicated_client.py build` 可验证三个独立 server 的并发写入、节点掉线与恢复、重复提交、冲突检测、条件封存、任意副本冻结读取、多数派数据比较、慢副本取消及逐副本数据与错误返回。
+运行 `python3 tests/integration/replicated_client.py build` 可验证三个独立 server 的并发写入、节点掉线与恢复、重复提交、冲突检测、条件封存、任意副本冻结读取、多数派数据比较、慢副本取消及逐副本数据与错误返回。
 
 ## 协议语义
 
@@ -270,7 +292,7 @@ const auto replicas = client.read_replicas(id, offset, length);
 | `DeleteChunk` | Chunk ID | 本次删除的 Unix 纳秒时间戳，用于恢复 |
 | `RestoreChunk` | Chunk ID、删除时间戳 | 恢复后的 Open、Frozen 或 Sealed 状态 |
 
-协议定义见 `chunk.proto`。Chunk ID 为 120 位（`seq_id:48 | space_id:8 | index:64`），使用 30 位小写十六进制字符串。仅 index 的固定哈希决定全局 PG，同一 Blob 共用序号；底层接口兼容已有的 24/32 位十六进制 ID。单次追加、读取各限 8 MiB。小记录可以用 `butil::IOBuf` 拼成一个请求。默认追加在同步成功后才返回；`--append-sync=none` 在写入内核页缓存后返回，见启动参数说明。客户端用 `RpcError` 表示 RPC 调用失败，用 `RemoteChunkError` 表示服务端业务错误。
+协议定义见 `proto/chunk.proto`。Chunk ID 为 120 位（`seq_id:48 | space_id:8 | index:64`），使用 30 位小写十六进制字符串。仅 index 的固定哈希决定全局 PG，同一 Blob 共用序号；底层接口兼容已有的 24/32 位十六进制 ID。单次追加、读取各限 8 MiB。小记录可以用 `butil::IOBuf` 拼成一个请求。默认追加在同步成功后才返回；`--append-sync=none` 在写入内核页缓存后返回，见启动参数说明。客户端用 `RpcError` 表示 RPC 调用失败，用 `RemoteChunkError` 表示服务端业务错误。
 
 容量必须为正数，创建后固定。容量保存在 Chunk 文件的 Linux 扩展属性中，存储文件系统必须支持 `user.*` 扩展属性。文件长度随写入增长。恰好写满时追加成功，超过剩余容量的请求整批返回 `CHUNK_FULL`。同 ID 使用不同容量创建会返回 `CAPACITY_MISMATCH`。
 
@@ -391,7 +413,7 @@ B 验证每块的顺序、长度和 CRC32C，在分片目录所在文件系统�
 
 每个节点的每个复制优先级可同时发送一个 Chunk、接收一个 Chunk。每级发送队列最多额外等待四个修复任务。同一目标 Chunk 的不同接收会话互斥。在块传输中断时，A 尝试通知 B 放弃临时文件，B 也会在空闲 60 秒后清理。再次请求会从偏移 0 重传。如果最后的响应丢失，B 可能已经发布完整副本。命令行和发送端均通过 `baidu_std` 传输。
 
-运行 `python3 tests/repair.py build` 可验证两个独立节点之间的多块复制、重复调用、已损坏副本替换、活动副本冲突和重启恢复。
+运行 `python3 tests/integration/repair.py build` 可验证两个独立节点之间的多块复制、重复调用、已损坏副本替换、活动副本冲突和重启恢复。
 
 ## 删除与回收站
 

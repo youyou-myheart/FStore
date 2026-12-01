@@ -1,0 +1,4 @@
+add_executable(chunk_bench EXCLUDE_FROM_ALL chunk_bench.cpp)
+target_link_libraries(chunk_bench PRIVATE chunk_client)
+add_executable(space_bench EXCLUDE_FROM_ALL space_bench.cpp)
+target_link_libraries(space_bench PRIVATE space_client)

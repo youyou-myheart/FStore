@@ -152,7 +152,7 @@ FHA 的 `LocateChunk` 要求完整 ID 已登记在对应 Blob 清单中，再根
 ## C++ SDK
 
 ```cpp
-#include "space_client.hpp"
+#include "sdk/space_client.hpp"
 
 chunkstore::SpaceClient client("127.0.0.1:8090", "logs");
 auto blob = client.create_blob(2, "upload-001", 1); // FHA：指定 shard 1 和稳定重试 ID。

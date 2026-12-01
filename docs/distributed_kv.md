@@ -40,10 +40,10 @@ FServer、盘、FMeta 和 FMaster 自身 FHA 的配置及启动参数见 [FMeta 
 
 ## SDK 与 bRPC 接口
 
-`fmeta_distributed_client.hpp` 提供 Space 级 SDK，自动从 FMaster 查询配置并缓存路由、复用 bRPC channel。正常缓存命中的访问直接发给 FMeta。
+`src/sdk/fmeta_distributed_client.hpp` 提供 Space 级 SDK，自动从 FMaster 查询配置并缓存路由、复用 bRPC channel。正常缓存命中的访问直接发给 FMeta。
 
 ```cpp
-#include "fmeta_distributed_client.hpp"
+#include "sdk/fmeta_distributed_client.hpp"
 chunkstore::meta::DistributedClient db("127.0.0.1:8090", "logs");
 db.Put("user/42", "Alice", "put-42");
 auto value = db.Get("user/42");        // optional<string>；缺失与空 value 不同
@@ -93,7 +93,7 @@ CLI 的 `get` 输出原始 value，缺失退出码为 2；二进制 key/value �
 ctest --test-dir build -R '^named_space_' --output-on-failure
 # 保留现场，目录必须尚不存在：
 FSTORE_NAMED_ARTIFACT_DIR=/tmp/fstore-named-run \
-  python3 -B tests/named_space_onebox.py build
+  python3 -B tests/integration/named_space_onebox.py build
 ```
 
 `named_space_kv` 单测覆盖资源原子分配、丢回复重试、均衡放置、路由、二进制 KV、去重、跨 Shard 拒绝、分页、备节点追尾、切主、checkpoint 恢复和 quorum 不足不提前 apply。

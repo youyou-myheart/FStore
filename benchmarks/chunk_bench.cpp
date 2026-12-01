@@ -1,6 +1,6 @@
 // Run against disposable server data directories. Each run creates fresh chunks.
-#include "chunk_client.hpp"
-#include "chunk_rpc_limits.hpp"
+#include "sdk/chunk_client.hpp"
+#include "common/rpc/chunk_rpc_limits.hpp"
 
 #include <algorithm>
 #include <barrier>

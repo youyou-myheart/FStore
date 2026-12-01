@@ -32,7 +32,7 @@ ctest --test-dir build -L e2e --output-on-failure
 
 ```sh
 ctest --test-dir build -R '^fmaster' --output-on-failure
-python3 -B tests/fmaster.py build
+python3 -B tests/integration/fmaster.py build
 ```
 
 `fmaster_store` 验证配置原子更新、版本冲突、持久化恢复和心跳报告校验。`fmaster` 集成测试启动真实进程，验证启动配置导入、命令修改、目录独占、SIGKILL 后重启、损坏快照拒绝加载和节点重新发现。

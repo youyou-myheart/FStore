@@ -38,7 +38,7 @@ PaxosRoot 使用递增轮次和带随机启动身份的 proposer 构成 ballot�
 
 ## 复制 KV 接口
 
-业务通过 `replicated_kv.hpp` 中的 `chunkstore::kv::DB` 访问复制 KV。一个业务 Shard 下接一个 DB，DB 下接一个 FHA 实例；`meta::Shard` 接收 `kv::DB&`，用 `Get/Scan/WriteBatch/Write` 操作目录，不构造 FHA command 或直接调用 `Instance::propose()`。FMaster 拓扑模块也使用 KV，其下有独立的 FHA 实例。
+业务通过 `src/kv/replicated_kv.hpp` 中的 `chunkstore::kv::DB` 访问复制 KV。一个业务 Shard 下接一个 DB，DB 下接一个 FHA 实例；`meta::Shard` 接收 `kv::DB&`，用 `Get/Scan/WriteBatch/Write` 操作目录，不构造 FHA command 或直接调用 `Instance::propose()`。FMaster 拓扑模块也使用 KV，其下有独立的 FHA 实例。
 
 ```text
 业务 Shard（meta::Shard）
@@ -131,7 +131,7 @@ follower 定时读取已选定 Manifest 及其日志，只应用多数派确认�
 
 `Snapshot(shard)` 只允许 leader 调用，从当前 FSM 生成快照，先将其精确 `last_applied` 作为 CheckpointBarrier 写入日志，再写入 CheckpointChunk 并发布 Manifest 引用。快照不增加业务 LSN。重启和选主先恢复 checkpoint、重放后续日志，完成 FSM 恢复后才允许 leader 提交。
 
-C++ 接口在 `fha_fsm.hpp` 与 `fha_instance.hpp`：
+C++ 接口在 `src/fha/fha_fsm.hpp` 与 `src/fha/fha_instance.hpp`：
 
 ```cpp
 // 在 shard 的固定 OS 工作线程上创建并使用。
