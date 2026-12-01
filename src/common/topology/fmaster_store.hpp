@@ -9,9 +9,11 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace chunkstore::master {
 namespace wire = ::fstore::master::v1;
+enum class PGSelection { Cursor, Balanced };
 
 class Error : public std::runtime_error {
 public:
@@ -57,6 +59,9 @@ public:
     std::uint64_t set_metadata_layout(const wire::SetMetadataLayoutRequest&);
     void validate_config(const wire::ValidateConfigRequest& request, wire::ValidateConfigResponse& response) const;
     wire::Space space_metadata(const std::string& name) const;
+    wire::Pool pool_metadata(const std::string& name) const;
+    void create_pool(const wire::CreatePoolRequest&, wire::PoolResponse&);
+    void list_pools(const wire::ListPoolsRequest&, wire::ListPoolsResponse&) const;
     std::uint64_t complete_shard_provisioning(std::uint32_t id, std::uint64_t expected_revision);
     void create_space(const wire::CreateSpaceRequest&, wire::SpaceResponse&);
     void bind_pgs(const wire::BindPGsRequest&, wire::SpaceResponse&);
@@ -70,11 +75,12 @@ public:
     void locate_chunk(const wire::LocateChunkRequest&, wire::LocateChunkResponse&) const;
     // FHA owns sequence allocation and persisted Blob/Chunk membership. These
     // methods only validate current local Space/PG configuration and plan routes;
-    // they never reserve a sequence, update cursors, or persist metadata.
+    // they never reserve a sequence or persist metadata. Balanced selection
+    // advances only a transient, per-Space picker; FHA records the chosen IDs.
     void plan_blob(const std::string& space, std::uint64_t seq_id, std::uint32_t chunk_count,
-                   wire::CreateBlobResponse&) const;
+                   wire::CreateBlobResponse&, PGSelection = PGSelection::Cursor) const;
     void plan_blob_chunks(const wire::AllocateChunksRequest&, std::uint32_t expected_space_id,
-                          wire::AllocateChunksResponse&) const;
+                          wire::AllocateChunksResponse&, PGSelection = PGSelection::Cursor) const;
     // Caller must first prove this Chunk belongs to the persisted FHA Blob.
     void locate_allocated_chunk(const wire::LocateChunkRequest&, std::uint32_t expected_space_id,
                                 wire::LocateChunkResponse&) const;
@@ -90,6 +96,9 @@ public:
     wire::ConfigurationSnapshot configuration_snapshot() const;
     // Avoid copying a large catalog on unchanged FConfigSync refresh rounds.
     std::optional<wire::ConfigurationSnapshot> configuration_update(std::uint64_t known_revision) const;
+    // Pure bootstrap/upgrade transform. Caller commits the result through FHA
+    // before publishing it; voters must be the fixed FMaster storage membership.
+    static bool ensure_metaspace(wire::ConfigurationSnapshot&, const std::vector<std::string>& voters);
     void apply_configuration(const wire::ConfigurationSnapshot& snapshot);
     bool configuration_writable() const;
     void list_recoveries(const wire::ListRecoveriesRequest&, wire::ListRecoveriesResponse&) const;

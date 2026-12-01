@@ -96,6 +96,7 @@ void Runtime::push(const wire::PushConfigurationRequest& request, wire::MetaStat
             for (const auto& shard : topology.metadata().shards()) {
                 auto* target = config.add_shards(); target->set_id(shard.id()); target->set_root_chunk_id(shard.root_chunk_id());
                 if (shard.has_space_id()) target->set_space_id(shard.space_id());
+                if (shard.has_pool_id()) target->set_pool_id(shard.pool_id());
                 target->set_provisioning(shard.provisioning());
                 for (const auto& range : shard.buckets()) { auto* b = target->add_buckets(); b->set_begin(range.begin()); b->set_end(range.end()); }
                 if (enabled && std::find(shard.fmeta_ids().begin(), shard.fmeta_ids().end(), node_) != shard.fmeta_ids().end()) assigned.push_back(shard.id());

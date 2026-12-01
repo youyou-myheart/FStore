@@ -104,7 +104,16 @@ void concurrent_first_close() {
     }
     check(store.inventory().page(37, "", 100).open_count == 0, "concurrent close corrupted open count");
 }
+void user_api_rejects_system_space() {
+    Directory root; ChunkStore store(root.path);
+    const auto system = ChunkId{1, 255, unhash_chunk_index(9999800)}.str();
+    unit::expect<std::invalid_argument>([&] { store.create_chunk(system, 4096); });
+    unit::expect<std::invalid_argument>([&] { store.append(system, "user payload"); });
+    unit::expect<std::invalid_argument>([&] { store.read_chunk(system, 0, 1); });
+    check(!fs::exists(root.path / system.substr(0, 2) / (system + ".open")), "system user Chunk was created");
 }
-int main() { return unit::run({{"close causes survive restart and restore", close_causes_and_restart},
+
+}
+int main() { return unit::run({{"user API rejects metaspace", user_api_rejects_system_space}, {"close causes survive restart and restore", close_causes_and_restart},
     {"repair replaces data and cause together", repair_replaces_reason_atomically},
     {"legacy and pre-rename attributes", legacy_and_pre_rename_metadata}, {"concurrent first close wins", concurrent_first_close}}); }

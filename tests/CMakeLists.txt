@@ -1,4 +1,11 @@
 include_directories("${CMAKE_CURRENT_SOURCE_DIR}")
+add_executable(fpicker_test common/fpicker.cpp)
+target_link_libraries(fpicker_test PRIVATE fstore_common Threads::Threads)
+add_test(NAME fpicker COMMAND fpicker_test)
+add_executable(fpicker_planner_test common/fpicker_planner.cpp)
+target_link_libraries(fpicker_planner_test PRIVATE fmaster_store)
+add_test(NAME fpicker_planner COMMAND fpicker_planner_test)
+set_tests_properties(fpicker fpicker_planner PROPERTIES LABELS "unit" TIMEOUT 30)
 
 add_executable(named_space_kv_test fmeta/named_space_kv.cpp)
 target_link_libraries(named_space_kv_test PRIVATE fmeta_shard fha)

@@ -26,7 +26,8 @@ public:
           std::uint32_t bucket_count,
           std::vector<std::pair<std::uint32_t, std::uint32_t>> owned_ranges,
           std::string layout_identity, std::uint32_t routing_version = 0,
-          std::optional<std::uint32_t> space_id = std::nullopt);
+          std::optional<std::uint32_t> space_id = std::nullopt,
+          std::optional<std::uint64_t> pool_id = std::nullopt);
     ~Shard();
     void create_blob(const data::CreateBlobRequest&, data::CreateBlobResponse&);
     void allocate_blobs(const data::AllocateBlobsRequest&, data::AllocateBlobsResponse&);

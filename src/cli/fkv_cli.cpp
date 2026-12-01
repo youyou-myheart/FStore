@@ -16,7 +16,7 @@ void json(const google::protobuf::Message& value) {
 }
 int main(int argc, char** argv) {
     try {
-        if (argc < 4) throw std::invalid_argument("master, space and command required");
+        if (argc < 4) throw std::invalid_argument("master, pool and command required");
         chunkstore::meta::DistributedClient client(argv[1], argv[2]); const std::string_view command = argv[3];
         if (command == "put" && (argc == 6 || argc == 7)) std::cout << client.Put(argv[4], argv[5], argc == 7 ? argv[6] : "") << '\n';
         else if (command == "delete" && (argc == 5 || argc == 6)) std::cout << client.Delete(argv[4], argc == 6 ? argv[5] : "") << '\n';
@@ -31,7 +31,7 @@ int main(int argc, char** argv) {
         else if (command == "blob-get" && argc == 5) json(client.get_blob(std::string_view(argv[4])));
         else throw std::invalid_argument("invalid command or arguments");
     } catch (const std::exception& e) {
-        std::cerr << e.what() << "\nusage: fkv_cli MASTER SPACE put KEY VALUE [REQUEST_ID] | get KEY | delete KEY [REQUEST_ID] | scan SHARD [PREFIX [AFTER]] | route KEY | shards | blob-create NAME [COUNT [REQUEST_ID]] | blob-get NAME\n";
+        std::cerr << e.what() << "\nusage: fkv_cli MASTER POOL put KEY VALUE [REQUEST_ID] | get KEY | delete KEY [REQUEST_ID] | scan SHARD [PREFIX [AFTER]] | route KEY | shards | blob-create NAME [COUNT [REQUEST_ID]] | blob-get NAME\n";
         return 1;
     }
 }

@@ -43,7 +43,7 @@ FMaster 主动调用每台 FServer 的状态接口。集成测试同时运行两
 
 `fmaster_probe_test` 由 Python 集成测试调用，直接检查真实 FServer 的 bRPC 状态接口，包括错误身份、重复盘 ID、重复路径、相对路径和空盘列表。
 
-`chunk_id` 验证 120 位 ID（48 位 Blob 序号、8 位 Space、64 位索引）、固定 index 哈希和逆函数。`fmaster_spaces` 验证全局 1,000 万 PG 的紧凑存储、默认绑定 200 PG、独占与非连续绑定、运维解绑、256 Space 上限、48 位序号与 64 位游标边界。`space_integration` 运行真实多节点集群，验证管理命令、SDK 路由读写、大小限制、修复/恢复及 SIGKILL 后重启。回收站测试覆盖新旧长度 ID 的过期清理。
+`chunk_id` 验证 120 位 ID（48 位 Blob 序号、8 位 Space、64 位索引）、固定 index 哈希和逆函数。`fmaster_spaces` 验证全局 1,000 万 PG 的紧凑存储、默认绑定 200 PG、独占与非连续绑定、运维解绑、255 个用户 Space 上限、48 位序号与 64 位游标边界。`space_integration` 运行真实多节点集群，验证管理命令、SDK 路由读写、大小限制、修复/恢复及 SIGKILL 后重启。回收站测试覆盖新旧长度 ID 的过期清理。
 
 ## 存储与多副本
 
@@ -77,7 +77,7 @@ ctest --test-dir build -R 'chunk_repair|chunk_trash|traffic_integration' --outpu
 onebox 工具在指定目录中管理本机 FMaster 和多台 FServer，并保存各进程的数据、日志及清单。启动后可以用同一目录执行检查、查看状态或停止服务。
 
 ```sh
-python3 tools/onebox.py up --root /tmp/fstore-onebox-demo --build-dir build --servers 3 --disks-per-server 2
+python3 tools/onebox.py up --root /tmp/fstore-onebox-demo --build-dir build --servers 5 --disks-per-server 2
 python3 tools/onebox.py status --root /tmp/fstore-onebox-demo
 python3 tools/onebox.py check --root /tmp/fstore-onebox-demo
 python3 tools/onebox.py down --root /tmp/fstore-onebox-demo
@@ -106,3 +106,37 @@ ctest --test-dir build -R '^(fmaster_placement|fmaster_batch|replica_client_pool
 ```
 
 四组包含 24 个具名场景，失败时输出场景名与断言原因。缓存测试使用可控构造工厂和 barrier/promise 协调并发，不依靠 sleep 制造竞态；真实 bRPC、进程恢复与数据 I/O 仍由原集成测试覆盖。新 UT 发现并固定了 SDK 接受同批混合 Space ID/规格的缺口，SDK 在整批校验通过后才填充缓存和建立句柄。
+
+`named_space_kv` 验证 Space 只绑定 PG、Pool 原子分配 Shard、多个 Pool 共用 Space 时的 Blob/KV/去重隔离、旧 v2 Space 元数据可读以及失败/丢回复重试。`named_space_onebox` 验证 Pool 自动启动、缓存 SDK、FMeta/FMaster 切主、系统 metaspace 自动建立和 FHA 按 PG 保存、FServer 重启恢复。
+
+`fmaster_configuration` 还覆盖 metaspace 初始化幂等、用户接口隔离、错误投票配置/占用冲突拒绝、备节点恢复及普通修复不调度系统 PG；`fha_storage` 覆盖旧文件迁入 PG、混合布局重启、错误 PG/重复文件拒绝和不完整尾记录恢复；`fha_storage_rpc` 校验 metaspace PG 参数；`chunk_closure` 验证普通 Chunk 接口拒绝系统 Space ID。默认 onebox 部署测试使用 5 个 FServer、2 个 FMeta、1 个 FMaster，自动初始化系统空间。
+
+## 普通 Pool 的实际数据写入
+
+`pool_bench` 通过 `meta::DistributedClient` 创建 Blob、续分配 Chunk，再用返回的 PG 副本地址调用 `ReplicatedChunkClient` 创建文件和追加数据。写入要求全部三个副本确认，计时不包含逐副本读回校验。`space_bench` 只测分配路由，不能替代这项数据 I/O 测量。
+
+```sh
+cmake --build build --target pool_bench -j
+python3 -B benchmarks/pool_onebox.py --build-dir build --output /tmp/pool-results
+# 只验证 Space、Pool、PG、三副本内容和容量边界，不进行大数据量测速：
+python3 -B benchmarks/pool_onebox.py --build-dir build --output /tmp/pool-check --verify-only
+```
+
+输出目录必须不存在。默认先检查 Space 0、非零 Space，以及两个 Pool 共用 Space；随后分别测 `append-sync=always/none`、并发 1/8，每种组合三轮。每轮 8 个 Blob、16 个 64 MiB Chunk、每次追加 128 KiB，共 1 GiB 逻辑数据和 3 GiB 副本数据。无后台复制或回收负载，FServer 保持默认每秒 256 MiB 限流与 sleep 工作模式。
+
+每轮单独记录元数据分配、文件创建、追加、SyncChunk 四阶段，并在计时之外完整读回每个副本，检查 Chunk ID 的 Space/PG、FMaster 的全局 PG 所属、FServer 内存 PG 清单、实际文件位置和容量 xattr，以及写满后的 CHUNK_FULL 拒绝。`none` 的追加结果是页缓存确认；`end_to_end_durable_mib_per_second` 才包含最终显式 SyncChunk，同时包括分配和创建阶段。首次 SDK 路由发现、进程启动和校验不计入该速率。
+
+脚本停止自己启动的集群并清理临时 Chunk 数据，保留各轮 JSON、实际路由、环境信息和服务日志。所有 FServer 在同一台机器和文件系统上运行，结果只表示该 onebox 配置的实测性能。`--capacity-mib` 可调整单 Chunk 大小，`--rounds` 调整重复次数，`--sync-modes always` 或 `--sync-modes none` 可单独测试一种同步策略；较大的参数需要足够的临时磁盘空间。失败时保留错误信息和集群状态快照，失败轮次不计入性能结果。
+
+实测数据、Space 校验范围及发现的问题见 [普通 Pool 写入验证](pool-performance.md)。
+
+`fpicker` 验证无分配的 PG 轮转模块，`fpicker_planner` 验证 Store 首次分配/续分配均衡、配置更新、健康/修复过滤和失败原子性；`named_space_kv` 增加多 Pool/Shard 共用 Space 的 96 Chunk 分布、重试不重新选 PG 和切主后的 ID 稳定性验证。纯选择器基准与设计边界见 [FPicker](fpicker.md)。
+
+大样本实际落盘分布测试：
+
+```sh
+python3 -B benchmarks/pg_distribution_onebox.py --build-dir build \
+  --output /tmp/pg-distribution
+```
+
+独立 onebox 默认使用 6 个 FServer、2 个 FMeta、200 个 PG、两个共享 Space 的 Pool、6 个 Shard，8 并发分配和写入 25,600 个 64 KiB Chunk（三副本）。覆盖 CreateBlob、续分配和单 Chunk Blob；按 Blob/PG 缓存目录、拓扑和内存清单校验，仍逐副本完整读回，然后独立扫描文件核对路由。每个逻辑 Chunk 只计数一次；输出每 PG 数量、最大偏离平均值百分比、变异系数和数量直方图。保存各 FServer 打开文件数和上限；`--servers=5` 在当前 16,384 文件描述符硬上限的环境中可能无法完成全部数据创建。各阶段最多允许 600 秒，运行需数分钟；测试结束清理自己的数据，保留结果和日志，不自动加入默认 CTest。

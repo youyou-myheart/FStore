@@ -20,7 +20,8 @@ FServer 的可执行文件沿用 `chunk_server` 名称。源文件保留原有�
 ## Common 的边界
 
 - `common/chunk_types.hpp`：`State`、状态判断、`AppendResult`。SDK 和服务端共用，不引入文件系统或存储引擎。
-- `common/chunk_id.hpp`、`common/routing/space_shard.hpp`：Chunk ID 编解码、PG 和 Space Shard 路由。
+- `common/chunk_id.hpp`、`common/routing/space_shard.hpp`：Chunk ID 编解码、PG 和 Pool Shard 路由；`common/metaspace.hpp` 定义系统 Space/PG 的固定存储布局。
+- `common/fpicker.hpp`：无堆内存的 PG 轮转选择器；普通 Pool 的首次分配和续分配由共享 Store 接入，见 [FPicker](fpicker.md)。
 - `common/mpsc_inbox.hpp`：通用线程间队列。
 - `common/rpc`：RPC 大小限制、Chunk 状态到协议字段的转换。
 - `common/topology`：共享拓扑 Store/投影、Space/PG 放置规则、调度配置默认值及校验。保留 `fmaster_store` 构建目标与 `master::Store` 名称以兼容现有调用。

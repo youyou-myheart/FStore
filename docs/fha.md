@@ -22,15 +22,15 @@ Blob seq_id ──固定 hash──> bucket ──启动配置──> FMaster sh
 
 Blob 分桶采用 `hash_chunk_index(seq_id) % bucket_count`。它与数据 Chunk 的全局 PG 路由独立；静态桶区间必须完整覆盖、不重叠。所有承载相同 shard 的 FMaster 必须使用相同的桶配置、Paxos root ID、容量、五个投票节点及 FSM 模式。
 
-meta space 是 FServer 下独立的系统命名空间，文件位于数据目录的 `.meta_space/`。它不占用当前普通 SpaceCatalog 中的用户 Space ID，不经普通 PG 修复或回收站流程；初始五副本位置由配置指定。本版不支持通过普通 Space 命令修改这些投票成员。
+系统 `metaspace` 自动登记到 SpaceCatalog，保留 ID 255 和全局最后 200 个 PG，固定五副本。所有 FHA 文件位于 `.meta_space/pg-<PG_ID>/<id>.meta`；用户不能绑定 Pool 或分配 Blob。初始五副本由配置指定，不经普通 PG 修复或回收站流程，详见 [metaspace](metaspace.md)。
 
 ## 条件写与共识
 
 FServer 的 `MetaChunkService` 只有 `Create`、`Read`、`Write`。Prepare/Accept 是 FHA 内部的算法阶段，编码为普通条件写的内容，不是独立 RPC。
 
-`Write(space="meta", chunk_id, offset, length, data, seal)` 的 offset 是逻辑字节尾部，length 必须与 data 相同。尾部匹配才追加完整记录；精确重复的记录可重试，内容不同则冲突。`seal` 通过同一写接口持久化封存，使后续新追加失败。FServer 不解析 Paxos 协议记录的内容，只由 FHA 解释。
+`Write(space="metaspace", pg_id, chunk_id, offset, length, data, seal)` 的 offset 是逻辑字节尾部，length 必须与 data 相同。尾部匹配才追加完整记录；精确重复的记录可重试，内容不同则冲突。`seal` 通过同一写接口持久化封存，使后续新追加失败。FServer 不解析 Paxos 协议记录的内容，只由 FHA 解释。
 
-每个文件使用带长度、offset、CRC32C 和完成标记的记录。写入完整记录并 fsync 后才发布内存结果和确认；不完整物理尾部在恢复时截断，完整记录校验错误则拒绝服务。文件和目录创建也完成持久化。普通 `--append-sync=none` **不会**降低 meta space 的确认强度。
+每个文件使用带长度、offset、CRC32C 和完成标记的记录。写入完整记录并 fsync 后才发布内存结果和确认；不完整物理尾部在恢复时截断，完整记录校验错误则拒绝服务。文件和目录创建也完成持久化。普通 `--append-sync=none` **不会**降低 metaspace 的确认强度。
 
 PaxosRoot 使用递增轮次和带随机启动身份的 proposer 构成 ballot，以单副本读状态、条件追加实现 promise/accept。每个 slot 选定的业务值只有 Manifest ID。阶段推进要求三个不同固定副本的有效确认；Prepare 恢复最高 accepted 值，不能用新的 Manifest 覆盖已选定的值。成功后追加 chosen 协议标记，稳定状态的恢复不反复写入所有历史 slot；丢失标记时仍按 Paxos 恢复。
 

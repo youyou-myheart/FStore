@@ -13,9 +13,10 @@ inline std::uint64_t hash_name(std::string_view name) {
     for (unsigned char c : name) value = (value ^ c) * 1099511628211ULL;
     return hash_chunk_index(value);
 }
-inline std::uint32_t name_shard(const ::fstore::master::v1::Space& space, std::string_view name) {
-    if (space.routing_version() != 2 || space.shard_ids().empty()) throw std::invalid_argument("Space has no named Shard layout");
-    return space.shard_ids(static_cast<int>(hash_name(name) % space.shard_ids_size()));
+template<class Scope>
+inline std::uint32_t name_shard(const Scope& scope, std::string_view name) {
+    if (scope.routing_version() != 2 || scope.shard_ids().empty()) throw std::invalid_argument("namespace has no named Shard layout");
+    return scope.shard_ids(static_cast<int>(hash_name(name) % scope.shard_ids_size()));
 }
 // Named-layout-only sequence namespace: 40-bit local counter + 8-bit shard-1.
 // Legacy hash-sequence layouts cannot be mixed with this version.

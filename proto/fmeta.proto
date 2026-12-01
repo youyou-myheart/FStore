@@ -53,15 +53,15 @@ service FConfigSyncService {
   rpc PushConfiguration(PushConfigurationRequest) returns (MetaStatus);
 }
 message KVMutation { enum Operation { PUT = 0; DELETE = 1; } Operation operation = 1; bytes key = 2; bytes value = 3; }
-message KVPutRequest { string space = 1; bytes key = 2; bytes value = 3; string request_id = 4; }
-message KVDeleteRequest { string space = 1; bytes key = 2; string request_id = 3; }
-message KVWriteRequest { string space = 1; repeated KVMutation mutations = 2; string request_id = 3; }
+message KVPutRequest { string space = 1; bytes key = 2; bytes value = 3; string request_id = 4; string pool = 5; }
+message KVDeleteRequest { string space = 1; bytes key = 2; string request_id = 3; string pool = 4; }
+message KVWriteRequest { string space = 1; repeated KVMutation mutations = 2; string request_id = 3; string pool = 4; }
 message KVWriteResponse { fstore.master.v1.Status status = 1; uint32 shard_id = 2; uint64 lsn = 3; }
-message KVGetRequest { string space = 1; bytes key = 2; bool allow_stale = 3; }
+message KVGetRequest { string space = 1; bytes key = 2; bool allow_stale = 3; string pool = 4; }
 message KVGetResponse { fstore.master.v1.Status status = 1; bool found = 2; bytes value = 3; uint32 shard_id = 4; uint64 applied_lsn = 5; bool leader = 6; }
 message KVEntry { bytes key = 1; bytes value = 2; }
 // Scan is ordered within one shard, not a cross-shard transaction/snapshot.
-message KVScanRequest { string space = 1; uint32 shard_id = 2; bytes prefix = 3; optional bytes start_after = 4; uint32 limit = 5; bool allow_stale = 6; }
+message KVScanRequest { string space = 1; uint32 shard_id = 2; bytes prefix = 3; optional bytes start_after = 4; uint32 limit = 5; bool allow_stale = 6; string pool = 7; }
 message KVScanResponse { fstore.master.v1.Status status = 1; repeated KVEntry entries = 2; optional bytes next_after = 3; uint32 shard_id = 4; uint64 applied_lsn = 5; bool leader = 6; }
 service FMetaService {
   rpc PutKV(KVPutRequest) returns (KVWriteResponse);

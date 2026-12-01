@@ -81,7 +81,7 @@ def verify(root):
         manifest = states[leader]["manifest_id"]
         observed = eventually(lambda: state_when(follower, lambda s: s["has_observed_progress"] and int(s["observed_log_length"])))
         initial_position = position(observed)
-        root_sizes = [(root / f"disk-{i}" / ".meta_space" / "lease-root.meta").stat().st_size for i in range(5)]
+        root_sizes = [next((root / f"disk-{i}" / ".meta_space").glob("pg-*/lease-root.meta")).stat().st_size for i in range(5)]
         # Idle heartbeats keep followers from starting an election. No business
         # writes or mutating root reads are needed to renew this local timer.
         until = time.monotonic() + 2.2
@@ -91,7 +91,7 @@ def verify(root):
             time.sleep(.08)
         observed = status(follower)
         assert position(observed) > initial_position and int(status(leader)["last_lsn"]) == 0
-        assert [(root / f"disk-{i}" / ".meta_space" / "lease-root.meta").stat().st_size for i in range(5)] == root_sizes
+        assert [next((root / f"disk-{i}" / ".meta_space").glob("pg-*/lease-root.meta")).stat().st_size for i in range(5)] == root_sizes
 
         for lsn in range(1, 9):
             data = f"operation-{lsn}-" + "x" * 2200

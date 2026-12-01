@@ -5,13 +5,13 @@
 #include <vector>
 
 namespace chunkstore::meta {
-// Space-scoped distributed metadata/KV client. Cached topology and reusable
+// Pool-scoped distributed metadata/KV client. Cached topology and reusable
 // bRPC channels; no FMaster call on a successful cached request. Thread safe.
 // Retries only explicit pre-mutation NOT_LEADER/WRONG_SHARD rejections. A write
 // transport failure is ambiguous and is returned; reuse request_id to retry.
 class DistributedClient {
 public:
-    DistributedClient(const std::string& master_endpoint, std::string space,
+    DistributedClient(const std::string& master_endpoint, std::string pool,
                       int connect_timeout_ms = 1000, int timeout_ms = 5000);
     ~DistributedClient();
     void Refresh() const;

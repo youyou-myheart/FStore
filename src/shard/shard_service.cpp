@@ -154,7 +154,7 @@ control::Config validate_control_config(control::Config config) {
         }
         if (named && (!shard.has_space_id() || shard.space_id() > 255 || !shard.id() || shard.id() > 256 || !shard.buckets().empty()))
             throw std::invalid_argument("invalid named FHA shard");
-        if (!named && (shard.has_space_id() || shard.provisioning() || shard.buckets().empty())) throw std::invalid_argument("invalid legacy FHA shard");
+        if (!named && (shard.has_space_id() || shard.has_pool_id() || shard.provisioning() || shard.buckets().empty())) throw std::invalid_argument("invalid legacy FHA shard");
         for (const auto& range : shard.buckets()) {
             if (range.begin() >= range.end() || range.end() > config.bucket_count()) throw std::invalid_argument("invalid bucket range");
             ranges.emplace_back(range.begin(), range.end());
@@ -288,6 +288,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
             std::memcpy(output.data(), text, length); output[length] = '\0';
         }
         bool configuration_owner() const { return store && config.replicate_configuration() && spec.id() == config.configuration_shard_id(); }
+        std::optional<std::uint64_t> verified_configuration;
         void sync_configuration(kv::DB* db, Runtime& runtime) {
             if (!configuration_owner() || !parent.configuration_active.load()) return;
             parent.configuration_leader.store(db->GetState().leader);
@@ -297,9 +298,20 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 if (!value) {
                     if (!db->GetState().leader) return;
                     snapshot = store->configuration_seed();
-                    db->Put(configuration_key, snapshot.SerializeAsString());
                 } else if (!snapshot.ParseFromString(*value)) throw Corrupt("invalid FHA configuration value");
+                bool upgraded = false;
+                if (parent.role == ServiceRole::Topology && verified_configuration != snapshot.revision()) {
+                    upgraded = master::Store::ensure_metaspace(snapshot,
+                        {config.meta_endpoints().begin(), config.meta_endpoints().end()});
+                    if (upgraded && value) {
+                        if (!db->GetState().leader) return;
+                        if (snapshot.revision() == UINT64_MAX) throw Conflict("configuration revision exhausted");
+                        snapshot.set_revision(snapshot.revision() + 1);
+                    }
+                }
+                if (!value || upgraded) db->Put(configuration_key, snapshot.SerializeAsString());
                 store->apply_configuration(snapshot);
+                verified_configuration = snapshot.revision();
             } catch (const std::exception& error) { runtime.error(error); }
             parent.configuration_leader.store(db->GetState().leader);
         }
@@ -500,7 +512,8 @@ struct ShardService::Impl : master::ConfigurationReplication {
                     catalog = std::make_unique<meta::Shard>(*db, *store, spec.id(), config.bucket_count(),
                         std::move(owned), catalog_layout(config) + (config.routing_version() == 2 ?
                             "|shard=" + std::to_string(spec.id()) + "|root=" + spec.root_chunk_id() : ""),
-                        config.routing_version(), spec.has_space_id() ? std::optional(spec.space_id()) : std::nullopt);
+                        config.routing_version(), spec.has_space_id() ? std::optional(spec.space_id()) : std::nullopt,
+                        spec.has_pool_id() ? std::optional(spec.pool_id()) : std::nullopt);
                 }
                 Runtime runtime(config, spec.id(), Clock::now());
                 { std::lock_guard lock(mutex); started = true; }
@@ -625,9 +638,14 @@ struct ShardService::Impl : master::ConfigurationReplication {
         }
         return std::prev(found)->shard;
     }
-    std::uint32_t route_named(const std::string& space, std::string_view key) const {
+    std::uint32_t route_named(const std::string& space, const std::string& pool, std::string_view key) const {
         require_catalog();
         if (config.routing_version() != 2) throw master::Error(master_wire::INVALID_ARGUMENT, "named routing requires Space shard layout");
+        if (!pool.empty()) {
+            const auto scope = store->pool_metadata(pool);
+            if (!space.empty() && space != scope.space()) throw master::Error(master_wire::INVALID_ARGUMENT, "Pool/Space mismatch");
+            return meta::name_shard(scope, key);
+        }
         return meta::name_shard(store->space_metadata(space), key);
     }
     std::uint32_t route_sequence(std::uint64_t seq_id) const {
@@ -872,7 +890,7 @@ void ShardService::RouteBlob(google::protobuf::RpcController* controller, const 
 }
 
 void ShardService::create_blob(const master_wire::CreateBlobRequest& request, master_wire::CreateBlobResponse& response) {
-    const auto target = impl_->config.routing_version() == 2 ? impl_->route_named(request.space(), request.blob_name()) :
+    const auto target = impl_->config.routing_version() == 2 ? impl_->route_named(request.space(), request.pool(), request.blob_name()) :
         impl_->select_blob_shard(request.has_shard_id() ? std::optional(request.shard_id()) : std::nullopt, request.request_id());
     Impl::Job job(Impl::Operation::CreateBlob); job.blob_request = &request;
     impl_->execute_blob(target, job, response);
@@ -890,7 +908,7 @@ void ShardService::allocate_chunks(const master_wire::AllocateChunksRequest& req
     impl_->execute_blob(target, job, response);
 }
 void ShardService::get_blob(const master_wire::GetBlobRequest& request, master_wire::GetBlobResponse& response) {
-    const auto target = request.blob_name().empty() ? impl_->route_sequence(request.seq_id()) : impl_->route_named(request.space(), request.blob_name());
+    const auto target = request.blob_name().empty() ? impl_->route_sequence(request.seq_id()) : impl_->route_named(request.space(), request.pool(), request.blob_name());
     Impl::Job job(Impl::Operation::GetBlob); job.blob_request = &request;
     impl_->execute_blob(target, job, response);
 }
@@ -905,20 +923,20 @@ void ShardService::locate_chunk(const master_wire::LocateChunkRequest& request, 
     impl_->execute_blob(target, job, response);
 }
 void ShardService::put_kv(const meta_wire::KVPutRequest& request, meta_wire::KVWriteResponse& response) {
-    const auto target = impl_->route_named(request.space(), request.key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.key());
     Impl::Job job(Impl::Operation::PutKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::delete_kv(const meta_wire::KVDeleteRequest& request, meta_wire::KVWriteResponse& response) {
-    const auto target = impl_->route_named(request.space(), request.key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.key());
     Impl::Job job(Impl::Operation::DeleteKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::write_kv(const meta_wire::KVWriteRequest& request, meta_wire::KVWriteResponse& response) {
     if (request.mutations().empty()) throw std::invalid_argument("KV batch is empty");
-    const auto target = impl_->route_named(request.space(), request.mutations(0).key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.mutations(0).key());
     Impl::Job job(Impl::Operation::WriteKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::get_kv(const meta_wire::KVGetRequest& request, meta_wire::KVGetResponse& response) {
-    const auto target = impl_->route_named(request.space(), request.key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.key());
     Impl::Job job(Impl::Operation::GetKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::scan_kv(const meta_wire::KVScanRequest& request, meta_wire::KVScanResponse& response) {

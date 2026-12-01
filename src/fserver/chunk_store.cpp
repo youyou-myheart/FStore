@@ -1,4 +1,5 @@
 #include "fserver/chunk_store.hpp"
+#include "common/metaspace.hpp"
 #include "common/chunk_id.hpp"
 
 #include <algorithm>
@@ -358,6 +359,8 @@ struct ChunkStore::Impl {
         if (!valid_storage_chunk_id(id)) {
             throw std::invalid_argument("chunk ID must be 30 lowercase hex digits (legacy 24/32-digit IDs are also accepted)");
         }
+        if (id.size() == 30 && ChunkId::parse(id).space_id == metaspace::space_id)
+            throw std::invalid_argument("metaspace is reserved for FHA storage RPCs");
         auto& index = index_for(id);
         {
             std::shared_lock lock(index.mutex);

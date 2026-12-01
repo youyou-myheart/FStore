@@ -1,5 +1,6 @@
 #include "support/fmaster_fixture.hpp"
 #include "support/unit.hpp"
+#include "common/metaspace.hpp"
 
 #include <fstream>
 #include <future>
@@ -174,9 +175,56 @@ void heartbeat_and_recovery_progress() {
     wire::ListRecoveriesResponse jobs; follower.list_recoveries({}, jobs);
     check(jobs.recoveries(0).phase() == wire::SEALING && jobs.recoveries(0).error() == "retry transfer", "follower cannot resume durable recovery phase");
 }
+void metaspace_bootstrap_recovery_and_protection() {
+    Directory root; master::Store store(root.path); Replication replication;
+    std::vector<std::string> voters;
+    for (unsigned i = 1; i <= 5; ++i) { node(store, i, "a"); voters.push_back("127.0.0.1:" + std::to_string(8100 + i)); }
+    wire::ApplyConfigRequest configuration; *configuration.mutable_topology() = listing(store).topology();
+    configuration.mutable_topology()->set_cluster_id("metaspace-test"); store.apply_config(configuration);
+    replication.enable(store);
+    const auto before = replication.committed;
+    auto initialized = before;
+    check(master::Store::ensure_metaspace(initialized, voters), "metaspace was not created");
+    check(initialized.catalog().next_space_id() == 0, "metaspace consumed user Space sequence");
+    initialized.set_revision(before.revision() + 1); replication.committed = initialized; store.apply_configuration(initialized);
+    const auto stable = initialized.SerializeAsString();
+    check(!master::Store::ensure_metaspace(initialized, voters) && initialized.SerializeAsString() == stable, "metaspace initialization not idempotent");
+    const auto system = store.space_metadata("metaspace");
+    check(system.system() && system.id() == 255 && system.spec().replicas() == 5 && system.bound_pgs() == 200, "system Space specification wrong");
+    const auto pgs = groups(store, "metaspace", 9999800, 200);
+    for (const auto& pg : pgs.pgs()) check(pg.active() && pg.replicas_size() == 5, "system PG missing five replicas");
+    wire::SpaceResponse out;
+    unit::expect<master::Error>([&] { store.create_space(creation("metaspace", wire::PlacementPolicy::SINGLE_DATACENTER), out); });
+    wire::BindPGsRequest bind; bind.set_name("metaspace"); bind.set_start(9999800); bind.set_count(1);
+    unit::expect<master::Error>([&] { store.bind_pgs(bind, out); });
+    unit::expect<master::Error>([&] { store.unbind_pgs(bind, out); });
+    wire::CreateBlobResponse blob;
+    unit::expect<master::Error>([&] { store.plan_blob("metaspace", 1, 1, blob); });
+    store.create_space(creation("data", wire::PlacementPolicy::SINGLE_DATACENTER), out);
+    check(out.space().id() == 0 && out.space().shard_ids().empty(), "user Space lost ID zero or allocated Shards");
+    bind.set_name("data"); unit::expect<master::Error>([&] { store.bind_pgs(bind, out); });
+    wire::RemoveServerRequest remove; remove.set_id("s1"); unit::expect<master::Error>([&] { store.remove_server(remove); });
+    auto changed = voters; changed[0] = "127.0.0.1:9999";
+    unit::expect<master::Error>([&] { master::Store::ensure_metaspace(initialized, changed); });
+    check(initialized.SerializeAsString() == stable, "failed membership validation mutated configuration");
+    master::Store follower(root.path / "follower"); follower.enable_fha_blob_catalog(); follower.enable_fha_configuration("test-layout"); follower.attach_configuration(&replication); follower.apply_configuration(replication.committed);
+    check(follower.space_metadata("metaspace").SerializeAsString() == system.SerializeAsString(), "fresh follower lost system Space");
+    auto conflict = before; auto* occupied = conflict.mutable_catalog()->add_spaces(); occupied->mutable_space()->set_id(255);
+    unit::expect<master::Error>([&] { master::Store::ensure_metaspace(conflict, voters); });
+    conflict = before; occupied = conflict.mutable_catalog()->add_spaces(); occupied->add_ranges()->set_end(10000000);
+    unit::expect<master::Error>([&] { master::Store::ensure_metaspace(conflict, voters); });
+    conflict = before; conflict.mutable_topology()->mutable_servers()->RemoveLast();
+    unit::expect<master::Error>([&] { master::Store::ensure_metaspace(conflict, voters); });
+    // Ordinary recovery must not seal/copy a Paxos acceptor as user data.
+    auto topology = listing(store).topology();
+    store.record_probe_failure("s1", voters[0], topology.revision(), "offline");
+    store.plan_recoveries(UINT64_MAX);
+    for (const auto& job : replication.committed.catalog().recoveries()) check(job.space_name() != "metaspace", "user repair scheduled system PG");
+}
+
 }
 int main() {
-    return unit::run({{"backup restart and fresh follower", backup_restart_and_fresh_follower},
+    return unit::run({{"metaspace bootstrap, recovery and protection", metaspace_bootstrap_recovery_and_protection}, {"backup restart and fresh follower", backup_restart_and_fresh_follower},
         {"failed commit and lost reply", failed_commit_and_lost_reply}, {"backup failure after quorum", local_failure_after_quorum},
         {"stale revision, identity and ownership marker", stale_revision_identity_and_marker},
         {"owner cannot deadlock behind commit", owner_does_not_deadlock}, {"heartbeat and recovery replication", heartbeat_and_recovery_progress}});

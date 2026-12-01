@@ -121,6 +121,14 @@ public:
         complete(done, response, [&] { store_.create_space(*request, *response); });
     }
 
+    void CreatePool(google::protobuf::RpcController*, const wire::CreatePoolRequest* request,
+                    wire::PoolResponse* response, google::protobuf::Closure* done) override {
+        complete(done, response, [&] { store_.create_pool(*request, *response); });
+    }
+    void ListPools(google::protobuf::RpcController*, const wire::ListPoolsRequest* request,
+                   wire::ListPoolsResponse* response, google::protobuf::Closure* done) override {
+        complete(done, response, [&] { store_.list_pools(*request, *response); });
+    }
     void BindPGs(google::protobuf::RpcController*, const wire::BindPGsRequest* request,
                  wire::SpaceResponse* response, google::protobuf::Closure* done) override {
         complete(done, response, [&] { store_.bind_pgs(*request, *response); });

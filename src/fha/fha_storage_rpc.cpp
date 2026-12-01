@@ -5,6 +5,7 @@
 #include <brpc/controller.h>
 
 #include <utility>
+#include "common/metaspace.hpp"
 
 namespace chunkstore::fha {
 namespace {
@@ -32,8 +33,13 @@ void valid_write(std::uint64_t offset, std::uint64_t length, std::string_view da
 
 template<class Request>
 void valid_request(const Request& request) {
-    if (request.space() != "meta") throw std::invalid_argument("FHA storage requires the meta space");
+    // Old clients used "meta" without a PG; map them to the same system PG.
+    if (request.space() != metaspace::name && request.space() != "meta")
+        throw std::invalid_argument("FHA storage requires metaspace");
     valid_id(request.chunk_id());
+    if ((request.space() == metaspace::name && !request.has_pg_id()) ||
+        (request.has_pg_id() && request.pg_id() != metaspace::pg(request.chunk_id())))
+        throw std::invalid_argument("FHA Chunk does not belong to the requested metaspace PG");
 }
 
 template<class Response>
@@ -88,7 +94,7 @@ void check_response(const brpc::Controller& controller, const Response& response
 }
 } // namespace
 
-MetaService::MetaService(const std::filesystem::path& directory) : store_(directory) {}
+MetaService::MetaService(const std::filesystem::path& directory) : store_(directory, true) {}
 
 void MetaService::Create(google::protobuf::RpcController* controller, const wire::CreateRequest* request,
                          wire::CreateResponse* response, google::protobuf::Closure* done) {
@@ -162,7 +168,7 @@ void RpcReplica::create(const std::string& id, std::uint64_t capacity) {
     valid_id(id);
     valid_capacity(capacity);
     wire::CreateRequest request;
-    request.set_space("meta"); request.set_chunk_id(id); request.set_capacity(capacity);
+    request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_capacity(capacity);
     wire::CreateResponse response;
     brpc::Controller controller;
     impl_->stub.Create(&controller, &request, &response, nullptr);
@@ -172,7 +178,7 @@ void RpcReplica::create(const std::string& id, std::uint64_t capacity) {
 View RpcReplica::read(const std::string& id) {
     valid_id(id);
     wire::ReadRequest request;
-    request.set_space("meta"); request.set_chunk_id(id);
+    request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id);
     wire::ReadResponse response;
     brpc::Controller controller;
     impl_->stub.Read(&controller, &request, &response, nullptr);
@@ -187,7 +193,7 @@ View RpcReplica::read(const std::string& id) {
 Head RpcReplica::head(const std::string& id) {
     valid_id(id);
     wire::ReadRequest request;
-    request.set_space("meta"); request.set_chunk_id(id); request.set_head_only(true);
+    request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_head_only(true);
     wire::ReadResponse response;
     brpc::Controller controller;
     impl_->stub.Read(&controller, &request, &response, nullptr);
@@ -205,7 +211,7 @@ void RpcReplica::write(const std::string& id, std::uint64_t offset, std::string_
     valid_id(id);
     valid_write(offset, data.size(), data);
     wire::WriteRequest request;
-    request.set_space("meta"); request.set_chunk_id(id); request.set_offset(offset);
+    request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_offset(offset);
     request.set_length(data.size()); request.set_seal(seal);
     if (!data.empty()) request.set_data(data.data(), data.size());
     wire::WriteResponse response;

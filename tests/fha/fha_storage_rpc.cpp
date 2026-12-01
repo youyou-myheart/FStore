@@ -1,4 +1,5 @@
 #include "fha/fha_storage_rpc.hpp"
+#include "common/metaspace.hpp"
 #include "support/unit.hpp"
 
 #include <brpc/channel.h>
@@ -70,6 +71,16 @@ void real_head_has_no_payload() {
     stub.Read(&controller, &request, &response, nullptr);
     check(!controller.Failed() && response.status().code() == wire::INVALID_ARGUMENT &&
           response.data().empty() && !response.has_logical_length(), "head bypassed the meta namespace");
+    request.set_space("metaspace"); request.set_pg_id(chunkstore::metaspace::pg("chunk"));
+    controller.Reset(); response.Clear(); stub.Read(&controller, &request, &response, nullptr);
+    check(response.status().code() == wire::OK && response.logical_length() == payload.size(), "canonical metaspace route failed");
+    request.set_pg_id(request.pg_id() == 9999999 ? 9999800 : request.pg_id() + 1);
+    controller.Reset(); response.Clear(); stub.Read(&controller, &request, &response, nullptr);
+    check(response.status().code() == wire::INVALID_ARGUMENT, "wrong system PG accepted");
+    request.clear_pg_id(); controller.Reset(); response.Clear(); stub.Read(&controller, &request, &response, nullptr);
+    check(response.status().code() == wire::INVALID_ARGUMENT, "new metaspace client omitted PG");
+    const auto path = directory.path / ("pg-" + std::to_string(chunkstore::metaspace::pg("chunk"))) / "chunk.meta";
+    check(std::filesystem::exists(path) && !std::filesystem::exists(directory.path / "chunk.meta"), "RPC bypassed system PG storage");
     server.Stop(0); server.Join();
 }
 

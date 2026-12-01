@@ -1,4 +1,4 @@
-"""Named Spaces and distributed KV: real automatic provisioning and failover."""
+"""Pools sharing a Space and distributed KV: real automatic provisioning and failover."""
 import json
 import os
 from pathlib import Path
@@ -98,9 +98,15 @@ def verify(root):
         call('fha_cli', addresses[5], 'bootstrap', 0); call('fha_cli', addresses[5], 'campaign', 0)
         eventually(lambda: all(s['online'] for s in state()['servers']), 'healthy storage')
         servers[4].stop(kill=True)
-        space = master('space-create', 'logs', 3, 65536, '--placement=single-dc', '--shards=4', '--initial-pgs=37')['space']
-        assert space['bound_pgs'] == 37 and len(space['shard_ids']) == 4
-        assert master('space-create', 'logs', 3, 65536, '--placement=single-dc', '--shards=4', '--initial-pgs=37')['space'] == space
+        system = master('space', 'metaspace')['spaces'][0]
+        assert system['system'] and system['id'] == 255 and system['spec']['replicas'] == 5 and system['bound_pgs'] == 200
+        assert raw('fmaster_cli', addresses[5], 'pool-create', 'bad', 'metaspace', '--shards=1').returncode != 0
+        data = master('space-create', 'data', 3, 65536, '--placement=single-dc', '--initial-pgs=37')['space']
+        assert not data['shard_ids'] and data['bound_pgs'] == 37
+        assert not state()['topology']['metadata']['shards']
+        space = master('pool-create', 'logs', 'data', '--shards=4')['pool']
+        assert space['space'] == 'data' and len(space['shard_ids']) == 4
+        assert master('pool-create', 'logs', 'data', '--shards=4')['pool'] == space
         time.sleep(.4)
         pending = state()['topology']['metadata']['shards']
         assert all(s['provisioning'] for s in pending), 'missing fifth voter incorrectly authorized elections'
@@ -112,7 +118,8 @@ def verify(root):
         sdk_reply('READY')
         old_identity = {s['id']: (s['root_chunk_id'], s['fmeta_ids']) for s in ready['topology']['metadata']['shards']}
         old_slots = {r['shard_id']: r['slot'] for m in ready['fmetas'] for r in m['shards'] if r['leader']}
-        master('space-create', 'other', 3, 65536, '--placement=single-dc', '--shards=2', '--initial-pgs=11')
+        master('pool-create', 'other', 'data', '--shards=2')
+        assert master('space', 'data')['spaces'][0] == data
         added = eventually(lambda: serving(6), 'second Space startup')
         for s in added['topology']['metadata']['shards']:
             if s['id'] in old_identity: assert (s['root_chunk_id'], s['fmeta_ids']) == old_identity[s['id']]
@@ -133,16 +140,26 @@ def verify(root):
         sdk_phase('verify')
         # Durable creation survives master failure while root provisioning waits.
         servers[4].stop(kill=True)
-        third = master('space-create', 'pending', 3, 65536, '--placement=single-dc', '--shards=1')['space']
+        third = master('pool-create', 'pending', 'data', '--shards=1')['pool']
         masters[0].stop(kill=True); active = 1
         eventually(lambda: primary(addresses[6], 0), 'FMaster automatic takeover')
         servers[4].start(); eventually(lambda: serving(7), 'new master resumes pending root provisioning')
-        assert master('space-create', 'pending', 3, 65536, '--placement=single-dc', '--shards=1')['space'] == third
+        assert master('pool-create', 'pending', 'data', '--shards=1')['pool'] == third
         call('fkv_cli', addresses[6], 'pending', 'put', 'after-master-failover', 'ok')
         assert raw('fkv_cli', addresses[6], 'pending', 'get', 'after-master-failover').stdout == b'ok'
         sdk_phase('verify')  # Existing reads do not require FMaster on the hot path.
+        for i in range(5):
+            metadata = root / f'disk-{i}' / '.meta_space'
+            files = list(metadata.glob('pg-*/*.meta'))
+            assert files and not list(metadata.glob('*.meta'))
+            assert any(p.name == 'master-root.meta' for p in files)
+            assert any(p.name.startswith('pool-') for p in files)
+            assert all(9999800 <= int(p.parent.name[3:]) < 10000000 for p in files)
+        servers[0].stop(kill=True); servers[0].start()
+        eventually(lambda: all(s['online'] for s in state()['servers']), 'metaspace PG files restart')
+        sdk_phase('verify')
         sdk.stdin.close(); assert sdk.wait(timeout=10) == 0
-        print('PASS named Spaces/KV: automatic provisioning, missing voter retry, 4-shard routing, binary KV, atomic batches, isolated namespaces, cached SDK, FMeta failover/rebuild, FMaster failover during creation')
+        print('PASS Pools/metaspace/KV: automatic provisioning, missing voter retry, 4-shard routing, binary KV, atomic batches, isolated namespaces, cached SDK, FMeta failover/rebuild, FMaster failover during creation')
     finally:
         if sdk is not None and sdk.poll() is None: sdk.kill(); sdk.wait()
         for p in masters + metas + servers: p.stop()

@@ -9,6 +9,7 @@ namespace data = fstore::master::v1;
 constexpr std::string_view usage =
     "usage: fmeta_cli ENDPOINT COMMAND [ARGUMENTS] [OPTIONS]\n"
     "  status\n"
+    "  Pool-backed commands also require --pool=NAME; SPACE must match its backing Space.\n"
     "  blob-create SPACE [CHUNK_COUNT=1] [--shard=N] [--request-id=ID] [--blob-name=NAME]\n"
     "  blob-allocate SPACE [COUNT=1] [--shard=N] [--request-id=ID]\n"
     "  blob-get SPACE [SEQ_ID] [--blob-name=NAME] [--stale]\n"
@@ -38,10 +39,10 @@ int main(int argc, char** argv) {
             else { const auto at = text.find('='); const auto key = text.substr(0, at); const auto value = at == text.npos ? "" : text.substr(at + 1);
                 if (!options.emplace(key, value).second) throw std::invalid_argument("duplicate option"); }
         }
-        for (const auto& [key, value] : options) { (void)value; if (key != "--shard" && key != "--request-id" && key != "--stale" && key != "--after" && key != "--limit" && key != "--blob-name") throw std::invalid_argument("unknown option"); }
+        for (const auto& [key, value] : options) { (void)value; if (key != "--shard" && key != "--request-id" && key != "--stale" && key != "--after" && key != "--limit" && key != "--blob-name" && key != "--pool") throw std::invalid_argument("unknown option"); }
         for (const auto& [key, value] : options) {
             const bool create = command == "blob-create" || command == "blob-allocate";
-            const bool valid = (key == "--blob-name" && (command == "blob-create" || command == "blob-get")) || (key == "--shard" && create) || (key == "--request-id" && (create || command == "allocate")) ||
+            const bool valid = (key == "--pool" && command != "status" && command != "blob-allocate") || (key == "--blob-name" && (command == "blob-create" || command == "blob-get")) || (key == "--shard" && create) || (key == "--request-id" && (create || command == "allocate")) ||
                 (key == "--stale" && (command == "blob-get" || command == "blob-chunks")) ||
                 ((key == "--after" || key == "--limit") && command == "blob-chunks");
             if (!valid || (key == "--stale" ? !value.empty() : value.empty())) throw std::invalid_argument("invalid option for command");
@@ -52,6 +53,7 @@ int main(int argc, char** argv) {
                 if (options.contains("--shard")) request.set_shard_id(number32(options.at("--shard")));
                 if (options.contains("--request-id")) request.set_request_id(options.at("--request-id"));
                 if (options.contains("--blob-name")) request.set_blob_name(options.at("--blob-name"));
+                if (options.contains("--pool")) request.set_pool(options.at("--pool"));
                 print(client.create_blob(request));
             } else { data::AllocateBlobsRequest request; request.set_name(args[0]); request.set_count(args.size() == 2 ? number32(args[1]) : 1);
                 if (options.contains("--shard")) request.set_shard_id(number32(options.at("--shard")));
@@ -63,20 +65,24 @@ int main(int argc, char** argv) {
             if (args.size() == 2) request.set_seq_id(number(args[1]));
             if (options.contains("--blob-name")) request.set_blob_name(options.at("--blob-name"));
             request.set_allow_stale(options.contains("--stale"));
+            if (options.contains("--pool")) request.set_pool(options.at("--pool"));
             print(client.get_blob(request));
         } else if (command == "blob-chunks" && args.size() == 2) {
             data::ListBlobChunksRequest request; request.set_space(args[0]); request.set_seq_id(number(args[1])); request.set_allow_stale(options.contains("--stale"));
             if (options.contains("--after")) request.set_after_cursor(number(options.at("--after")));
             if (options.contains("--limit")) request.set_limit(number32(options.at("--limit")));
+            if (options.contains("--pool")) request.set_pool(options.at("--pool"));
             print(client.list_blob_chunks(request));
         } else if (command == "allocate" && args.size() >= 2 && args.size() <= 4) {
             data::AllocateChunksRequest request; request.set_name(args[0]); request.set_seq_id(number(args[1]));
             if (args.size() >= 3 && args[2] != "auto") request.set_start_cursor(number(args[2]));
             request.set_count(args.size() == 4 ? number32(args[3]) : 1);
             if (options.contains("--request-id")) request.set_request_id(options.at("--request-id"));
+            if (options.contains("--pool")) request.set_pool(options.at("--pool"));
             print(client.allocate_chunks(request));
         } else if (command == "locate" && args.size() == 2) {
-            data::LocateChunkRequest request; request.set_name(args[0]); request.set_chunk_id(args[1]); print(client.locate_chunk(request));
+            data::LocateChunkRequest request; request.set_name(args[0]); request.set_chunk_id(args[1]); if (options.contains("--pool")) request.set_pool(options.at("--pool"));
+            print(client.locate_chunk(request));
         } else throw std::invalid_argument("invalid command/arguments");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n' << usage;

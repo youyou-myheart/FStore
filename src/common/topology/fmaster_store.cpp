@@ -1,7 +1,9 @@
 #include "common/topology/shard_scheduling.hpp"
 #include "common/topology/fmaster_store.hpp"
+#include "common/metaspace.hpp"
 #include "common/topology/fmaster_placement.hpp"
 #include "common/chunk_id.hpp"
+#include "common/fpicker.hpp"
 
 #include <butil/crc32c.h>
 #include <butil/endpoint.h>
@@ -19,6 +21,7 @@
 #include <mutex>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <string_view>
 #include <sys/file.h>
@@ -198,7 +201,7 @@ void normalize(wire::Topology& topology, bool resolve_hostnames = true) {
             if (shard.root_chunk_id() == "." || shard.root_chunk_id() == "..") throw Error(wire::INVALID_ARGUMENT, "invalid shard root ID");
             if (named && (!shard.has_space_id() || shard.space_id() > 255 || !shard.id() || shard.id() > 256 || !shard.buckets().empty()))
                 throw Error(wire::INVALID_ARGUMENT, "invalid named Space shard identity");
-            if (!named && (shard.has_space_id() || shard.provisioning())) throw Error(wire::INVALID_ARGUMENT, "legacy layout cannot contain named shards");
+            if (!named && (shard.has_space_id() || shard.has_pool_id() || shard.provisioning())) throw Error(wire::INVALID_ARGUMENT, "legacy layout cannot contain named shards");
             if (!ids.insert(shard.id()).second || !roots.insert(shard.root_chunk_id()).second || (!named && shard.buckets().empty()))
                 throw Error(wire::INVALID_ARGUMENT, "duplicate shard/root or missing bucket ranges");
             std::set<std::string> hosts;
@@ -684,10 +687,21 @@ struct Store::Impl {
         *reservation.cursor = reservation.first + count;
     }
 
+    FPicker& picker_for(const wire::SpaceState& state) {
+        auto& cached = pickers.at(state.space().id());
+        if (cached.value.empty()) cached.value.Reset(state.ranges(), hash_chunk_index(picker_seed ^ state.space().id()));
+        else if (cached.revision != catalog.revision()) cached.value.Rebind(state.ranges());
+        cached.revision = catalog.revision();
+        return cached.value;
+    }
+
     std::optional<std::uint64_t> chunk_routes(const wire::SpaceState& state, std::uint64_t sequence,
-        std::uint64_t start, std::uint32_t count, google::protobuf::RepeatedPtrField<wire::ChunkRoute>& chunks) const {
+        std::uint64_t start, std::uint32_t count, google::protobuf::RepeatedPtrField<wire::ChunkRoute>& chunks,
+        FPicker* picker = nullptr) const {
         std::unordered_map<std::string, bool> available;
         for (const auto& server : topology.servers()) available.emplace(server.id(), eligible(server));
+        if (picker && std::count_if(available.begin(), available.end(), [](const auto& item) { return item.second; }) < state.space().spec().replicas())
+            throw Error(wire::CONFLICT, "insufficient healthy FServers for PG allocation");
         auto cursor = placement::next_cursor(state, start);
         // Cache repeated PGs within this batch, using one health view.
         std::unordered_map<std::uint32_t, wire::PlacementGroup> routes;
@@ -695,6 +709,20 @@ struct Store::Impl {
         chunks.Reserve(static_cast<int>(count));
         for (std::uint32_t offset = 0; offset < count; ++offset) {
             if (!cursor) throw Error(wire::CONFLICT, "64-bit Chunk allocation cursor exhausted");
+            if (picker) {
+                bool found = false;
+                for (std::uint32_t tried = 0; tried < picker->size(); ++tried) {
+                    const auto pg = picker->Pick(state.ranges());
+                    const auto selected = FPicker::CursorAtOrAfter(*cursor, pg);
+                    if (!selected) continue; // Last partial uint64 cycle.
+                    auto [route, inserted] = routes.try_emplace(pg);
+                    if (inserted) route->second = placement::group(state, pg);
+                    if (route->second.recovering() || std::any_of(route->second.replicas().begin(), route->second.replicas().end(),
+                        [&](const auto& replica) { return !available.at(replica.server_id()); })) continue;
+                    cursor = selected; found = true; break;
+                }
+                if (!found) throw Error(wire::CONFLICT, "no writable PG at or after the Chunk allocation cursor");
+            }
             const auto pg = static_cast<std::uint32_t>(*cursor % placement::pg_count);
             auto* chunk = chunks.Add();
             chunk->set_chunk_id(placement::chunk_id(state.space().id(), sequence, unhash_chunk_index(*cursor)));
@@ -710,7 +738,9 @@ struct Store::Impl {
                 }
             }
             *chunk->mutable_pg() = route->second;
-            cursor = *cursor == UINT64_MAX ? std::nullopt : placement::next_cursor(state, *cursor + 1);
+            if (*cursor == UINT64_MAX) cursor = std::nullopt;
+            else if (picker && *cursor < UINT64_MAX - placement::pg_count) ++*cursor;
+            else cursor = placement::next_cursor(state, *cursor + 1);
         }
         return cursor;
     }
@@ -809,6 +839,10 @@ struct Store::Impl {
     wire::Topology topology;
     wire::SpaceCatalog catalog;
     std::unordered_map<std::uint32_t, std::uint64_t> cursors;
+    struct PickerState { FPicker value; std::uint64_t revision = 0; };
+    // Fixed storage: FPicker never allocates memory on a request/bthread.
+    std::array<PickerState, 256> pickers;
+    const std::uint64_t picker_seed = (std::uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
     std::unordered_map<std::string, LiveServer> live_servers;
     struct LiveMeta { std::string endpoint; Clock::time_point seen; wire::MetaObservation status; };
     std::unordered_map<std::string, LiveMeta> live_metas;
@@ -889,6 +923,56 @@ wire::ConfigurationSnapshot Store::configuration_seed() const {
     auto result = impl_->configuration(impl_->topology, impl_->catalog);
     result.set_revision(1);
     return result;
+}
+
+bool Store::ensure_metaspace(wire::ConfigurationSnapshot& snapshot, const std::vector<std::string>& voters) {
+    const std::set<std::string> expected(voters.begin(), voters.end());
+    if (voters.size() != metaspace::replicas || expected.size() != metaspace::replicas)
+        throw Error(wire::INVALID_ARGUMENT, "metaspace requires five distinct storage voters");
+    auto updated = snapshot;
+    auto& topology = *updated.mutable_topology();
+    const std::set<std::string> configured(topology.metadata().voter_endpoints().begin(), topology.metadata().voter_endpoints().end());
+    if (!configured.empty() && configured != expected)
+        throw Error(wire::CONFLICT, "FMaster and FMeta FHA must use the same metaspace storage voters");
+    for (const auto& state : updated.catalog().spaces()) if (state.space().system()) {
+        std::set<std::string> actual;
+        for (const auto& range : state.ranges()) for (const auto& node : range.candidates()) actual.insert(node.endpoint());
+        placement::validate_catalog(updated.catalog()); placement::validate_topology(updated.catalog(), topology);
+        if (actual != expected) throw Error(wire::CONFLICT, "metaspace voter membership changed; explicit consensus migration required");
+        return false;
+    }
+    for (const auto& state : updated.catalog().spaces()) {
+        if (state.space().id() == metaspace::space_id || state.space().name() == metaspace::name)
+            throw Error(wire::CONFLICT, "metaspace identity is occupied; explicit migration required");
+        for (const auto& range : state.ranges()) if (range.end() > metaspace::pg_begin)
+            throw Error(wire::CONFLICT, "reserved metaspace PGs are occupied; explicit migration required");
+    }
+    auto& catalog = *updated.mutable_catalog();
+    auto* state = catalog.add_spaces(); auto* space = state->mutable_space();
+    space->set_name(std::string(metaspace::name)); space->set_id(metaspace::space_id); space->set_system(true);
+    space->set_total_pgs(global_pg_count); space->set_initial_pgs(metaspace::pg_count); space->set_bound_pgs(metaspace::pg_count);
+    auto* spec = space->mutable_spec(); spec->set_replicas(metaspace::replicas); spec->set_chunk_size(metaspace::chunk_bytes);
+    auto* range = state->add_ranges(); range->set_begin(metaspace::pg_begin); range->set_end(global_pg_count); range->set_algorithm_version(1);
+    std::set<std::string> datacenters;
+    for (const auto& endpoint : expected) {
+        const auto node = std::find_if(topology.servers().begin(), topology.servers().end(), [&](const auto& server) { return server.endpoint() == endpoint; });
+        if (node == topology.servers().end()) throw Error(wire::CONFLICT, "metaspace voter is absent from FServer topology: " + endpoint);
+        auto* target = range->add_candidates(); target->set_server_id(node->id()); target->set_endpoint(endpoint); target->set_datacenter(node->datacenter());
+        datacenters.insert(node->datacenter());
+    }
+    spec->mutable_placement_policy()->set_mode(datacenters.size() == 1 ? wire::PlacementPolicy::SINGLE_DATACENTER : wire::PlacementPolicy::BALANCED_DATACENTERS);
+    placement::normalize_spec(*spec);
+    if (configured.empty()) {
+        auto* layout = topology.mutable_metadata(); layout->set_routing_version(2); layout->set_capacity(metaspace::chunk_bytes);
+        for (const auto& endpoint : expected) layout->add_voter_endpoints(endpoint);
+        if (topology.revision() == UINT64_MAX) throw Error(wire::CONFLICT, "topology revision exhausted");
+        topology.set_revision(topology.revision() + 1);
+    }
+    if (catalog.revision() == UINT64_MAX) throw Error(wire::CONFLICT, "catalog revision exhausted");
+    catalog.set_revision(catalog.revision() + 1);
+    normalize(topology, false);
+    placement::validate_catalog(catalog); placement::validate_topology(catalog, topology);
+    snapshot.Swap(&updated); return true;
 }
 
 void Store::apply_configuration(const wire::ConfigurationSnapshot& snapshot) {
@@ -1133,76 +1217,85 @@ void Store::create_space(const wire::CreateSpaceRequest& request, wire::SpaceRes
     auto guard = impl_->lock();
     impl_->check_space_revision(request);
     validate_id(request.name());
-    auto spec = request.spec();
-    placement::normalize_spec(spec);
+    if (request.name() == "metaspace") throw Error(wire::INVALID_ARGUMENT, "metaspace is reserved for FHA");
+    if (request.has_shard_count()) throw Error(wire::INVALID_ARGUMENT, "Space binds PGs only; specify shard_count in CreatePool");
+    auto spec = request.spec(); placement::normalize_spec(spec);
     const auto initial = request.has_initial_pg_count() ? request.initial_pg_count() : 200;
     if (!initial || initial > placement::pg_count) throw Error(wire::INVALID_ARGUMENT, "initial_pg_count must be in 1..10000000");
-    const bool named = impl_->topology.metadata().routing_version() == 2;
-    if (named && (!request.has_shard_count() || !request.shard_count() || request.shard_count() > 256))
-        throw Error(wire::INVALID_ARGUMENT, "named Space requires shard_count in 1..256");
-    if (!named && request.has_shard_count()) throw Error(wire::CONFLICT, "Space shards require metadata routing_version:2; legacy layouts need migration");
     for (const auto& state : impl_->catalog.spaces()) {
         if (state.space().name() != request.name()) continue;
         if (state.space().spec().SerializeAsString() != spec.SerializeAsString() ||
-            (state.space().initial_pgs() ? state.space().initial_pgs() : 200) != initial ||
-            (named && state.space().shard_ids_size() != static_cast<int>(request.shard_count()))) {
+            (state.space().initial_pgs() ? state.space().initial_pgs() : 200) != initial)
             throw Error(wire::CONFLICT, "space already exists with a different specification");
-        }
-        response.Clear();
-        response.mutable_status();
-        response.set_revision(impl_->catalog.revision());
-        *response.mutable_space() = state.space();
-        return;
+        response.Clear(); response.mutable_status(); response.set_revision(impl_->catalog.revision());
+        *response.mutable_space() = state.space(); return;
     }
-    if (impl_->catalog.next_space_id() > 255) throw Error(wire::CONFLICT, "space identifiers exhausted");
+    if (impl_->catalog.next_space_id() >= metaspace::space_id) throw Error(wire::CONFLICT, "space identifiers exhausted");
     auto candidate = impl_->catalog;
-    auto* state = candidate.add_spaces();
-    auto* space = state->mutable_space();
-    space->set_name(request.name());
-    space->set_id(static_cast<std::uint32_t>(candidate.next_space_id()));
-    space->set_total_pgs(placement::pg_count);
-    *space->mutable_spec() = spec;
-    candidate.set_next_space_id(candidate.next_space_id() + 1);
-    space->set_initial_pgs(initial);
+    auto* state = candidate.add_spaces(); auto* space = state->mutable_space();
+    space->set_name(request.name()); space->set_id(static_cast<std::uint32_t>(candidate.next_space_id()));
+    space->set_total_pgs(placement::pg_count); *space->mutable_spec() = spec;
+    candidate.set_next_space_id(candidate.next_space_id() + 1); space->set_initial_pgs(initial);
     impl_->bind_initial(*state, initial);
-    auto nodes = impl_->topology;
-    if (named) {
-        if (!impl_->fha_configuration) throw Error(wire::CONFLICT, "Space shard creation requires replicated configuration");
-        if (request.shard_count() > 256u - nodes.metadata().shards_size()) throw Error(wire::CONFLICT, "cluster metadata shard limit reached");
-        const auto copies = nodes.scheduling().has_replicas() ? nodes.scheduling().replicas() : 2;
-        std::map<std::string, unsigned> load;
-        for (const auto& meta : nodes.fmetas()) if (!meta.disabled() && !meta.draining()) load.emplace(meta.id(), 0);
-        if (load.size() < copies) throw Error(wire::CONFLICT, "not enough enabled FMeta nodes for shard replicas");
-        std::uint32_t next_id = 1;
-        for (const auto& shard : nodes.metadata().shards()) {
-            next_id = std::max(next_id, shard.id() + 1);
-            for (const auto& host : shard.fmeta_ids()) if (load.contains(host)) ++load.at(host);
-        }
-        if (next_id > 257u - request.shard_count()) throw Error(wire::CONFLICT, "metadata shard ID namespace exhausted");
-        space->set_routing_version(2);
-        for (unsigned i = 0; i < request.shard_count(); ++i) {
-            auto* shard = nodes.mutable_metadata()->add_shards(); shard->set_id(next_id++); shard->set_space_id(space->id());
-            shard->set_root_chunk_id("space-" + std::to_string(space->id()) + "-shard-" + std::to_string(shard->id()));
-            shard->set_provisioning(true); space->add_shard_ids(shard->id());
-            std::set<std::string> selected;
-            for (unsigned n = 0; n < copies; ++n) {
-                auto best = load.end();
-                for (auto it = load.begin(); it != load.end(); ++it) if (!selected.contains(it->first) && (best == load.end() || it->second < best->second)) best = it;
-                shard->add_fmeta_ids(best->first); selected.insert(best->first); ++best->second;
-            }
-        }
-        normalize(nodes, false); impl_->validate_reserved_root(nodes);
+    wire::SpaceResponse result; result.mutable_status(); *result.mutable_space() = *space;
+    impl_->publish_catalog(candidate); result.set_revision(impl_->catalog.revision()); response.Swap(&result);
+}
+
+void Store::create_pool(const wire::CreatePoolRequest& request, wire::PoolResponse& response) {
+    auto guard = impl_->lock(); impl_->check_space_revision(request);
+    validate_id(request.name()); validate_id(request.space());
+    if (request.name() == "metaspace" || request.space() == "metaspace") throw Error(wire::INVALID_ARGUMENT, "metaspace is reserved for FHA");
+    if (!request.shard_count() || request.shard_count() > 256) throw Error(wire::INVALID_ARGUMENT, "Pool requires shard_count in 1..256");
+    const auto& space = impl_->read_space(request.space()).space();
+    if (space.system()) throw Error(wire::INVALID_ARGUMENT, "Pool cannot bind a system Space");
+    if (impl_->topology.metadata().routing_version() != 2 || !impl_->fha_configuration)
+        throw Error(wire::CONFLICT, "Pool creation requires named routing and replicated configuration");
+    for (const auto& pool : impl_->catalog.pools()) if (pool.name() == request.name()) {
+        if (pool.space() != request.space() || pool.shard_ids_size() != static_cast<int>(request.shard_count()))
+            throw Error(wire::CONFLICT, "Pool already exists with different Space or Shard count");
+        response.Clear(); response.mutable_status(); response.set_revision(impl_->catalog.revision()); *response.mutable_pool() = pool; return;
     }
-    wire::SpaceResponse result;
-    result.mutable_status();
-    *result.mutable_space() = *space;
-    if (named) {
-        if (nodes.revision() == UINT64_MAX || candidate.revision() == UINT64_MAX) throw Error(wire::CONFLICT, "configuration revision exhausted");
-        nodes.set_revision(nodes.revision() + 1); candidate.set_revision(candidate.revision() + 1);
-        impl_->commit_configuration(nodes, candidate);
-        impl_->topology.Swap(&nodes); impl_->catalog.Swap(&candidate);
-    } else impl_->publish_catalog(candidate);
-    result.set_revision(impl_->catalog.revision());
+    auto nodes = impl_->topology; auto candidate = impl_->catalog;
+    if (request.shard_count() > 256u - nodes.metadata().shards_size() || candidate.next_pool_id() == UINT64_MAX)
+        throw Error(wire::CONFLICT, "Pool/Shard identifiers exhausted");
+    const auto copies = nodes.scheduling().has_replicas() ? nodes.scheduling().replicas() : 2;
+    std::map<std::string, unsigned> load;
+    for (const auto& meta : nodes.fmetas()) if (!meta.disabled() && !meta.draining()) load.emplace(meta.id(), 0);
+    if (load.size() < copies) throw Error(wire::CONFLICT, "not enough enabled FMeta nodes for shard replicas");
+    std::uint32_t next_id = 1;
+    for (const auto& shard : nodes.metadata().shards()) {
+        next_id = std::max(next_id, shard.id() + 1);
+        for (const auto& host : shard.fmeta_ids()) if (load.contains(host)) ++load.at(host);
+    }
+    if (next_id > 257u - request.shard_count()) throw Error(wire::CONFLICT, "metadata shard ID namespace exhausted");
+    auto* pool = candidate.add_pools(); pool->set_name(request.name()); pool->set_id(candidate.next_pool_id());
+    candidate.set_next_pool_id(candidate.next_pool_id() + 1); pool->set_space(space.name()); pool->set_space_id(space.id()); pool->set_routing_version(2);
+    for (unsigned i = 0; i < request.shard_count(); ++i) {
+        auto* shard = nodes.mutable_metadata()->add_shards(); shard->set_id(next_id++); shard->set_space_id(space.id()); shard->set_pool_id(pool->id());
+        shard->set_root_chunk_id("pool-" + std::to_string(pool->id()) + "-shard-" + std::to_string(shard->id()));
+        shard->set_provisioning(true); pool->add_shard_ids(shard->id());
+        std::set<std::string> selected;
+        for (unsigned n = 0; n < copies; ++n) {
+            auto best = load.end();
+            for (auto it = load.begin(); it != load.end(); ++it) if (!selected.contains(it->first) && (best == load.end() || it->second < best->second)) best = it;
+            shard->add_fmeta_ids(best->first); selected.insert(best->first); ++best->second;
+        }
+    }
+    normalize(nodes, false); impl_->validate_reserved_root(nodes);
+    if (nodes.revision() == UINT64_MAX || candidate.revision() == UINT64_MAX) throw Error(wire::CONFLICT, "configuration revision exhausted");
+    nodes.set_revision(nodes.revision() + 1); candidate.set_revision(candidate.revision() + 1);
+    wire::PoolResponse result; result.mutable_status(); *result.mutable_pool() = *pool; result.set_revision(candidate.revision());
+    impl_->commit_configuration(nodes, candidate); impl_->topology.Swap(&nodes); impl_->catalog.Swap(&candidate); response.Swap(&result);
+}
+wire::Pool Store::pool_metadata(const std::string& name) const {
+    auto guard = impl_->lock(); impl_->ensure_available(); validate_id(name);
+    for (const auto& pool : impl_->catalog.pools()) if (pool.name() == name) return pool;
+    throw Error(wire::NOT_FOUND, "Pool not found");
+}
+void Store::list_pools(const wire::ListPoolsRequest& request, wire::ListPoolsResponse& response) const {
+    auto guard = impl_->lock(); impl_->ensure_available(); wire::ListPoolsResponse result; result.mutable_status(); result.set_revision(impl_->catalog.revision());
+    for (const auto& pool : impl_->catalog.pools()) if ((request.name().empty() || request.name() == pool.name()) &&
+        (request.space().empty() || request.space() == pool.space())) *result.add_pools() = pool;
     response.Swap(&result);
 }
 
@@ -1221,6 +1314,7 @@ void Store::bind_pgs(const wire::BindPGsRequest& request, wire::SpaceResponse& r
     auto guard = impl_->lock();
     impl_->check_space_revision(request);
     const auto old = impl_->find_space(request.name());
+    if (old.space().system()) throw Error(wire::INVALID_ARGUMENT, "system Space PGs cannot be rebound");
     auto updated = old;
     impl_->bind_range(updated, request.start(), request.count());
     if (updated.SerializeAsString() != old.SerializeAsString()) {
@@ -1245,6 +1339,7 @@ void Store::unbind_pgs(const wire::BindPGsRequest& request, wire::SpaceResponse&
         throw Error(wire::INVALID_ARGUMENT, "PG interval must be nonempty and within 0..9999999");
     }
     const auto old = impl_->find_space(request.name());
+    if (old.space().system()) throw Error(wire::INVALID_ARGUMENT, "system Space PGs cannot be rebound");
     auto updated = old;
     updated.clear_ranges();
     const auto end = request.start() + request.count();
@@ -1338,6 +1433,7 @@ void Store::allocate_blobs(const wire::AllocateBlobsRequest& request, wire::Allo
     auto guard = impl_->lock();
     impl_->require_legacy_blob_allocator();
     const auto& state = impl_->find_space(request.name());
+    if (state.space().system()) throw Error(wire::INVALID_ARGUMENT, "metaspace is reserved for FHA");
     const auto count = request.count() ? request.count() : 1;
     if (count > 1024) throw Error(wire::INVALID_ARGUMENT, "Blob allocation count must be in 1..1024");
     if (!state.space().bound_pgs()) throw Error(wire::CONFLICT, "space has no bound PGs");
@@ -1359,6 +1455,7 @@ void Store::create_blob(const wire::CreateBlobRequest& request, wire::CreateBlob
     auto guard = impl_->lock();
     impl_->require_legacy_blob_allocator();
     const auto& state = impl_->find_space(request.space());
+    if (state.space().system()) throw Error(wire::INVALID_ARGUMENT, "metaspace is reserved for FHA");
     const auto count = request.has_preallocate_chunks() ? request.preallocate_chunks() : 1;
     if (!count || count > 1024) throw Error(wire::INVALID_ARGUMENT, "preallocate_chunks must be in 1..1024");
     if (!state.space().bound_pgs()) throw Error(wire::CONFLICT, "space has no bound PGs");
@@ -1382,6 +1479,7 @@ void Store::allocate_chunks(const wire::AllocateChunksRequest& request, wire::Al
     auto guard = impl_->lock();
     impl_->require_legacy_blob_allocator();
     const auto& state = impl_->find_space(request.name());
+    if (state.space().system()) throw Error(wire::INVALID_ARGUMENT, "metaspace is reserved for FHA");
     const auto count = request.count() ? request.count() : 1;
     if (count > 1024) throw Error(wire::INVALID_ARGUMENT, "chunk count must be in 1..1024");
     if (!state.space().bound_pgs()) throw Error(wire::CONFLICT, "space has no bound PGs");
@@ -1400,6 +1498,7 @@ void Store::locate_chunk(const wire::LocateChunkRequest& request, wire::LocateCh
     const auto id = placement::decode_id(request.chunk_id());
     auto guard = impl_->lock();
     const auto& state = impl_->find_space(request.name());
+    if (state.space().system()) throw Error(wire::INVALID_ARGUMENT, "metaspace is reserved for FHA");
     if (id.space != state.space().id() || !placement::owns_blob(state, id.sequence) || !placement::owns_pg(state, id.pg)) {
         throw Error(wire::NOT_FOUND, "chunk ID does not belong to this space's allocated namespace");
     }
@@ -1413,9 +1512,10 @@ void Store::locate_chunk(const wire::LocateChunkRequest& request, wire::LocateCh
 }
 
 void Store::plan_blob(const std::string& space, std::uint64_t seq_id, std::uint32_t chunk_count,
-                      wire::CreateBlobResponse& response) const {
+                      wire::CreateBlobResponse& response, PGSelection selection) const {
     auto guard = impl_->lock();
     const auto& state = impl_->read_space(space);
+    if (state.space().system()) throw Error(wire::INVALID_ARGUMENT, "metaspace is reserved for FHA");
     if (!seq_id || seq_id > ChunkId::max_sequence) throw Error(wire::INVALID_ARGUMENT, "Blob sequence must be in 1..2^48-1");
     if (chunk_count > 1024) throw Error(wire::INVALID_ARGUMENT, "planned chunk count must be in 0..1024");
     if (!state.space().bound_pgs()) throw Error(wire::CONFLICT, "space has no bound PGs");
@@ -1427,20 +1527,26 @@ void Store::plan_blob(const std::string& space, std::uint64_t seq_id, std::uint3
     blob->set_space_id(state.space().id());
     blob->set_space_name(state.space().name());
     *blob->mutable_spec() = state.space().spec();
-    blob->set_start_cursor(placement::initial_cursor(state, seq_id));
+    auto* shared_picker = selection == PGSelection::Balanced ? &impl_->picker_for(state) : nullptr;
+    auto picker = shared_picker ? *shared_picker : FPicker{};
+    blob->set_start_cursor(shared_picker ? 0 : placement::initial_cursor(state, seq_id));
     blob->set_chunk_count(chunk_count);
     blob->set_revision(1);
     const std::optional<std::uint64_t> next = chunk_count ?
-        impl_->chunk_routes(state, seq_id, blob->start_cursor(), chunk_count, *result.mutable_chunks()) :
+        impl_->chunk_routes(state, seq_id, blob->start_cursor(), chunk_count, *result.mutable_chunks(), shared_picker ? &picker : nullptr) :
         std::optional<std::uint64_t>{blob->start_cursor()};
-    if (next) { result.set_next_cursor(*next); blob->set_next_cursor(*next); }
+    if (shared_picker && chunk_count) blob->set_start_cursor(hash_chunk_index(ChunkId::parse(result.chunks(0).chunk_id()).index));
+    else if (shared_picker) blob->set_start_cursor(placement::initial_cursor(state, seq_id));
+    if (next) { result.set_next_cursor(chunk_count ? *next : blob->start_cursor()); blob->set_next_cursor(result.next_cursor()); }
     response.Swap(&result);
+    if (shared_picker) *shared_picker = picker;
 }
 
 void Store::plan_blob_chunks(const wire::AllocateChunksRequest& request, std::uint32_t expected_space_id,
-                             wire::AllocateChunksResponse& response) const {
+                             wire::AllocateChunksResponse& response, PGSelection selection) const {
     auto guard = impl_->lock();
     const auto& state = impl_->read_space(request.name());
+    if (state.space().system()) throw Error(wire::INVALID_ARGUMENT, "metaspace is reserved for FHA");
     if (expected_space_id > 255 || !request.seq_id() || request.seq_id() > ChunkId::max_sequence) {
         throw Error(wire::INVALID_ARGUMENT, "invalid expected Space ID or Blob sequence");
     }
@@ -1452,9 +1558,12 @@ void Store::plan_blob_chunks(const wire::AllocateChunksRequest& request, std::ui
     wire::AllocateChunksResponse result;
     result.mutable_status();
     result.set_revision(impl_->catalog.revision());
-    const auto next = impl_->chunk_routes(state, request.seq_id(), request.start_cursor(), count, *result.mutable_chunks());
+    auto* shared_picker = selection == PGSelection::Balanced ? &impl_->picker_for(state) : nullptr;
+    auto picker = shared_picker ? *shared_picker : FPicker{};
+    const auto next = impl_->chunk_routes(state, request.seq_id(), request.start_cursor(), count, *result.mutable_chunks(), shared_picker ? &picker : nullptr);
     if (next) result.set_next_cursor(*next);
     response.Swap(&result);
+    if (shared_picker) *shared_picker = picker;
 }
 
 void Store::locate_allocated_chunk(const wire::LocateChunkRequest& request, std::uint32_t expected_space_id,
@@ -1462,6 +1571,7 @@ void Store::locate_allocated_chunk(const wire::LocateChunkRequest& request, std:
     const auto id = placement::decode_id(request.chunk_id());
     auto guard = impl_->lock();
     const auto& state = impl_->read_space(request.name());
+    if (state.space().system()) throw Error(wire::INVALID_ARGUMENT, "metaspace is reserved for FHA");
     if (expected_space_id > 255) throw Error(wire::INVALID_ARGUMENT, "expected Space ID exceeds 8 bits");
     if (state.space().id() != expected_space_id) throw Error(wire::CONFLICT, "local Space ID does not match the FHA Blob catalog");
     if (id.space != state.space().id() || !placement::owns_pg(state, id.pg)) {
@@ -1571,7 +1681,7 @@ void Store::plan_recoveries(std::uint64_t now, std::uint64_t grace, std::uint32_
         impl_->recovery_scan_space %= impl_->catalog.spaces_size();
         const auto space_index = impl_->recovery_scan_space;
         const auto& state = impl_->catalog.spaces(static_cast<int>(space_index));
-        const auto next = placement::next_cursor(state, impl_->recovery_scan_pg);
+        const auto next = state.space().system() ? std::nullopt : placement::next_cursor(state, impl_->recovery_scan_pg);
         if (!next || *next >= placement::pg_count) {
             ++impl_->recovery_scan_space; impl_->recovery_scan_pg = 0;
             if (++empty_spaces >= static_cast<unsigned>(impl_->catalog.spaces_size())) break;

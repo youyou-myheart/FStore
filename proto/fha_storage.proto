@@ -11,13 +11,14 @@ enum Code {
   NOT_FOUND = 5;
 }
 message Status { Code code = 1; string message = 2; }
-message CreateRequest { string space = 1; string chunk_id = 2; uint64 capacity = 3; }
+message CreateRequest { string space = 1; string chunk_id = 2; uint64 capacity = 3; optional uint32 pg_id = 4; }
 message CreateResponse { Status status = 1; }
 message ReadRequest {
   string space = 1;
   string chunk_id = 2;
   // Return metadata only; data must be empty in this mode.
   bool head_only = 3;
+  optional uint32 pg_id = 4;
 }
 message ReadResponse {
   Status status = 1;
@@ -34,6 +35,7 @@ message WriteRequest {
   uint64 length = 4;
   bytes data = 5;
   bool seal = 6;
+  optional uint32 pg_id = 7;
 }
 message WriteResponse { Status status = 1; }
 

@@ -46,7 +46,8 @@ public:
 
 class FileReplica final : public Replica {
 public:
-    explicit FileReplica(const std::filesystem::path& directory);
+    // pg_layout is used by FServer; flat mode remains for local replicas/tools.
+    explicit FileReplica(const std::filesystem::path& directory, bool pg_layout = false);
     ~FileReplica() override;
     FileReplica(const FileReplica&) = delete;
     FileReplica& operator=(const FileReplica&) = delete;

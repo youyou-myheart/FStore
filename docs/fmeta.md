@@ -1,13 +1,13 @@
 # FMaster / FMeta 分离
 
-新建 Space 可指定 Shard 数并自动分配、初始化和启动，Blob 按名称路由，Shard 同时提供分布式用户 KV。新集群使用 `routing_version: 2`，配置、SDK、CLI 与限制见 [Space Shard 与分布式 KV](distributed_kv.md)。本文中的固定全局桶和手工 bootstrap 示例保留给旧布局。
+新建 Space 只绑定 PG；新建 Pool 必须指定 Space 和 Shard 数，自动分配、初始化和启动 Shard，Blob 按名称路由，Shard 同时提供分布式用户 KV。新集群使用 `routing_version: 2`，配置、SDK、CLI 与限制见 [Pool、Space 与分布式 KV](distributed_kv.md)。本文中的固定全局桶和手工 bootstrap 示例保留给旧布局。
 
 | 模块 | 职责 | 持久化与高可用 |
 |---|---|---|
-| FMaster | FServer、盘、FMeta、shard 承载关系、Space、PG、修复调度 | 独立的一组 FHA，配置通过复制 KV 提交；本地文件仅作备份 |
+| FMaster | FServer、盘、FMeta、shard 承载关系、Space、Pool、PG、修复调度 | 独立的一组 FHA，配置通过复制 KV 提交；本地文件仅作备份 |
 | FConfigSync | 将已提交的资源配置和 FServer 健康观测推送到 FMeta | 按 ACK 基线增量传递，全量兜底、断线重试、ACK 状态 |
 | FMeta | Blob 序号、Blob 元数据、准确 Chunk ID、续分配游标、重试记录 | 每个业务 Shard 下接独立 KV → FHA → LOG/FSM；同一进程可承载多组 shard |
-| FServer | 用户 Chunk 数据、盘状态、PG 修复；独立 meta space 保存 FHA 文件 | Chunk 文件、五副本元数据条件写 |
+| FServer | 用户 Chunk 数据、盘状态、PG 修复；系统 metaspace 保存 FHA 文件 | Chunk 文件、五副本元数据条件写 |
 
 ```mermaid
 flowchart TD
@@ -21,7 +21,7 @@ flowchart TD
   KV --> FHA[fha::Instance]
   FHA --> LOG[LOG：日志与 checkpoint]
   FHA --> FSM[FSM：内存 KV 状态机]
-  LOG --> MetaSpace[五副本 meta space]
+  LOG --> MetaSpace[五副本 metaspace]
   Master --> TopoKV[拓扑 KV]
   TopoKV --> TopoFHA[独立拓扑 FHA]
 ```
@@ -46,7 +46,7 @@ FMeta 的主备进程与五个存储投票节点是两种角色。例如两个 F
 
 ## 启动配置
 
-先启动五个 FServer。以下示例使用 `127.0.0.1:8100..8104`，分别设置 `--server-id=s0..s4`。FMaster 的 `cluster.pbtxt` 可以同时导入已有的 `servers { ... disks { ... } }` 和下列资源；数据分配需要完整的 FServer/盘配置和成功的心跳探测。
+先启动五个 FServer。以下示例使用 `127.0.0.1:8100..8104`，分别设置 `--server-id=s0..s4`。FMaster 的 `cluster.pbtxt` 必须登记五个元数据存储节点的 `servers { ... disks { ... } }` ，并可导入下列资源；数据分配需要完整的 FServer/盘配置和成功的心跳探测。
 
 ```protobuf
 cluster_id: "cluster-a"
@@ -245,3 +245,5 @@ FSTORE_SPLIT_ARTIFACT_DIR=/tmp/fstore-split-run \
 `fconfig_delta` 覆盖嵌套字段修改、字段清空、PG 列表追加/删除、乱序/损坏 patch 拒绝、schema/大小回退、历史缓存淘汰和 ACK 匹配。FMeta UT 补充增量乱序、丢 ACK 重试、无效消息不续期、重启全量恢复；分离 onebox 验证实际使用 delta/refresh，FMeta 重启及 FMaster 接管后自动全量重建基线。测试中的 1,000 个 PG 覆盖记录样例为全量 75,720 字节、稀疏增量 179 字节、无健康观测的刷新 11 字节；这些是编码大小，不是吞吐或延迟基准。
 
 `shard_scheduler` 覆盖策略优先级、均衡收敛、目标过滤、先加后删、日志落后/代际不符、故障宽限期、冷却、暂停、超时、人工修改、失效观测和切主重试。`shard_scheduler_onebox` 启动 2 个 FMaster、4 个 FMeta、5 个 FServer、4 个 Shard，验证迁移中 FMaster 故障接续、承载与 Leader 均衡、drain、FMeta 故障与恢复，以及所有目标 FSM 的准确 Blob/Chunk 映射。可通过 `FSTORE_SCHEDULER_ARTIFACT_DIR` 保留现场。
+
+所有 FHA（包含拓扑 FHA）的存储节点必须与系统 metaspace PG 的五副本一致，初始化与升级约束见 [metaspace](metaspace.md)。

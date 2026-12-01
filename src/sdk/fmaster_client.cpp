@@ -188,6 +188,14 @@ wire::ListPGPoolResponse Client::list_pg_pool(const wire::ListPGPoolRequest& req
     return response;
 }
 
+wire::PoolResponse Client::create_pool(const wire::CreatePoolRequest& request) const {
+    wire::PoolResponse response; brpc::Controller controller;
+    impl_->stub.CreatePool(&controller, &request, &response, nullptr); check_response(controller, response); return response;
+}
+wire::ListPoolsResponse Client::list_pools(const wire::ListPoolsRequest& request) const {
+    wire::ListPoolsResponse response; brpc::Controller controller;
+    impl_->stub.ListPools(&controller, &request, &response, nullptr); check_response(controller, response); return response;
+}
 wire::ListSpacesResponse Client::list_spaces(const wire::ListSpacesRequest& request) const {
     wire::ListSpacesResponse response;
     brpc::Controller controller;

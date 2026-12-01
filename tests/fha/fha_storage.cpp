@@ -1,4 +1,5 @@
 #include "fha/fha_storage.hpp"
+#include "common/metaspace.hpp"
 #include "support/unit.hpp"
 
 #include <barrier>
@@ -345,9 +346,43 @@ void failure_latch_requires_restart_even_after_repair() {
     fha::FileReplica restarted(root.path); restarted.write("log", 7, "!");
     check(restarted.read("log").data == "payload!", "restart did not clear a repaired persistence failure");
 }
+void metaspace_pg_migration_and_restart() {
+    Directory root;
+    { fha::FileReplica old(root.path); old.create("log", 128); old.write("log", 0, "durable"); }
+    const auto original = bytes(root.path / "log.meta");
+    const auto pg = chunkstore::metaspace::pg("log");
+    const auto path = root.path / ("pg-" + std::to_string(pg)) / "log.meta";
+    {
+        fha::FileReplica migrated(root.path, true);
+        check(!fs::exists(root.path / "log.meta") && bytes(path) == original, "PG migration rewrote committed records");
+        check(migrated.read("log").data == "durable", "migration lost log");
+        migrated.write("log", 7, "-next");
+        // A valid opaque ID can itself start with pg-.
+        migrated.create("pg-123", 128); migrated.write("pg-123", 0, "other", true);
+    }
+    // Simulate a mixed-layout restart after only some files were migrated.
+    fs::rename(path, root.path / "log.meta");
+    {
+        fha::FileReplica restarted(root.path, true);
+        check(restarted.read("log").data == "durable-next" && restarted.read("pg-123").sealed, "mixed-layout restart lost state");
+    }
+    const auto wrong = root.path / ("pg-" + std::to_string(pg == 9999999 ? 9999800 : pg + 1));
+    fs::create_directories(wrong); fs::rename(path, wrong / "log.meta");
+    unit::expect<fha::Corrupt>([&] { fha::FileReplica bad(root.path, true); });
+    fs::rename(wrong / "log.meta", path);
+    // Conflicting old/new copies must never silently overwrite either copy.
+    save(root.path / "log.meta", original);
+    unit::expect<fha::Corrupt>([&] { fha::FileReplica bad(root.path, true); });
+    check(bytes(root.path / "log.meta") == original && bytes(path).size() > original.size(), "migration overwrote a collision");
+    fs::remove(root.path / "log.meta");
+    save(path, std::string_view(bytes(path)).substr(0, original.size() + 3));
+    fha::FileReplica recovered(root.path, true);
+    check(recovered.read("log").data == "durable" && bytes(path) == original, "PG layout did not truncate incomplete tail");
+}
+
 }
 int main() {
-    return unit::run({{"conditional_append_and_retry", conditional_append_and_retry},
+    return unit::run({{"metaspace PG migration and restart", metaspace_pg_migration_and_restart}, {"conditional_append_and_retry", conditional_append_and_retry},
         {"head_length_and_default_compatibility", head_length_and_default_compatibility}, {"concurrent_cas", concurrent_cas},
         {"seal_and_restart", seal_and_restart}, {"incomplete_tail_recovery", incomplete_tail_recovery},
         {"corruption_fails_closed", corruption_fails_closed}, {"directory_lock_and_symlinks", directory_lock_and_symlinks},

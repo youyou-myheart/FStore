@@ -93,7 +93,8 @@ message MetadataShard {
   string root_chunk_id = 2;
   repeated MetadataBucketRange buckets = 3;
   repeated string fmeta_ids = 4;
-  optional uint32 space_id = 5; // Present for named Space shards.
+  optional uint32 space_id = 5; // Backing data Space; legacy named Space when pool_id is absent.
+  optional uint64 pool_id = 7; // Exclusive metadata namespace owner.
   bool provisioning = 6; // FMaster must initialize the fresh root before elections.
 }
 // Static storage/bucket identity; hosting FMeta assignments can change online.
@@ -102,7 +103,7 @@ message MetadataLayout {
   repeated string voter_endpoints = 2;
   uint64 capacity = 3;
   repeated MetadataShard shards = 4;
-  uint32 routing_version = 5; // 0: legacy global buckets; 2: Space/name hashing.
+  uint32 routing_version = 5; // 0: legacy global buckets; 2: Pool/name hashing (legacy named Spaces remain readable).
 }
 message SetMetaRequest { FMeta meta = 1; optional uint64 expected_revision = 2; }
 message RemoveMetaRequest { string id = 1; optional uint64 expected_revision = 2; }
@@ -285,6 +286,8 @@ service FMasterService {
   rpc UnbindPGs(BindPGsRequest) returns (SpaceResponse);
   rpc ListPGPool(ListPGPoolRequest) returns (ListPGPoolResponse);
   rpc ListSpaces(ListSpacesRequest) returns (ListSpacesResponse);
+  rpc CreatePool(CreatePoolRequest) returns (PoolResponse);
+  rpc ListPools(ListPoolsRequest) returns (ListPoolsResponse);
   rpc ListPGs(ListPGsRequest) returns (ListPGsResponse);
   rpc AllocateChunks(AllocateChunksRequest) returns (AllocateChunksResponse);
   rpc AllocateBlobs(AllocateBlobsRequest) returns (AllocateBlobsResponse);
@@ -317,9 +320,10 @@ message Space {
   SpaceSpec spec = 3;
   uint32 total_pgs = 4; // Fixed GLOBAL namespace: 10,000,000 PGs.
   uint32 bound_pgs = 5; // Number of PGs bound to this Space, not a prefix length.
-  repeated uint32 shard_ids = 6; // Immutable ordered name/key hash destinations.
+  repeated uint32 shard_ids = 6; // Legacy named-Space layout; new Shards belong to Pool.
   uint32 routing_version = 7;
   uint32 initial_pgs = 8;
+  bool system = 9; // Reserved internal Space, unavailable to user operations.
 }
 message ReplicaTarget {
   string server_id = 1;
@@ -343,9 +347,26 @@ message CreateSpaceRequest {
   SpaceSpec spec = 2;
   reserved 3; // Never reuse the former PG field tag.
   optional uint64 expected_revision = 4; // Space catalog revision, not topology revision.
-  optional uint32 shard_count = 5; // Required in named-routing mode; 1..256 cluster-wide.
+  optional uint32 shard_count = 5; // Retained only to explicitly reject old create-Space requests.
   optional uint32 initial_pg_count = 6; // Default 200, allocated from globally free PGs.
 }
+message Pool {
+  string name = 1;
+  uint64 id = 2;
+  string space = 3;
+  uint32 space_id = 4;
+  repeated uint32 shard_ids = 5; // Immutable ordered name/key hash destinations.
+  uint32 routing_version = 6;
+}
+message CreatePoolRequest {
+  string name = 1;
+  string space = 2;
+  uint32 shard_count = 3;
+  optional uint64 expected_revision = 4; // Shared resource catalog revision.
+}
+message PoolResponse { Status status = 1; uint64 revision = 2; Pool pool = 3; }
+message ListPoolsRequest { string name = 1; string space = 2; }
+message ListPoolsResponse { Status status = 1; uint64 revision = 2; repeated Pool pools = 3; }
 message BindPGsRequest {
   string name = 1;
   uint32 start = 2; // Global PG ID, inclusive.
@@ -396,6 +417,7 @@ message AllocateChunksRequest {
   // Legacy mode chooses a deterministic initial start when omitted.
   optional uint64 start_cursor = 4;
   string request_id = 5; // Optional stable retry identity in FHA mode.
+  string pool = 6;
 }
 message AllocateChunksResponse {
   Status status = 1;
@@ -416,6 +438,8 @@ message Blob {
   uint64 created_unix_ms = 9;
   SpaceSpec spec = 10;
   string blob_name = 11;
+  optional uint64 pool_id = 12;
+  string pool_name = 13;
 }
 message AllocateBlobsRequest {
   string name = 1;
@@ -431,7 +455,8 @@ message CreateBlobRequest {
   optional uint32 preallocate_chunks = 2; // Default 1; explicit values must be 1..1024.
   optional uint32 shard_id = 3;
   string request_id = 4;
-  string blob_name = 5; // Required in named Space mode; unique within Space.
+  string blob_name = 5; // Unique within Pool; legacy named Space when pool is absent.
+  string pool = 6;
 }
 message CreateBlobResponse {
   Status status = 1;
@@ -447,6 +472,7 @@ message GetBlobRequest {
   string space = 2;
   bool allow_stale = 3;
   string blob_name = 4; // May resolve by name instead of seq_id.
+  string pool = 5;
 }
 message GetBlobResponse {
   Status status = 1;
@@ -460,6 +486,7 @@ message ListBlobChunksRequest {
   optional uint64 after_cursor = 3; // Exclusive hash(index) cursor, not an index.
   uint32 limit = 4; // Default 100, maximum 1,024.
   bool allow_stale = 5;
+  string pool = 6;
 }
 message ListBlobChunksResponse {
   Status status = 1;
@@ -469,7 +496,7 @@ message ListBlobChunksResponse {
   uint64 applied_lsn = 5;
   bool leader = 6;
 }
-message LocateChunkRequest { string name = 1; string chunk_id = 2; }
+message LocateChunkRequest { string name = 1; string chunk_id = 2; string pool = 3; }
 message LocateChunkResponse { Status status = 1; uint64 revision = 2; ChunkRoute chunk = 3; }
 
 // Internal durable metadata. An immutable pool per bound global PG range makes
@@ -500,6 +527,8 @@ message SpaceCatalog {
   // cannot resume its independent sequence allocator and reuse assigned IDs.
   bool fha_blob_catalog = 8;
   bool fha_configuration = 9; // Local files cannot independently mutate this catalog.
+  repeated Pool pools = 10;
+  uint64 next_pool_id = 11;
 }
 
 // One atomic KV value covers topology, placement and durable recovery progress.

@@ -1,5 +1,6 @@
 #include "common/topology/fmaster_placement.hpp"
 #include "common/chunk_id.hpp"
+#include "common/metaspace.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -126,7 +127,15 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
                 space.name().find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == std::string::npos,
                 "invalid space name");
         require(names.insert(space.name()).second && ids.insert(space.id()).second &&
-                space.id() < catalog.next_space_id(), "invalid or duplicate space identity");
+                (space.system() ? space.id() == metaspace::space_id : space.id() < catalog.next_space_id()), "invalid or duplicate space identity");
+        if (space.system()) {
+            require(space.name() == metaspace::name && space.spec().replicas() == metaspace::replicas &&
+                space.spec().chunk_size() == metaspace::chunk_bytes && space.routing_version() == 0 &&
+                state.blob_sequences().empty() && state.overrides().empty() && state.ranges_size() == 1 &&
+                state.ranges(0).begin() == metaspace::pg_begin && state.ranges(0).end() == global_pg_count &&
+                state.ranges(0).candidates_size() == static_cast<int>(metaspace::replicas) &&
+                space.initial_pgs() == metaspace::pg_count, "invalid system metaspace");
+        } else require(space.name() != metaspace::name, "metaspace must be a system Space");
         std::uint64_t previous_sequence = 0;
         for (const auto& range : state.blob_sequences()) {
             require(range.begin() > previous_sequence && range.end() >= range.begin() &&
@@ -177,6 +186,17 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
             group(check, pg.id()); previous_pg = pg.id();
         }
 
+    }
+    std::set<std::string> pool_names; std::set<std::uint64_t> pool_ids;
+    for (const auto& pool : catalog.pools()) {
+        require(!pool.name().empty() && pool.name().size() <= 64 && pool.name() != "metaspace" &&
+            pool.name().find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == std::string::npos &&
+            pool_names.insert(pool.name()).second && pool_ids.insert(pool.id()).second && pool.id() < catalog.next_pool_id(), "invalid Pool identity");
+        const auto found = std::find_if(catalog.spaces().begin(), catalog.spaces().end(), [&](const auto& state) { return state.space().name() == pool.space(); });
+        require(found != catalog.spaces().end() && found->space().id() == pool.space_id() && !found->space().system() && pool.space() != "metaspace", "Pool references an invalid/system Space");
+        require(pool.routing_version() == 2 && !pool.shard_ids().empty(), "invalid Pool routing layout");
+        std::uint32_t prior = 0;
+        for (auto id : pool.shard_ids()) { require(id > prior && id <= 256 && all_shards.insert(id).second, "duplicate or invalid Pool shard"); prior = id; }
     }
     std::uint64_t previous_job = 0;
     std::set<std::pair<std::string, std::uint32_t>> pending;
@@ -239,16 +259,31 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
 }
 
 void validate_topology(const wire::SpaceCatalog& catalog, const wire::Topology& topology) {
-    std::map<std::uint32_t, std::uint32_t> assigned;
+    for (const auto& state : catalog.spaces()) if (state.space().system()) {
+        std::set<std::string> members;
+        for (const auto& node : state.ranges(0).candidates()) members.insert(node.endpoint());
+        const std::set<std::string> voters(topology.metadata().voter_endpoints().begin(), topology.metadata().voter_endpoints().end());
+        require(members == voters, "FMeta FHA voters must match metaspace PG membership");
+    }
+    struct Owner { std::uint32_t space; std::optional<std::uint64_t> pool; };
+    std::map<std::uint32_t, Owner> assigned;
     for (const auto& state : catalog.spaces()) {
         const auto& space = state.space();
-        require((space.routing_version() == 2) == (topology.metadata().routing_version() == 2), "Space/topology routing versions differ");
-        for (auto id : space.shard_ids()) assigned.emplace(id, space.id());
+        if (space.routing_version() == 2) require(topology.metadata().routing_version() == 2, "legacy named-Space topology mismatch");
+        for (auto id : space.shard_ids()) assigned.emplace(id, Owner{space.id(), std::nullopt});
+    }
+    for (const auto& pool : catalog.pools()) {
+        require(topology.metadata().routing_version() == 2, "Pool requires named metadata layout");
+        for (auto id : pool.shard_ids()) require(assigned.emplace(id, Owner{pool.space_id(), pool.id()}).second, "Shard has multiple owners");
     }
     if (topology.metadata().routing_version() == 2) {
-        require(assigned.size() == static_cast<std::size_t>(topology.metadata().shards_size()), "Space/Shard ownership incomplete");
-        for (const auto& shard : topology.metadata().shards()) require(shard.has_space_id() && assigned.contains(shard.id()) &&
-            assigned.at(shard.id()) == shard.space_id(), "Shard belongs to another Space");
+        require(assigned.size() == static_cast<std::size_t>(topology.metadata().shards_size()), "Pool/Shard ownership incomplete");
+        for (const auto& shard : topology.metadata().shards()) {
+            require(shard.has_space_id() && assigned.contains(shard.id()), "Shard owner is missing");
+            const auto& owner = assigned.at(shard.id());
+            require(owner.space == shard.space_id() && owner.pool.has_value() == shard.has_pool_id() &&
+                (!owner.pool || *owner.pool == shard.pool_id()), "Shard belongs to another Pool/Space");
+        }
     }
     std::unordered_map<std::string, const wire::FServer*> servers;
     for (const auto& server : topology.servers()) servers.emplace(server.id(), &server);

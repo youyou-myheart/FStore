@@ -155,10 +155,10 @@ void verify_limits(const fs::path& root) {
     {
         master::Store store(root / "space-limit", {}, std::chrono::minutes(5));
         node(store, 1, "a"); node(store, 2, "a"); node(store, 3, "a");
-        for (unsigned id = 0; id <= 255; ++id) {
+        for (unsigned id = 0; id < 255; ++id) {
             wire::SpaceResponse response;
             store.create_space(creation("s" + std::to_string(id), wire::PlacementPolicy::SINGLE_DATACENTER), response);
-            check(response.space().id() == id && response.space().bound_pgs() == 200, "8-bit Space/default PG binding incorrect");
+            check(response.space().id() == id && response.space().bound_pgs() == 200, "user Space ID/default PG binding incorrect (255 is reserved)");
         }
         wire::SpaceResponse response;
         rejected([&] { store.create_space(creation("overflow", wire::PlacementPolicy::SINGLE_DATACENTER), response); });

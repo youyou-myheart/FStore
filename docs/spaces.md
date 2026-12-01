@@ -1,6 +1,8 @@
 # Space、全局 PG 与 Chunk ID
 
-新 `routing_version: 2` 布局在创建 Space 时必须通过 `--shards=N` 指定专属 Shard 数；`--initial-pgs=N` 指定初始 PG 数，默认 200。Blob 按名称路由，Shard 同时支持用户 KV，详见 [Space Shard 与分布式 KV](distributed_kv.md)。下文无名称 Blob/固定桶的示例用于旧布局。
+新 `routing_version: 2` 布局中，创建 Space 只绑定 PG，`--initial-pgs=N` 默认 200；创建 Pool 指定 Space 和 `--shards=N`。多个 Pool 可以共享同一 Space。Blob/KV 按 Pool 路由和隔离，详见 [Pool、Space 与分布式 KV](distributed_kv.md)。系统 [metaspace](metaspace.md) 保留 Space ID 255 和最后 200 个全局 PG。下文无名称 Blob/固定桶的示例用于旧布局。
+
+普通 Pool 的新 Chunk 使用 [FPicker](fpicker.md)：每个 FMeta、每个 Space 一个轮转游标，首次分配与续分配均衡选择可写 PG；原无 Pool 接口保留下文的历史游标算法。
 
 分离部署中，Blob/Chunk 目录由 FMeta 提供，每个 shard 独立 FHA；下文 Blob 命令使用 `fmeta_cli`，或在历史 `--role=legacy` 部署使用 `fmaster_cli`。详见 [FMeta 说明](fmeta.md)。
 
@@ -16,7 +18,7 @@ chunk_id = (uint120(seq_id) << 72) | (uint120(space_id) << 64) | index
 pg_id    = hash_index_v1(index) % 10,000,000
 ```
 
-`seq_id` 是非零的全局 Blob 序号，上限 `2^48 - 1`。同一 Blob 的所有 Chunk 共用该序号和 Space ID。Space ID 使用 `0..255`，最多创建 256 个 Space。`index` 使用完整的 `uint64` 范围，可以跳号。
+`seq_id` 是非零的全局 Blob 序号，上限 `2^48 - 1`。同一 Blob 的所有 Chunk 共用该序号和 Space ID。用户 Space ID 使用 `0..254`，最多创建 255 个；ID 255 为系统 metaspace 保留。`index` 使用完整的 `uint64` 范围，可以跳号。
 
 PG 路由只取决于 `index`，与 `seq_id`、`space_id` 无关。同一 Blob 的不同 Chunk 可以位于不同 PG；两个不同 Blob 使用相同 index 时，会计算出相同的全局 PG。路由还必须校验该 PG 确实属于 ID 中的 Space。
 
@@ -188,7 +190,7 @@ SDK 会先校验整批回复的 ID、游标、Space ID 与规格一致性，再�
 
 本地 `spaces.pb` 保存 Space 规格、全局 PG 独占绑定、候选集合、PG 恢复状态和路由覆盖；旧分配模式使用 `FSPACE04` 并保存 Blob 序号预留段。启用 FHA Blob 目录后写为 `FSPACE05`，持久化 `fha_blob_catalog` 所有权标记，后续即使不带 FHA 参数启动也不能回退旧分配器重复发号。格式带 CRC32C 校验，使用临时文件写入、文件 fsync、rename、目录 fsync；旧程序拒绝新格式。损坏快照拒绝启动，持久化失败后拒绝继续服务。
 
-已有 `reserved_blob_sequence > 0` 的旧目录不能直接启用 FHA，必须先完成显式迁移，因为预留段不能重建准确的 Blob/Chunk 历史。本版没有该迁移工具。FHA 目录中的序号游标、Blob、Chunk ID 和重试记录保存在五副本 meta space 的日志/checkpoint 中，不能仅备份 FMaster 的本地文件就认为已备份这些数据。
+已有 `reserved_blob_sequence > 0` 的旧目录不能直接启用 FHA，必须先完成显式迁移，因为预留段不能重建准确的 Blob/Chunk 历史。本版没有该迁移工具。FHA 目录中的序号游标、Blob、Chunk ID 和重试记录保存在五副本 metaspace 的日志/checkpoint 中，不能仅备份 FMaster 的本地文件就认为已备份这些数据。
 
 默认 FHA 模式将 Space/PG、节点与盘、修复状态作为一个配置快照提交到 KV。配置 shard 的主节点接受管理命令，备节点通过 FHA 重建 Store 投影及本地 `configuration.pb` 备份，不再分别手工创建 Space。`topology.pb` / `spaces.pb` 只保留迁移前文件和所有权标记；不能用它们独立恢复写服务。Blob 保存的 Space 身份/规格与投影不一致时，续分配和定位拒绝服务。查询投影允许落后；当前仍禁止全部 PG 解绑。分片布局、首次导入和配置备份的边界见 [FHA 说明](fha.md)。
 
@@ -198,7 +200,7 @@ Space 目录有独立 revision。创建、绑定、解绑支持末尾 `--expecte
 
 旧版空 Space 目录可以升级；包含 Space 的旧目录需要显式迁移，避免把原先的局部 PG 或旧 ID 误解释成新全局路由。FServer 底层继续支持已有 24 位和 32 位十六进制文件名，包括读取、修复、删除恢复和过期清理。
 
-测试覆盖 48/8/64 位边界、哈希与逆函数、独占冲突、默认 200 PG、非连续绑定、碎片回收、全局一千万 PG 上限、256 Space 上限、游标耗尽、并发分配及真实 SIGKILL 后恢复。真实集群测试覆盖 SDK 多副本读写、冻结、修复与回收站恢复。
+测试覆盖 48/8/64 位边界、哈希与逆函数、独占冲突、默认 200 PG、非连续绑定、碎片回收、全局一千万 PG 上限、255 个用户 Space 上限、游标耗尽、并发分配及真实 SIGKILL 后恢复。真实集群测试覆盖 SDK 多副本读写、冻结、修复与回收站恢复。
 
 ## 分配性能测量
 

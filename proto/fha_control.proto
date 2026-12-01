@@ -13,6 +13,7 @@ message ShardConfig {
   repeated BucketRange buckets = 3;
   optional uint32 space_id = 4;
   bool provisioning = 5;
+  optional uint64 pool_id = 6;
 }
 message Config {
   string node_id = 1;

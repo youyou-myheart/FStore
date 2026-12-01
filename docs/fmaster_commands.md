@@ -108,7 +108,9 @@ Space 使用独立的目录版本号，与节点配置版本分开。下列命�
 | 命令 | 用途 |
 |---|---|
 | `spaces` / `space NAME` | 列出 Space 或查询规格与绑定数量 |
-| `space-create NAME REPLICAS CHUNK_BYTES` | 创建不可变规格；`--initial-pgs=N` 默认绑定 200 个空闲 PG；v2 布局必填 `--shards=N`，同时分配并异步启动专属 Shard。放置参数为 `--placement=single-dc\|balanced-dc\|distinct-dc`、`--min-datacenters=N`、`--datacenters=DC1,DC2` |
+| `space-create NAME REPLICAS CHUNK_BYTES` | 创建不可变规格；`--initial-pgs=N` 默认绑定 200 个空闲 PG；只绑定 PG，不接受 Shard 数。放置参数为 `--placement=single-dc\|balanced-dc\|distinct-dc`、`--min-datacenters=N`、`--datacenters=DC1,DC2` |
+| `pool-create NAME SPACE --shards=N` | 创建绑定指定用户 Space 的独立 Pool，原子分配专属 Shard 并异步启动；可多个 Pool 引用同一 Space；支持 catalog `--expected-revision=N` |
+| `pools [SPACE]` / `pool NAME` | 列出 Pool 或查看其 Space、Shard 清单 |
 | `pg-bind NAME START COUNT` | 原子绑定指定全局 PG 区间，拒绝其他 Space 已占用的 PG |
 | `pg-unbind NAME START COUNT` | 旧模式可释放尚未分配 Blob 的 Space 的绑定；FHA 模式暂时全部禁止 |
 | `pg-pool [START=0 [LIMIT=100]]` | 查看全局 PG 所属 Space、空闲状态与总量 |
@@ -145,3 +147,5 @@ FServer 的机房通过 `server-set ID ENDPOINT [enabled|disabled] --datacenter=
 ## 返回值
 
 命令成功时退出码为 0，参数错误、RPC 失败和 FMaster 业务错误时返回非零，错误说明写入标准错误。常见业务错误包括 `INVALID_ARGUMENT`、`NOT_FOUND`、`CONFLICT` 和 `STORAGE_ERROR`。
+
+系统 `metaspace` 可通过上述查询命令查看，但不能创建同名 Space、绑定用户 Pool、修改其 PG 或分配用户 Blob。自动初始化和固定五副本限制见 [metaspace](metaspace.md)。

@@ -53,8 +53,10 @@ constexpr std::string_view usage =
     "  apply CONFIG_FILE\n"
     "  recoveries [SPACE [AFTER_ID [LIMIT]]]  Recovery progress and failed-server timers\n"
     "  spaces | space NAME\n"
-    "  space-create NAME REPLICAS CHUNK_BYTES [--shards=N] [--initial-pgs=200]\n"
+    "  space-create NAME REPLICAS CHUNK_BYTES [--initial-pgs=200]\n"
     "       [--placement=single-dc|balanced-dc|distinct-dc] [--min-datacenters=N] [--datacenters=DC1,DC2]\n"
+    "  pool-create NAME SPACE --shards=N\n"
+    "  pools [SPACE] | pool NAME\n"
     "  pg-bind NAME START COUNT | pg-unbind NAME START COUNT\n"
     "  pg-pool [START=0 [LIMIT=100]]       Global PG ownership and free slots\n"
     "  pgs NAME [START=0 [LIMIT=100]] [--include-inactive]\n"
@@ -76,12 +78,12 @@ enum class Command {
     List, Status, Servers, Server, Disks, Disk, Capacity, Errors, Config, Validate,
     Probe, Watch, ServerSet, ServerEnable, ServerDisable, ServerRemove,
     DiskSet, DiskEnable, DiskDisable, DiskRemove, Apply,
-    Recoveries, Spaces, Space, SpaceCreate, PGBind, PGUnbind, PGPool, PGs, PG, BlobCreate, BlobAllocate,
+    Recoveries, Pools, Pool, PoolCreate, Spaces, Space, SpaceCreate, PGBind, PGUnbind, PGPool, PGs, PG, BlobCreate, BlobAllocate,
     BlobGet, BlobChunks, Allocate, Locate
 };
 enum Option : unsigned { Json = 1, Revision = 2, Online = 4, Enabled = 8, Health = 16, Watch = 32,
                          Location = 64, SpacePolicy = 128, Inactive = 256,
-                         Shard = 512, RequestId = 1024, Stale = 2048, BlobPage = 4096, SpaceShards = 8192 };
+                         Shard = 512, RequestId = 1024, Stale = 2048, BlobPage = 4096, InitialPGs = 8192, PoolShards = 16384 };
 struct Specification {
     std::string_view name;
     Command command;
@@ -122,9 +124,12 @@ constexpr std::array specifications{
     Specification{"disk-remove", Command::DiskRemove, 2, 2, Revision},
     Specification{"apply", Command::Apply, 1, 1, Revision},
     Specification{"recoveries", Command::Recoveries, 0, 3, Json},
+    Specification{"pool-create", Command::PoolCreate, 2, 2, Revision | PoolShards | Json},
+    Specification{"pools", Command::Pools, 0, 1, Json},
+    Specification{"pool", Command::Pool, 1, 1, Json},
     Specification{"spaces", Command::Spaces, 0, 0, Json},
     Specification{"space", Command::Space, 1, 1, Json},
-    Specification{"space-create", Command::SpaceCreate, 3, 3, Revision | SpacePolicy | SpaceShards | Json},
+    Specification{"space-create", Command::SpaceCreate, 3, 3, Revision | SpacePolicy | InitialPGs | Json},
     Specification{"pg-bind", Command::PGBind, 3, 3, Revision | Json},
     Specification{"pg-unbind", Command::PGUnbind, 3, 3, Revision | Json},
     Specification{"pg-pool", Command::PGPool, 0, 2, Json},
@@ -237,9 +242,9 @@ Arguments parse(int argc, char** argv) {
             once(args.datacenter, std::string(value.substr(13)), value);
             category = Location;
         } else if (value.starts_with("--shards=")) {
-            once(args.shard_count, number32(value.substr(9)), value); category = SpaceShards;
+            once(args.shard_count, number32(value.substr(9)), value); category = PoolShards;
         } else if (value.starts_with("--initial-pgs=")) {
-            once(args.initial_pgs, number32(value.substr(14)), value); category = SpaceShards;
+            once(args.initial_pgs, number32(value.substr(14)), value); category = InitialPGs;
         } else if (value.starts_with("--placement=")) {
             const auto mode = value.substr(12);
             if (mode != "single-dc" && mode != "balanced-dc" && mode != "distinct-dc") {
@@ -671,12 +676,22 @@ void execute(const master::Client& client, const Arguments& args) {
         if (p.size() >= 3) request.set_limit(number32(p[2]));
         json(client.list_recoveries(request)); return;
     }
+    if (command == Command::PoolCreate) {
+        if (!args.shard_count) throw std::invalid_argument("pool-create requires --shards=N");
+        wire::CreatePoolRequest request; request.set_name(p[0]); request.set_space(p[1]); request.set_shard_count(*args.shard_count);
+        if (args.revision) request.set_expected_revision(*args.revision);
+        json(client.create_pool(request)); return;
+    }
+    if (command == Command::Pools || command == Command::Pool) {
+        wire::ListPoolsRequest request;
+        if (command == Command::Pool) request.set_name(p[0]); else if (!p.empty()) request.set_space(p[0]);
+        json(client.list_pools(request)); return;
+    }
     if (command == Command::SpaceCreate) {
         wire::CreateSpaceRequest request;
         request.set_name(p[0]);
         request.mutable_spec()->set_replicas(number32(p[1]));
         request.mutable_spec()->set_chunk_size(number(p[2], "chunk size"));
-        if (args.shard_count) request.set_shard_count(*args.shard_count);
         if (args.initial_pgs) request.set_initial_pg_count(*args.initial_pgs);
         auto* policy = request.mutable_spec()->mutable_placement_policy();
         if (args.placement) policy->set_mode(*args.placement);

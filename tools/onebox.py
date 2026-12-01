@@ -74,19 +74,21 @@ class Cluster:
             os.fsync(output.fileno())
         temporary.replace(self.manifest_path)
 
-    def initialize(self, build, servers, disks):
+    def initialize(self, build, servers, disks, legacy=False):
         if servers < 1 or disks < 1:
             raise ValueError("--servers and --disks-per-server must be positive")
+        if not legacy and servers < 5:
+            raise ValueError("metaspace requires at least five FServers; --legacy is only for old storage tests")
         if any(path.name != ".onebox.lock" for path in self.root.iterdir()):
             raise ValueError("root has files but no manifest; choose an empty --root")
         build = Path(build).resolve()
-        for name in ("fmaster", "fmaster_cli", "chunk_server", "chunk_cli"):
+        for name in (("fmaster", "fmaster_cli", "chunk_server", "chunk_cli") + (() if legacy else ("fha_cli", "fmeta"))):
             if not os.access(build / name, os.X_OK):
                 raise RuntimeError(f"missing executable {build / name}; build FStore first")
         # Reserve all ports together to avoid selecting the same port twice.
         listeners = []
         try:
-            for _ in range(servers + 1):
+            for _ in range(servers + 1 + (0 if legacy else 2)):
                 listener = socket.socket()
                 listener.bind(("127.0.0.1", 0))
                 listeners.append(listener)
@@ -98,7 +100,7 @@ class Cluster:
         data = self.root / "master"
         data.mkdir(exist_ok=True)
         records = [{"id": "master", "endpoint": endpoints[0], "data_dir": str(data),
-                    "log": str(self.root / "master.log"), "command": [str(build / "fmaster"), "--role=legacy",
+                    "log": str(self.root / "master.log"), "command": [str(build / "fmaster"), "--role=legacy" if legacy else "--role=topology",
                     f"--data-dir={data}", f"--listen={endpoints[0]}", f"--config={config}",
                     "--heartbeat-interval-ms=100", "--heartbeat-timeout-ms=1000", "--probe-timeout-ms=300"]}]
         topology = []
@@ -115,9 +117,25 @@ class Cluster:
             disk_text = " ".join("disks { id: " + json.dumps(d["id"]) + " path: " +
                                  json.dumps(d["path"]) + " }" for d in disk_records)
             topology.append(f"servers {{ id: {json.dumps(name)} endpoint: {json.dumps(endpoints[i + 1])} {disk_text} }}")
+        if not legacy:
+            fha = self.root / "master-fha.pbtxt"
+            fha.write_text('node_id: "master"\nbucket_count: 1\n' +
+                ''.join(f'meta_endpoints: "{e}"\n' for e in endpoints[1:6]) +
+                'shards { id: 0 root_chunk_id: "master-topology" buckets { begin: 0 end: 1 } }\n')
+            records[0]["command"].append(f"--fha-config={fha}")
+            topology.insert(0, 'cluster_id: "onebox"')
+            topology.append('metadata { routing_version: 2 ' +
+                ' '.join(f'voter_endpoints: "{e}"' for e in endpoints[1:6]) + ' }')
+            for i in range(2):
+                name = f"meta{i + 1}"; directory = self.root / name
+                address = endpoints[servers + 1 + i]
+                topology.append(f'fmetas {{ id: "{name}" endpoint: "{address}" }}')
+                records.append({"id": name, "endpoint": address, "data_dir": str(directory),
+                    "log": str(self.root / f"{name}.log"), "command": [str(build / "fmeta"),
+                    f"--data-dir={directory}", f"--listen={address}", f"--node-id={name}", "--cluster-id=onebox"]})
         config.write_text("\n".join(topology) + "\n")
         self.manifest = {"version": 1, "root": str(self.root), "build_dir": str(build),
-                         "config": str(config), "processes": records}
+                         "config": str(config), "processes": records, "legacy": legacy, "bootstrap_complete": legacy}
         self.save()
 
     def record(self, name):
@@ -161,7 +179,8 @@ class Cluster:
             return False
         topology = {server["id"]: server for server in snapshot["master"]["topology"]["servers"]}
         reports = {server["server_id"]: server for server in snapshot["master"]["servers"]}
-        for node in self.manifest["processes"][1:]:
+        for node in self.manifest["processes"]:
+            if "disks" not in node: continue
             report, configured = reports.get(node["id"]), topology.get(node["id"])
             if not report or not configured or not report.get("online"):
                 return False
@@ -179,7 +198,30 @@ class Cluster:
                                           ("total_bytes", "free_bytes", "available_bytes"))
                 if total <= 0 or not 0 <= available <= free <= total:
                     return False
+        if not self.manifest.get("legacy", True):
+            metas = snapshot["master"].get("fmetas", [])
+            assigned = {host for shard in snapshot["master"]["topology"]["metadata"]["shards"] for host in shard["fmeta_ids"]}
+            if len(metas) != 2 or not all(m.get("online") and not m.get("error") and
+                int(m.get("configuration_revision", 0)) > 0 and
+                (m.get("ready") or m["node_id"] not in assigned) for m in metas): return False
         return True
+
+    def bootstrap(self):
+        if self.manifest.get("bootstrap_complete", True): return
+        deadline = time.monotonic() + 15
+        error = ""
+        while time.monotonic() < deadline:
+            try:
+                endpoint = self.record("master")["endpoint"]
+                status = json.loads(self.command("fha_cli", endpoint, "status", 0))
+                # An interrupted first up may have elected a leader already.
+                # Never recreate acceptors once the root contains history.
+                if not status.get("shard", {}).get("manifest_id"):
+                    self.command("fha_cli", endpoint, "bootstrap", 0)
+                self.manifest["bootstrap_complete"] = True; self.save(); return
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                error = str(e); time.sleep(.1)
+        raise RuntimeError("metaspace bootstrap failed: " + error)
 
     def start(self, record):
         with Path(record["log"]).open("ab") as output:
@@ -221,11 +263,11 @@ class Cluster:
                          for p in self.manifest["processes"] if Path(p["log"]).exists())
         raise RuntimeError("cluster did not become healthy\n" + logs)
 
-    def up(self, build=None, servers=3, disks=2):
+    def up(self, build=None, servers=5, disks=2, legacy=False):
         if self.manifest is None:
             if build is None:
                 raise ValueError("--build-dir is required for a new cluster")
-            self.initialize(build, servers, disks)
+            self.initialize(build, servers, disks, legacy)
         elif build is not None and str(Path(build).resolve()) != self.manifest["build_dir"]:
             raise ValueError("existing cluster uses a different build directory; use a new --root")
         if not self.manifest.get("ld_library_path") and os.environ.get("LD_LIBRARY_PATH"):
@@ -237,6 +279,7 @@ class Cluster:
                 if not owned(record):
                     started.append(record)
                     self.start(record)
+            self.bootstrap()
             return self.wait_healthy()
         except BaseException:
             for record in reversed(started):
@@ -253,7 +296,7 @@ class Cluster:
         snapshot = self.snapshot()
         if not snapshot["healthy"]:
             raise RuntimeError("cluster is unhealthy; inspect status and service logs")
-        endpoints = [node["endpoint"] for node in self.manifest["processes"][1:]]
+        endpoints = [node["endpoint"] for node in self.manifest["processes"] if "disks" in node]
         replicas, key, data = ",".join(endpoints), uuid.uuid4().hex, os.urandom(128 * 1024)
         self.command("chunk_cli", replicas, "create", key, len(data))
         self.command("chunk_cli", replicas, "append", key, 0, 0, "-", data=data)
@@ -276,13 +319,14 @@ def main():
     parser.add_argument("command", choices=("up", "status", "down", "check"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--build-dir", type=Path)
-    parser.add_argument("--servers", type=int, default=3)
+    parser.add_argument("--servers", type=int, default=5)
+    parser.add_argument("--legacy", action="store_true", help="storage-only compatibility test cluster without FHA/FMeta")
     parser.add_argument("--disks-per-server", type=int, default=2)
     args = parser.parse_args()
     try:
         with Cluster(args.root).locked() as cluster:
             if args.command == "up":
-                result = cluster.up(args.build_dir, args.servers, args.disks_per_server)
+                result = cluster.up(args.build_dir, args.servers, args.disks_per_server, args.legacy)
             else:
                 result = getattr(cluster, "snapshot" if args.command == "status" else args.command)()
             print(json.dumps(result, indent=2))

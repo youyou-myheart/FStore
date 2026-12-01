@@ -71,7 +71,7 @@ C++ 使用 `client.sync_chunk(id, expected_length)`，单节点与多副本客�
 
 ## FMaster 与 FMeta
 
-创建 Space 支持 `--shards=N --initial-pgs=N`，分配专属 Shard 并自动在 FMeta 初始化、选主。新布局按 Blob 名称 / KV key 哈希路由；`meta::DistributedClient` 和 `fkv_cli` 提供分布式 `Put/Get/Delete/WriteBatch/Scan`，用户 KV 与 Blob 目录隔离。新集群配置、接口语义及兼容边界见 [Space Shard 与分布式 KV](docs/distributed_kv.md)。
+创建 Space 只分配 PG（`--initial-pgs=N`，默认 200）；`pool-create POOL SPACE --shards=N` 绑定已有 Space，分配专属 Shard 并自动在 FMeta 初始化、选主。多个 Pool 可共用一个 Space，Blob/KV 命名空间独立。新布局按 Blob 名称 / KV key 哈希路由；`meta::DistributedClient` 和 `fkv_cli` 提供分布式 `Put/Get/Delete/WriteBatch/Scan`，用户 KV 与 Blob 目录隔离。新集群配置、接口语义及兼容边界见 [Pool、Space 与分布式 KV](docs/distributed_kv.md)。
 
 FMaster 管理 FServer、盘、FMeta、shard 承载关系、Space、PG 和修复资源，使用独立的一组 FHA 保存拓扑；FConfigSync 按各 FMeta 已确认的版本增量推送配置；首次同步、版本断档和重启使用全量，无变化时发送轻量刷新和健康状态。FMeta 承载多组业务 Shard，每组按 `Shard → KV → FHA → LOG/FSM` 分层，保存 Blob 和准确 Chunk ID。配置超时后暂停目录服务和 FHA 续租，重启须收到新推送。启动配置、命令、SDK、故障行为和迁移边界见 [FMeta 说明](docs/fmeta.md)。
 
@@ -146,7 +146,7 @@ FMaster 默认每 2 秒探测一次，单次 RPC 超时 1 秒，10 秒未成功�
 
 FMaster 通过 `src/kv/replicated_kv.hpp` 的 `kv::DB` 调用 `Put/Get/Delete/Write/Scan/Checkpoint`，由该层封装 FHA。`WriteBatch` 支持原子 Put/Delete 和同 key 最后操作生效；写入取得 3/5 持久化确认并 apply 后返回 LSN。默认 Get/Scan 建立强读屏障，显式 `Local` 才允许备节点陈旧读。DB 和批次在 shard 固定 owner 线程创建、使用和释放；接口用法、错误和格式兼容边界见 [复制 KV 说明](docs/fha.md#复制-kv-接口)。
 
-FHA 通过独立 meta space 的五副本 PaxosChunk 选定 Manifest ID，Manifest 可追加引用日志和 checkpoint。分离模式由 FMeta 从 FConfigSync 接收 Blob 分桶和 shard 配置；legacy FMaster 用 `--fha-config=PATH` 启用相同目录能力：leader 的 `Propose` 先取得日志 3/5 持久化确认，再 apply 到 FSM 后回复；follower 只读追尾日志并顺序 apply。`CreateBlob`、`AllocateBlobs`、`AllocateChunks` 已通过原子 Batch Set 保存序号游标、Blob 元数据和准确 Chunk ID，支持 follower 追尾、checkpoint、重启与主备切换恢复。
+FHA 通过系统 metaspace 的五副本 PaxosChunk 选定 Manifest ID，Manifest 可追加引用日志和 checkpoint。分离模式由 FMeta 从 FConfigSync 接收 Blob 分桶和 shard 配置；legacy FMaster 用 `--fha-config=PATH` 启用相同目录能力：leader 的 `Propose` 先取得日志 3/5 持久化确认，再 apply 到 FSM 后回复；follower 只读追尾日志并顺序 apply。`CreateBlob`、`AllocateBlobs`、`AllocateChunks` 已通过原子 Batch Set 保存序号游标、Blob 元数据和准确 Chunk ID，支持 follower 追尾、checkpoint、重启与主备切换恢复。
 
 主节点默认每 100 ms 追加日志心跳，连续 1 s 无进度后 follower 触发自动选主。Prepare/Accept 由普通条件写实现；接管通过多数派封存旧 Manifest 和日志隔离旧主，完成恢复与 FSM apply 后才能提交。旧的任意字节日志模式须显式设置 `kv_fsm: false`，同一 shard 的所有节点配置一致，没有自动数据迁移。配置、C++ FSM 接口及故障语义见 [FHA 说明](docs/fha.md)。
 
@@ -189,7 +189,7 @@ FServer 启动时扫描活动 Chunk 文件，重建内存中的 `PG → Chunk` �
 
 ## Onebox 与测试
 
-历史本机 onebox 以 `--role=legacy` 默认启动 1 个 FMaster、3 个 FServer，每个 FServer 登记 2 个盘目录。各进程有独立的数据目录和日志，端口自动分配。Chunk 数据使用每台 FServer 的第一个目录，全部盘目录参加状态探测。
+本机 onebox 默认启动 1 个 FMaster、2 个 FMeta、5 个 FServer，自动建立固定五副本的系统 [metaspace](docs/metaspace.md)。每个 FServer 登记 2 个盘目录。旧存储测试可显式使用 `--legacy`。各进程有独立的数据目录和日志，端口自动分配。Chunk 数据使用每台 FServer 的第一个目录，全部盘目录参加状态探测。
 
 ```sh
 python3 tools/onebox.py up --build-dir build --root /tmp/fstore-onebox

@@ -42,8 +42,11 @@ def verify(root):
     other = root / "isolated-cluster"
     try:
         first = command(root, "up", "--build-dir", BUILD)
-        assert first["healthy"] and len(first["processes"]) == 4
-        assert all(len(node["disks"]) == 2 for node in first["processes"][1:])
+        assert first["healthy"] and len(first["processes"]) == 8
+        with onebox.Cluster(root).locked() as cluster:
+            space = json.loads(cluster.master_command("space", "metaspace"))["spaces"][0]
+            assert space["system"] and space["spec"]["replicas"] == 5 and space["bound_pgs"] == 200
+        assert all(len(node["disks"]) == 2 for node in first["processes"] if "disks" in node)
         if os.environ.get("LD_LIBRARY_PATH"):
             manifest = json.loads((root / "manifest.json").read_text())
             assert manifest["ld_library_path"] == os.environ["LD_LIBRARY_PATH"]
@@ -56,11 +59,11 @@ def verify(root):
         if os.environ.get("LD_LIBRARY_PATH"):
             assert json.loads((root / "manifest.json").read_text())["ld_library_path"] == os.environ["LD_LIBRARY_PATH"]
         smoke = command(root, "check", inherit_library_path=False)
-        assert smoke["healthy"] and smoke["repair_checked"] and smoke["replicas"] == 3
+        assert smoke["healthy"] and smoke["repair_checked"] and smoke["replicas"] == 5
         stored = root / "fs1" / "disk1" / smoke["chunk_id"][:2] / (smoke["chunk_id"] + ".frozen")
         data = stored.read_bytes()
         assert len(data) == smoke["bytes"]
-        independent = command(other, "up", "--build-dir", BUILD, "--servers", 1, "--disks-per-server", 1)
+        independent = command(other, "up", "--build-dir", BUILD, "--legacy", "--servers", 1, "--disks-per-server", 1)
         assert independent["healthy"]
         assert {p["endpoint"] for p in independent["processes"]}.isdisjoint(
             p["endpoint"] for p in first["processes"])

@@ -1,4 +1,6 @@
 #include "fha/fha_storage.hpp"
+#include "common/metaspace.hpp"
+#include <optional>
 
 #include <algorithm>
 #include <array>
@@ -25,7 +27,7 @@ constexpr std::string_view frame_magic = "FMWR0001";
 }
 struct File {
     int fd = -1;
-    explicit File(int descriptor) : fd(descriptor) {}
+    explicit File(int descriptor = -1) : fd(descriptor) {}
     ~File() { if (fd >= 0) ::close(fd); }
     File(const File&) = delete;
     File& operator=(const File&) = delete;
@@ -209,8 +211,10 @@ struct FileReplica::Impl {
     File lock_fd;
     std::mutex mutex;
     bool failed = false;
+    const bool pg_layout;
+    std::array<File, metaspace::pg_count> pg_directories;
 
-    explicit Impl(const fs::path& path) : directory(fs::absolute(path).lexically_normal()), directory_fd(-1), lock_fd(-1) {
+    explicit Impl(const fs::path& path, bool layout) : directory(fs::absolute(path).lexically_normal()), directory_fd(-1), lock_fd(-1), pg_layout(layout) {
         if (path.empty()) throw std::invalid_argument("metadata directory must not be empty");
         prepare_directory(directory);
         directory_fd.fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -219,32 +223,62 @@ struct FileReplica::Impl {
         if (lock_fd.fd < 0) io_error("open metadata lock");
         regular(lock_fd.fd);
         if (::flock(lock_fd.fd, LOCK_EX | LOCK_NB) < 0) io_error("lock metadata directory");
+        // Recover both layouts first. A process crash during migration leaves
+        // a mixture of flat files and PG directories, which is safe to resume.
         for (const auto& entry : fs::directory_iterator(directory)) {
             const auto name = entry.path().filename().string();
             if (name == ".lock") continue;
-            const bool temporary = name.ends_with(".creating");
-            if (!temporary && !name.ends_with(".meta")) throw Corrupt("unexpected file in metadata directory");
-            valid_id(name.substr(0, name.size() - (temporary ? 9 : 5)));
-            File file(::openat(directory_fd.fd, name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
-            if (file.fd < 0) io_error("open metadata recovery file");
-            regular(file.fd);
-            if (temporary) {
-                if (::unlinkat(directory_fd.fd, name.c_str(), 0) < 0) io_error("remove incomplete metadata create");
-            } else {
-                scan(file.fd, nullptr, true);
-                // Finish durability of complete records visible after a process
-                // crash, including a write whose acknowledgement was lost.
-                sync(file.fd);
-            }
+            if (pg_layout && name.starts_with("pg-") && fs::is_directory(entry.symlink_status())) {
+                std::uint32_t pg = 0;
+                const auto [end, error] = std::from_chars(name.data() + 3, name.data() + name.size(), pg);
+                if (error != std::errc{} || end != name.data() + name.size() || !metaspace::contains(pg) ||
+                    name != "pg-" + std::to_string(pg)) throw Corrupt("invalid metaspace PG directory");
+                const auto fd = pg_directory(pg);
+                for (const auto& child : fs::directory_iterator(entry.path())) recover(fd, child.path().filename().string(), pg);
+                sync(fd);
+            } else recover(directory_fd.fd, name, std::nullopt);
         }
         sync(directory_fd.fd);
+    }
+    int pg_directory(std::uint32_t pg) {
+        auto& slot = pg_directories.at(pg - metaspace::pg_begin);
+        if (slot.fd >= 0) return slot.fd;
+        const auto name = "pg-" + std::to_string(pg);
+        if (::mkdirat(directory_fd.fd, name.c_str(), 0700) < 0 && errno != EEXIST) io_error("create metaspace PG directory");
+        File file(::openat(directory_fd.fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        if (file.fd < 0) io_error("open metaspace PG directory");
+        sync(directory_fd.fd);
+        slot.fd = file.fd; file.fd = -1; return slot.fd;
+    }
+    int chunk_directory(const std::string& id) { return pg_layout ? pg_directory(metaspace::pg(id)) : directory_fd.fd; }
+    void recover(int directory, const std::string& name, std::optional<std::uint32_t> pg) {
+        const bool temporary = name.ends_with(".creating");
+        if (!temporary && !name.ends_with(".meta")) throw Corrupt("unexpected file in metadata directory");
+        const auto id = name.substr(0, name.size() - (temporary ? 9 : 5)); valid_id(id);
+        if (pg && metaspace::pg(id) != *pg) throw Corrupt("metadata Chunk stored in the wrong PG");
+        File file(::openat(directory, name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
+        if (file.fd < 0) io_error("open metadata recovery file");
+        regular(file.fd);
+        if (temporary) {
+            if (::unlinkat(directory, name.c_str(), 0) < 0) io_error("remove incomplete metadata create");
+        } else {
+            scan(file.fd, nullptr, true); sync(file.fd);
+            if (pg_layout && !pg) {
+                const auto target = chunk_directory(id);
+                struct stat info{};
+                if (::fstatat(target, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0) throw Corrupt("duplicate metadata Chunk during PG migration");
+                if (errno != ENOENT) io_error("inspect metadata migration target");
+                if (::renameat(directory, name.c_str(), target, name.c_str()) < 0) io_error("migrate metadata Chunk to PG");
+                sync(target); sync(directory);
+            }
+        }
     }
     void available() const {
         if (failed) throw Unavailable("metadata persistence failed; restart before serving requests");
     }
     int open(const std::string& id) {
         const auto name = id + ".meta";
-        const int fd = ::openat(directory_fd.fd, name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        const int fd = ::openat(chunk_directory(id), name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0 && errno == ENOENT) throw NotFound("metadata Chunk does not exist: " + id);
         if (fd < 0) { failed = true; io_error("open metadata Chunk"); }
         return fd;
@@ -256,7 +290,7 @@ struct FileReplica::Impl {
     }
 };
 
-FileReplica::FileReplica(const fs::path& directory) : impl_(std::make_unique<Impl>(directory)) {}
+FileReplica::FileReplica(const fs::path& directory, bool pg_layout) : impl_(std::make_unique<Impl>(directory, pg_layout)) {}
 FileReplica::~FileReplica() = default;
 
 void FileReplica::create(const std::string& id, std::uint64_t capacity) {
@@ -267,18 +301,19 @@ void FileReplica::create(const std::string& id, std::uint64_t capacity) {
         if (impl_->load(existing.fd, nullptr, true).view.capacity != capacity) throw Conflict("metadata Chunk capacity differs");
         return;
     } catch (const NotFound&) {}
+    const auto directory = impl_->chunk_directory(id);
     const auto temporary = id + ".creating", destination = id + ".meta";
     std::array<char, file_header_size> header{};
     std::memcpy(header.data(), file_magic.data(), file_magic.size());
     put64(header.data() + 8, capacity); put32(header.data() + 16, crc32c(std::string_view(header.data(), 16)));
     impl_->failed = true;
-    File file(::openat(impl_->directory_fd.fd, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+    File file(::openat(directory, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (file.fd < 0) io_error("create metadata temporary file");
     write_all(file.fd, 0, view(header)); sync(file.fd);
-    if (::renameat(impl_->directory_fd.fd, temporary.c_str(), impl_->directory_fd.fd, destination.c_str()) < 0) {
+    if (::renameat(directory, temporary.c_str(), directory, destination.c_str()) < 0) {
         io_error("publish metadata Chunk");
     }
-    sync(impl_->directory_fd.fd);
+    sync(directory);
     impl_->failed = false;
 }
 
