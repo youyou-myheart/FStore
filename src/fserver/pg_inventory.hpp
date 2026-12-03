@@ -23,6 +23,9 @@ struct PGSummary { std::uint32_t id; std::uint64_t count, open_count; };
 class PGInventory {
     struct Group;
 public:
+    static constexpr std::size_t bucket_count = 64;
+    // In-memory striping only, independent of PG placement and file layout.
+    static std::size_t chunk_bucket(std::string_view id) noexcept;
     class Guard {
         friend class PGInventory;
         std::shared_ptr<Group> group_;

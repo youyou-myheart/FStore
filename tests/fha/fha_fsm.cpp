@@ -1,6 +1,9 @@
 #include "fha/fha_fsm.hpp"
 #include "support/unit.hpp"
+#include "common/routing/space_shard.hpp"
 
+#include <algorithm>
+#include <numeric>
 #include <atomic>
 #include <cstdlib>
 #include <new>
@@ -405,6 +408,203 @@ void allocation_failure_never_exposes_deletes_before_puts() {
     check(completed && failures > 5, "mixed allocation failure sweep was incomplete");
 }
 
+std::array<std::string, KvFsm::bucket_count> bucket_keys() {
+    std::array<std::string, KvFsm::bucket_count> result;
+    std::size_t filled = 0;
+    for (unsigned i = 0; filled < result.size(); ++i) {
+        auto key = std::string(40, 'k') + std::to_string(i);
+        auto& entry = result[KvFsm::bucket_index(key)];
+        if (entry.empty()) { entry = std::move(key); ++filled; }
+    }
+    return result;
+}
+void append_integer(std::string& output, std::uint64_t value, unsigned bytes) {
+    for (int shift = (bytes - 1) * 8; shift >= 0; shift -= 8) output.push_back(static_cast<char>(value >> shift));
+}
+std::string legacy_image(std::uint64_t lsn, const std::string& command, const std::vector<SetEntry>& ordered) {
+    // Encode the pre-bucket FKV1 format independently from KvFsm::snapshot().
+    std::string bytes = "FKV1";
+    append_integer(bytes, lsn, 8); append_integer(bytes, ordered.size(), 8);
+    append_integer(bytes, command.size(), 4); bytes += command;
+    for (const auto& entry : ordered) {
+        append_integer(bytes, entry.key.size(), 4); append_integer(bytes, entry.value.size(), 4);
+        bytes += entry.key; bytes += entry.value;
+    }
+    append_integer(bytes, crc32(bytes), 4); return bytes;
+}
+void keys_are_partitioned_and_counts_survive_deletes() {
+    KvFsm fsm;
+    std::uint64_t lsn = 0;
+    std::array<std::size_t, KvFsm::bucket_count> expected{};
+    for (unsigned begin = 0; begin < 8192; begin += 256) {
+        std::vector<SetEntry> entries;
+        for (unsigned i = begin; i < begin + 256; ++i) {
+            auto key = "common-prefix/" + std::to_string(i);
+            ++expected[KvFsm::bucket_index(key)]; entries.push_back({std::move(key), "value"});
+        }
+        fsm.apply(++lsn, encode_set_batch(entries));
+    }
+    check(fsm.size() == 8192 && fsm.bucket_sizes() == expected, "FSM did not store keys in their hash buckets");
+    check(*std::min_element(expected.begin(), expected.end()) >= 64 &&
+          *std::max_element(expected.begin(), expected.end()) <= 192, "common-prefix keys are heavily skewed across buckets");
+    std::vector<KvMutation> changes;
+    for (unsigned i = 0; i < 256; ++i) {
+        const auto key = "common-prefix/" + std::to_string(i);
+        changes.push_back({KvOperation::Delete, key, ""});
+        changes.push_back({KvOperation::Delete, key, ""}); // Last-op collapse must count once.
+        --expected[KvFsm::bucket_index(key)];
+    }
+    changes.push_back({KvOperation::Put, "common-prefix/256", "updated"});
+    changes.push_back({KvOperation::Delete, "never-present", ""});
+    fsm.apply(++lsn, encode_write_batch(changes));
+    check(fsm.size() == 7936 && fsm.bucket_sizes() == expected && fsm.get("common-prefix/256") == "updated",
+          "delete, overwrite or duplicate operation changed bucket counts incorrectly");
+    KvFsm restored; restored.restore(lsn, fsm.snapshot());
+    check(restored.bucket_sizes() == expected && restored.size() == fsm.size(), "restore changed bucket placement/counts");
+    restored.restore(0, {});
+    check(restored.bucket_sizes() == std::array<std::size_t, KvFsm::bucket_count>{} && restored.size() == 0,
+          "reset retained entries in some buckets");
+}
+void shard_routing_does_not_collapse_fsm_buckets() {
+    KvFsm fsm; std::vector<SetEntry> entries;
+    for (unsigned i = 0; entries.size() < 2048; ++i) {
+        auto key = "routed/" + std::to_string(i);
+        if (chunkstore::meta::hash_name(key) % 64 == 7) entries.push_back({key, "value"});
+    }
+    fsm.apply(1, encode_set_batch(entries));
+    const auto sizes = fsm.bucket_sizes();
+    check(*std::min_element(sizes.begin(), sizes.end()) >= 8 && *std::max_element(sizes.begin(), sizes.end()) <= 64,
+          "one upstream shard collapsed into too few FSM buckets");
+}
+void collisions_and_binary_keys_remain_distinct() {
+    KvFsm fsm; std::vector<SetEntry> entries{{"", "empty"}};
+    const auto bucket = KvFsm::bucket_index("");
+    for (unsigned i = 0; entries.size() < 32; ++i) {
+        auto key = std::string("\0\xff", 2) + std::to_string(i);
+        if (KvFsm::bucket_index(key) == bucket) entries.push_back({key, std::string("v\0", 2) + key});
+    }
+    fsm.apply(1, encode_set_batch(entries));
+    auto sizes = fsm.bucket_sizes();
+    check(sizes[bucket] == entries.size() && std::accumulate(sizes.begin(), sizes.end(), std::size_t{0}) == entries.size(),
+          "collision fixture did not land in one bucket");
+    for (const auto& entry : entries) check(fsm.get(entry.key) == entry.value, "colliding or binary key aliased another key");
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
+    check(fsm.scan("", std::nullopt, 64) == entries, "collision bucket lost byte ordering");
+    KvFsm restored; restored.restore(1, fsm.snapshot());
+    check(restored.scan("", std::nullopt, 64) == entries, "collision bucket did not survive restore");
+}
+void cross_bucket_scans_match_ordered_reference() {
+    KvFsm fsm; std::map<std::string, std::string, std::less<>> reference;
+    reference.emplace("", "empty"); reference.emplace(std::string("\xff", 1), "high-byte");
+    for (unsigned i = 0; i < 1024; ++i) {
+        auto key = std::string(1, static_cast<char>(i % 256)) + "prefix/" + std::to_string(i);
+        reference.emplace(std::move(key), std::string(i % 70, 'v'));
+    }
+    std::vector<SetEntry> entries; for (const auto& [k, v] : reference) entries.push_back({k, v});
+    fsm.apply(1, encode_set_batch(entries));
+    const auto verify = [&](const std::string& prefix, std::optional<std::string_view> after, std::size_t limit, std::size_t budget) {
+        bool more = false; const auto actual = fsm.scan(prefix, after, limit, budget, &more);
+        std::vector<SetEntry> expected; bool expected_more = false;
+        if (limit && budget) {
+            auto it = after && *after >= prefix ? reference.upper_bound(*after) : reference.lower_bound(prefix);
+            std::size_t used = 0;
+            while (it != reference.end() && std::string_view(it->first).starts_with(prefix) && expected.size() < limit) {
+                const auto bytes = it->first.size() + it->second.size() + 16;
+                if (!expected.empty() && (used >= budget || bytes > budget - used)) break;
+                expected.push_back({it->first, it->second}); used += bytes; ++it;
+            }
+            expected_more = it != reference.end() && std::string_view(it->first).starts_with(prefix);
+        }
+        check(actual == expected && more == expected_more, "cross-bucket Scan changed order, cursor, byte budget or has_more");
+    };
+    const std::vector<std::string> prefixes{"", std::string("\0", 1), "a", std::string("\xff", 1), "no-such-prefix/"};
+    const std::vector<std::string> cursors{"", std::string("\0prefix/0", 9), "aprefix/97", "z", std::string("\xff\xff", 2)};
+    for (const auto& prefix : prefixes) for (const auto limit : {0U, 1U, 7U, 4096U}) for (const auto budget : {0U, 1U, 150U, 1000000U}) {
+        verify(prefix, std::nullopt, limit, budget);
+        for (const auto& after : cursors) verify(prefix, after, limit, budget);
+    }
+    std::vector<SetEntry> paginated; std::optional<std::string> after;
+    for (;;) {
+        bool more;
+        const auto page = fsm.scan("", after ? std::optional<std::string_view>(*after) : std::nullopt, 7, 150, &more);
+        paginated.insert(paginated.end(), page.begin(), page.end());
+        if (!more) break;
+        check(!page.empty(), "bounded scan did not make progress"); after = page.back().key;
+    }
+    check(paginated == entries, "pagination lost or duplicated keys across buckets");
+}
+void bucket_snapshots_are_legacy_compatible_and_globally_ordered() {
+    auto keys = bucket_keys(); std::vector<SetEntry> entries;
+    for (const auto& key : keys) entries.push_back({key, "value"});
+    const auto command = encode_set_batch(entries);
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
+    const auto image = legacy_image(1, command, entries);
+    KvFsm fsm; fsm.restore(1, image);
+    check(fsm.snapshot() == image, "bucket snapshot changed legacy FKV1 bytes");
+    KvFsm applied; applied.apply(1, command);
+    check(applied.snapshot() == image, "snapshot depends on bucket iteration or insertion order");
+    std::string streamed;
+    fsm.snapshot_to([&](std::string_view part) { check(part.size() <= 64 * 1024, "snapshot part exceeds stream bound"); streamed += part; });
+    check(streamed == image, "streaming snapshot differs from canonical FKV1");
+    // All these keys belong to different buckets. Per-bucket order validation
+    // alone must not accept a globally reordered legacy checkpoint.
+    std::swap(entries[0], entries[1]);
+    unit::expect<Corrupt>([&] { fsm.restore(1, legacy_image(1, command, entries)); });
+    check(fsm.snapshot() == image, "failed global-order validation changed buckets");
+    unsigned emitted = 0;
+    unit::expect<std::runtime_error>([&] { fsm.snapshot_to([&](std::string_view) { if (++emitted == 10) throw std::runtime_error("sink failed"); }); });
+    check(fsm.snapshot() == image, "failed checkpoint sink mutated FSM buckets");
+}
+void cross_bucket_batch_allocation_failure_is_atomic() {
+    const auto keys = bucket_keys(); std::vector<SetEntry> initial; std::vector<KvMutation> mutations;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        initial.push_back({keys[i], std::string(80, 'o')});
+        mutations.push_back({i % 2 ? KvOperation::Put : KvOperation::Delete, keys[i], i % 2 ? std::string(90, 'n') : ""});
+    }
+    const auto first = encode_set_batch(initial), command = encode_write_batch(mutations);
+    unsigned failures = 0; bool completed = false;
+    for (std::ptrdiff_t budget = 0; budget < 512; ++budget) {
+        KvFsm fsm; fsm.apply(1, first); const auto before = fsm.snapshot(); const auto sizes = fsm.bucket_sizes();
+        allocation_failure::remaining = budget;
+        try { fsm.apply(2, command); allocation_failure::remaining = -1; completed = true; }
+        catch (const std::bad_alloc&) { allocation_failure::remaining = -1; ++failures; }
+        catch (...) { allocation_failure::remaining = -1; throw; }
+        if (!completed) {
+            check(fsm.snapshot() == before && fsm.bucket_sizes() == sizes && fsm.size() == 64 && fsm.last_applied() == 1,
+                  "allocation failure committed only some buckets");
+        } else {
+            check(fsm.size() == 32 && fsm.last_applied() == 2, "cross-bucket batch did not commit once");
+            for (std::size_t i = 0; i < keys.size(); ++i)
+                check(i % 2 ? fsm.get(keys[i]) == std::string(90, 'n') : !fsm.get(keys[i]), "cross-bucket batch lost a mutation");
+            const auto after = fsm.snapshot(); fsm.apply(2, command); check(fsm.snapshot() == after, "batch retry changed buckets");
+            break;
+        }
+    }
+    check(completed && failures > 64, "cross-bucket allocation sweep did not reach staged replacements");
+}
+void restore_allocation_failure_keeps_all_live_buckets() {
+    const auto keys = bucket_keys(); std::vector<SetEntry> initial, incoming;
+    for (const auto& key : keys) { initial.push_back({key, "keep"}); incoming.push_back({key, std::string(80, 'r')}); }
+    const auto command = encode_set_batch(incoming);
+    std::sort(incoming.begin(), incoming.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
+    const auto image = legacy_image(2, command, incoming);
+    unsigned failures = 0; bool completed = false;
+    KvFsm target; target.apply(1, encode_set_batch(initial)); const auto before = target.snapshot();
+    for (std::ptrdiff_t budget = 0; budget < 512; ++budget) {
+        allocation_failure::remaining = budget;
+        try { target.restore(2, image); allocation_failure::remaining = -1; completed = true; }
+        catch (const std::bad_alloc&) { allocation_failure::remaining = -1; ++failures; }
+        catch (...) { allocation_failure::remaining = -1; throw; }
+        if (!completed) check(target.snapshot() == before && target.size() == 64 && target.last_applied() == 1,
+                              "failed restore replaced some live buckets or retry identity");
+        else {
+            check(target.snapshot() == image && target.size() == 64 && target.last_applied() == 2, "restore did not publish all buckets");
+            target.apply(2, command); check(target.snapshot() == image, "restore lost last-command retry identity"); break;
+        }
+    }
+    check(completed && failures > 128, "restore allocation sweep did not reach all staging buckets");
+}
+
 void owner_thread_is_enforced() {
     KvFsm fsm;
     fsm.apply(1, encode_set("k", "v"));
@@ -414,6 +614,7 @@ void owner_thread_is_enforced() {
         run([&] { (void)fsm.get("k"); });
         run([&] { (void)fsm.last_applied(); });
         run([&] { (void)fsm.size(); });
+        run([&] { (void)fsm.bucket_sizes(); });
         run([&] { (void)fsm.snapshot(); });
         run([&] { fsm.validate(encode_set("k", "bad")); });
         run([&] { fsm.apply(2, encode_set("k", "bad")); });
@@ -421,7 +622,7 @@ void owner_thread_is_enforced() {
         run([&] { (void)fsm.scan("", std::nullopt, 1); });
     });
     other.join();
-    check(rejected == 8 && fsm.get("k") == "v" && fsm.last_applied() == 1, "cross-thread FSM operation was allowed");
+    check(rejected == 9 && fsm.get("k") == "v" && fsm.last_applied() == 1, "cross-thread FSM operation was allowed");
 }
 }
 
@@ -441,5 +642,12 @@ int main() {
         {"ordered_put_delete_batches_and_snapshot", ordered_put_delete_batches_and_snapshot},
         {"malformed_ordered_commands_and_deleted_snapshot_keys", malformed_ordered_commands_and_deleted_snapshot_keys},
         {"allocation_failure_never_exposes_deletes_before_puts", allocation_failure_never_exposes_deletes_before_puts},
+        {"keys_are_partitioned_and_counts_survive_deletes", keys_are_partitioned_and_counts_survive_deletes},
+        {"shard_routing_does_not_collapse_fsm_buckets", shard_routing_does_not_collapse_fsm_buckets},
+        {"collisions_and_binary_keys_remain_distinct", collisions_and_binary_keys_remain_distinct},
+        {"cross_bucket_scans_match_ordered_reference", cross_bucket_scans_match_ordered_reference},
+        {"bucket_snapshots_are_legacy_compatible_and_globally_ordered", bucket_snapshots_are_legacy_compatible_and_globally_ordered},
+        {"cross_bucket_batch_allocation_failure_is_atomic", cross_bucket_batch_allocation_failure_is_atomic},
+        {"restore_allocation_failure_keeps_all_live_buckets", restore_allocation_failure_keeps_all_live_buckets},
         {"owner_thread_is_enforced", owner_thread_is_enforced}});
 }

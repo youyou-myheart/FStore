@@ -1,4 +1,5 @@
 #include "fha/fha_fsm.hpp"
+#include "common/chunk_id.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -206,9 +207,61 @@ std::string encode_write_batch(const std::vector<KvMutation>& entries) {
 
 void validate_set(std::string_view command) { (void)decode_command(command); }
 
+std::size_t KvFsm::bucket_index(std::string_view key) noexcept {
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char byte : key) hash = (hash ^ byte) * 1099511628211ULL;
+    // Do not reuse the low bits consumed by upstream Pool/Shard routing.
+    return hash_chunk_index(hash ^ 0xd6e8feb86659fd93ULL) & (bucket_count - 1);
+}
+
+// Merge one iterator per bucket without constructing a second, global map or
+// copying keys. Both Scan and legacy FKV1 snapshots retain global byte order.
+struct KvFsm::OrderedCursor {
+    struct Entry {
+        Values::const_iterator current, end;
+        std::string_view key;
+    };
+    static constexpr std::size_t none = bucket_count;
+    static_assert((bucket_count & (bucket_count - 1)) == 0);
+    std::array<Entry, bucket_count> entries{};
+    std::array<std::size_t, bucket_count * 2> winners{};
+    std::string_view prefix;
+    std::size_t choose(std::size_t left, std::size_t right) const {
+        if (left == none) return right;
+        if (right == none) return left;
+        return entries[left].key < entries[right].key ? left : right;
+    }
+    explicit OrderedCursor(const Buckets& buckets, std::string_view wanted = {},
+                           std::optional<std::string_view> after = std::nullopt) : prefix(wanted) {
+        for (std::size_t i = 0; i < bucket_count; ++i) {
+            const auto& bucket = buckets[i];
+            const auto current = after && *after >= prefix ? bucket.upper_bound(*after) :
+                (prefix.empty() ? bucket.begin() : bucket.lower_bound(prefix));
+            winners[bucket_count + i] = none;
+            if (current != bucket.end() && std::string_view(current->first).starts_with(prefix)) {
+                entries[i] = {current, bucket.end(), current->first}; winners[bucket_count + i] = i;
+            }
+        }
+        for (std::size_t i = bucket_count - 1; i; --i) winners[i] = choose(winners[i * 2], winners[i * 2 + 1]);
+    }
+    bool empty() const { return winners[1] == none; }
+    const Values::value_type& front() const { return *entries[winners[1]].current; }
+    void advance() {
+        const auto bucket = winners[1];
+        auto& entry = entries[bucket]; ++entry.current;
+        if (entry.current == entry.end || !std::string_view(entry.current->first).starts_with(prefix))
+            winners[bucket_count + bucket] = none;
+        else entry.key = entry.current->first;
+        // A fixed tournament needs at most log2(64) key comparisons per row,
+        // rather than comparing both children at each level of a binary heap.
+        for (std::size_t i = (bucket_count + bucket) / 2; i; i /= 2)
+            winners[i] = choose(winners[i * 2], winners[i * 2 + 1]);
+    }
+};
+
 KvFsm::KvFsm() : owner_(std::this_thread::get_id()) {}
 KvFsm::~KvFsm() {
-    // Destruction on another thread would also destroy the owned map there.
+    // Every bucket and its nodes must be destroyed on the allocating owner.
     if (std::this_thread::get_id() != owner_) std::terminate();
 }
 void KvFsm::check_owner() const {
@@ -223,36 +276,46 @@ void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
     if (last_applied_ == std::numeric_limits<std::uint64_t>::max() || lsn != last_applied_ + 1) {
         throw Conflict("FSM apply requires the next contiguous LSN or an identical last-command retry");
     }
-    // Allocate every replacement before mutating the map or applied position.
+    // Allocate every replacement before mutating any bucket or applied position.
     std::string retry(command);
     if (!decoded.is_batch) {
-        std::string key(decoded.single.key), value(decoded.single.value);
-        const auto existing = values_.find(key);
-        if (existing == values_.end()) values_.emplace(std::move(key), std::move(value));
+        auto& bucket = buckets_[bucket_index(decoded.single.key)];
+        const auto existing = bucket.find(decoded.single.key);
+        std::string value(decoded.single.value);
+        if (existing == bucket.end()) {
+            bucket.emplace(std::string(decoded.single.key), std::move(value)); ++size_;
+        }
         else existing->second.swap(value);
     } else {
         // Allocate nodes, key/value strings and retry identity before touching
-        // live state. Both maps use the same allocator and nonthrowing byte
+        // live state. All maps use the same allocator and nonthrowing byte
         // comparator: node transfer and string swap below cannot allocate.
-        decltype(values_) replacements;
+        Buckets replacements;
         for (const auto& operation : decoded.entries()) {
-            if (!operation.deleted) replacements.emplace_hint(replacements.end(), std::string(operation.key), std::string(operation.value));
+            if (!operation.deleted) {
+                auto& bucket = replacements[bucket_index(operation.key)];
+                bucket.emplace_hint(bucket.end(), std::string(operation.key), std::string(operation.value));
+            }
         }
         // All allocations are complete before either erasing or replacing live keys.
         for (const auto& operation : decoded.entries()) {
             if (operation.deleted) {
-                const auto found = values_.find(operation.key);
-                if (found != values_.end()) values_.erase(found);
+                auto& bucket = buckets_[bucket_index(operation.key)];
+                const auto found = bucket.find(operation.key);
+                if (found != bucket.end()) { bucket.erase(found); --size_; }
             }
         }
-        for (auto current = replacements.begin(); current != replacements.end();) {
-            const auto existing = values_.find(current->first);
-            if (existing != values_.end()) {
-                existing->second.swap(current->second);
-                ++current;
-            } else {
-                auto next = current++;
-                values_.insert(replacements.extract(next));
+        for (std::size_t i = 0; i < bucket_count; ++i) {
+            auto& staged = replacements[i]; auto& bucket = buckets_[i];
+            for (auto current = staged.begin(); current != staged.end();) {
+                const auto existing = bucket.find(current->first);
+                if (existing != bucket.end()) {
+                    existing->second.swap(current->second);
+                    ++current;
+                } else {
+                    auto next = current++;
+                    bucket.insert(staged.extract(next)); ++size_;
+                }
             }
         }
     }
@@ -279,9 +342,10 @@ void KvFsm::snapshot_to(const SnapshotSink& sink) const {
             sink(part); bytes.remove_prefix(part.size());
         }
     };
-    std::string header(snapshot_magic); put64(header, last_applied_); put64(header, values_.size());
+    std::string header(snapshot_magic); put64(header, last_applied_); put64(header, size_);
     put32(header, last_command_.size()); emit(header); emit(last_command_);
-    for (const auto& [key, value] : values_) {
+    for (OrderedCursor cursor(buckets_); !cursor.empty(); cursor.advance()) {
+        const auto& [key, value] = cursor.front();
         std::string sizes; put32(sizes, key.size()); put32(sizes, value.size()); emit(sizes); emit(key); emit(value);
     }
     std::string trailer; put32(trailer, ~checksum); sink(trailer);
@@ -290,7 +354,8 @@ void KvFsm::snapshot_to(const SnapshotSink& sink) const {
 void KvFsm::restore(std::uint64_t lsn, std::string_view snapshot_bytes) {
     check_owner();
     if (lsn == 0 && snapshot_bytes.empty()) {
-        values_.clear();
+        for (auto& bucket : buckets_) bucket.clear();
+        size_ = 0;
         last_command_.clear();
         last_applied_ = 0;
         return;
@@ -308,27 +373,32 @@ void KvFsm::restore(std::uint64_t lsn, std::string_view snapshot_bytes) {
     if (lsn != 0 && command.empty()) throw Corrupt("FSM snapshot lost last-command identity");
     if (!command.empty()) validate_set(command);
 
-    std::map<std::string, std::string, std::less<>> restored;
+    Buckets restored;
+    std::optional<std::string_view> previous;
     for (std::uint64_t i = 0; i < count; ++i) {
         const auto key_length = take32(input), value_length = take32(input);
         const auto key = take_bytes(input, key_length), value = take_bytes(input, value_length);
-        if (!restored.empty() && !(std::string_view(restored.rbegin()->first) < key)) {
+        if (previous && !(*previous < key)) {
             throw Corrupt("FSM snapshot keys are not strictly ordered");
         }
-        restored.emplace(std::string(key), std::string(value));
+        auto& bucket = restored[bucket_index(key)];
+        bucket.emplace_hint(bucket.end(), std::string(key), std::string(value));
+        previous = key;
     }
     if (!input.empty()) throw Corrupt("trailing bytes in FSM snapshot");
     if (!command.empty()) {
         const auto decoded = decode_command(command);
         for (const auto& operation : decoded.entries()) {
-            const auto entry = restored.find(operation.key);
-            if (operation.deleted ? entry != restored.end() : (entry == restored.end() || entry->second != operation.value)) {
+            const auto& bucket = restored[bucket_index(operation.key)];
+            const auto entry = bucket.find(operation.key);
+            if (operation.deleted ? entry != bucket.end() : (entry == bucket.end() || entry->second != operation.value)) {
                 throw Corrupt("FSM snapshot disagrees with its last command");
             }
         }
     }
     std::string retry(command);
-    values_.swap(restored);
+    buckets_.swap(restored);
+    size_ = count;
     last_command_.swap(retry);
     last_applied_ = lsn;
 }
@@ -336,8 +406,9 @@ void KvFsm::restore(std::uint64_t lsn, std::string_view snapshot_bytes) {
 std::uint64_t KvFsm::last_applied() const { check_owner(); return last_applied_; }
 std::optional<std::string> KvFsm::get(std::string_view key) const {
     check_owner();
-    const auto found = values_.find(key);
-    if (found == values_.end()) return std::nullopt;
+    const auto& bucket = buckets_[bucket_index(key)];
+    const auto found = bucket.find(key);
+    if (found == bucket.end()) return std::nullopt;
     return found->second;
 }
 std::vector<SetEntry> KvFsm::scan(std::string_view prefix, std::optional<std::string_view> start_after,
@@ -347,19 +418,26 @@ std::vector<SetEntry> KvFsm::scan(std::string_view prefix, std::optional<std::st
     std::vector<SetEntry> result;
     if (has_more) *has_more = false;
     if (!limit || !max_bytes) return result;
-    result.reserve(std::min(limit, values_.size()));
-    auto current = start_after && *start_after >= prefix ? values_.upper_bound(*start_after) : values_.lower_bound(prefix);
+    result.reserve(std::min(limit, size_));
+    OrderedCursor cursor(buckets_, prefix, start_after);
     std::size_t used = 0;
-    while (current != values_.end() && std::string_view(current->first).starts_with(prefix) && result.size() < limit) {
-        const auto bytes = current->first.size() + current->second.size() + 16;
+    while (!cursor.empty() && result.size() < limit) {
+        const auto& current = cursor.front();
+        const auto bytes = current.first.size() + current.second.size() + 16;
         if (!result.empty() && (used >= max_bytes || bytes > max_bytes - used)) break;
-        result.push_back({current->first, current->second});
+        result.push_back({current.first, current.second});
         used += bytes;
-        ++current;
+        cursor.advance();
     }
-    if (has_more) *has_more = current != values_.end() && std::string_view(current->first).starts_with(prefix);
+    if (has_more) *has_more = !cursor.empty();
     return result;
 }
-std::size_t KvFsm::size() const { check_owner(); return values_.size(); }
+std::size_t KvFsm::size() const { check_owner(); return size_; }
+std::array<std::size_t, KvFsm::bucket_count> KvFsm::bucket_sizes() const {
+    check_owner();
+    std::array<std::size_t, bucket_count> result{};
+    for (std::size_t i = 0; i < bucket_count; ++i) result[i] = buckets_[i].size();
+    return result;
+}
 
 } // namespace chunkstore::fha

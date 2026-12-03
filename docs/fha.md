@@ -166,7 +166,7 @@ instance.snapshot();
 // follower 所在线程周期调用 instance.catch_up()。
 ```
 
-业务可实现 `Fsm::validate(command)`、`apply(lsn, command)`、`snapshot()`、`restore(lsn, snapshot)` 和 `last_applied()`，并交给 `fha::Instance`。`restore(0, {})` 代表恢复初始空状态。内置 `KvFsm` 使用有序内存 KV，apply 要求连续 LSN；最近一次相同 LSN、相同命令的重复应用可以接受，跳号或内容不同则拒绝。快照完整校验后才替换 KV。FSM 和日志对象在同一个固定 OS 线程创建、调用和销毁，控制层借用 RPC 参数，在该线程编码命令和释放临时结果。
+业务可实现 `Fsm::validate(command)`、`apply(lsn, command)`、`snapshot()`、`restore(lsn, snapshot)` 和 `last_applied()`，并交给 `fha::Instance`。`restore(0, {})` 代表恢复初始空状态。内置 `KvFsm` 将完整 key 哈希到 64 个独立有序内存 map，桶哈希与业务 shard 路由哈希独立；同一 owner 管理全部桶，apply 要求连续 LSN；最近一次相同 LSN、相同命令的重复应用可以接受，跳号或内容不同则拒绝。跨桶 WriteBatch 保持原子性；Scan 和快照归并各桶，保持全局字节序和原有 FKV1 格式，快照完整校验后才整体替换 KV。FSM 和日志对象在同一个固定 OS 线程创建、调用和销毁，控制层借用 RPC 参数，在该线程编码命令和释放临时结果。
 
 旧的任意字节 `Append`/`Checkpoint` 仅在显式配置 `kv_fsm: false` 时可用，此时恢复结果由调用方处理。默认 KV 模式拒绝这两个接口，必须使用 `Propose`/`Snapshot`。同一 shard 的所有 FMaster 必须一致设置；已有任意字节日志不能直接切换成 KV 模式，没有自动数据迁移功能。
 
@@ -320,7 +320,7 @@ shards { id: 2 root_chunk_id: "paxos-shard-2" buckets { begin: 512 end: 1024 } }
 
 - 每个 Root 固定五个投票副本，正常提交与接管需三个；通过终止转移记录切换到新的五成员 Root。变更需至少三个保留且未被排除的旧成员确认；新配置准备与启用需三个有创建保护的副本，首次部署 bootstrap 仍需五个。变更计票按成员身份映射，follower 重试不会主动竞选。
 - 每个 metadata Chunk 最大 8 MiB；Log 滚动，Manifest 接近容量时切换世代，PaxosRoot 与 Manifest 历史仍没有压缩。
-- FSM Checkpoint 流式写入最多 4096 段；恢复仍拼装完整镜像，KvFsm 仍为内存有序表。
+- FSM Checkpoint 流式写入最多 4096 段；恢复仍拼装完整镜像，KvFsm 仍为 64 桶内存有序表，分桶不会消除总内存容量上限。
 - 未完成激活的前驱链最多 64 层；已完成快照覆盖的日志、旧快照和已物化前驱的数据可回收。协议 Manifest/Root、回收标记及未引用的失败候选 Manifest 仍保留。
 - Blob 序号、清单和游标已随 FHA 自动选主恢复；没有业务 SDK 主节点重定向或在线桶布局变更；投票成员可通过 ChangeMember RPC/CLI 显式变更。
 - FileReplica 已缓存 FD/尾部，Journal 并行提交 quorum，follower 增量追尾，业务写合并心跳。仍存在存储互斥锁、串行控制 RPC，未实现跨 RPC propose 合并或无锁 KV。

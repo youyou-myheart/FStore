@@ -370,9 +370,9 @@ struct ChunkStore::Impl {
             }
         }
 
-        // Only cold lookups in the same shard can wait on another file's fsync.
-        const auto shard = hex.find(id[0]) * 16 + hex.find(id[1]);
-        std::lock_guard loading(load_mutexes[shard]);
+        // Directory prefixes are sequence high bits: most early IDs start
+        // with 00. Stripe cold loads by the entire ID, not that disk prefix.
+        std::lock_guard loading(load_mutexes[Hash{}(id) % load_mutexes.size()]);
         {
             std::shared_lock lock(index.mutex);
             const auto found = index.chunks.find(id);
@@ -419,7 +419,7 @@ struct ChunkStore::Impl {
     File root_file;
     std::array<std::once_flag, 256> shards;
     std::array<std::mutex, 256> load_mutexes;
-    struct Index {
+    struct alignas(64) Index {
         std::shared_mutex mutex;
         std::unordered_map<std::string, std::shared_ptr<Chunk>, Hash, std::equal_to<>> chunks;
     };

@@ -4,11 +4,35 @@
 
 ## 正常读写
 
-- FileReplica 保存最多 128 个文件描述符、已验证逻辑尾部和每 64 KiB 的物理定位索引。正常 Append/Stat 不再扫描历史正文；冷缓存、启动恢复和历史 offset 重试仍验证文件记录。每次访问检查 inode、长度和修改时间，防止沿用被替换文件的缓存。RangeRead 验证读取帧的 CRC。Stat 不能代替磁盘巡检。
+- FileReplica 按 Chunk ID 划分 64 个内存桶，每桶缓存最多 4 个文件描述符（合计 256 个）、已验证逻辑尾部和每 64 KiB 的物理定位索引。正常 Append/Stat 不再扫描历史正文；冷缓存、启动恢复和历史 offset 重试仍验证文件记录。每次访问检查 inode、长度和修改时间，防止沿用被替换文件的缓存。RangeRead 验证读取帧的 CRC。Stat 不能代替磁盘巡检。
 - Journal 同时向五个位置发起 bRPC 写，三个成功即可推进已提交长度。每个位置仅有一个在途写，后续按 offset 排队，最多 64 条；失败或长期落后的位置退出本 Chunk，下一 Chunk 重新尝试。Paxos Prepare/Accept 协议没有改变。
 - 异步请求、请求/响应对象、日志缓冲和队列节点由固定 FHA owner 创建和销毁；完成回调只发布完成标志并唤醒 owner，不执行 delete。销毁会 Join 剩余 RPC，避免回调访问失效内存。
 - follower 保存已验证 Manifest 前缀及各 Log 的 offset/LSN，仅取新尾部。未确认数据不推进游标；apply 失败、Manifest 变更和读取失败会重建游标。若读取过程中日志刚被 GC，下次追尾重新读取当前 Manifest 并恢复新快照。
 - 近期成功的业务日志写代替重复心跳。默认 100 ms 内没有成功写才追加 Heartbeat。后一个 UserCommand 的 LSN 证明前一个用户命令已经提交，避免忙碌时缺少独立心跳而阻塞 follower apply。读 Lease 仍从发出写请求时计时，不使用收到响应时刻延长窗口。
+
+## Chunk ID 元数据分桶
+
+FServer 的 FHA FileReplica 用完整 Chunk ID 的稳定哈希选择桶。桶哈希与 PG 放置哈希采用不同混合，避免同一个 PG 的 Chunk 只集中在少数桶。分桶仅改变内存组织，Chunk ID、文件路径、PG 映射和磁盘格式不变，重启直接扫描旧文件重建索引。
+
+每桶独立持有递归互斥锁、Journal/Paxos 索引、回收标记和 FD/尾部缓存；桶之间按缓存行对齐。追加的 offset 检查、写入、fsync、发布长度在同一桶锁内完成。同一 Chunk 的 CAS 和幂等重试仍串行；不同桶可以并行读写，包括属于同一 PG 的 Chunk。哈希碰撞仍会串行，本方案不是无锁实现。
+
+锁顺序为 PG 共享门闩 → 桶锁。普通操作持 PG 共享门闩，不互相串行化；`fence_pg` 获取该 PG 的独占门闩，等在途操作完整结束后持久化新状态。Fence 提前登记等待意图，阻止新操作持续进入造成饥饿；在途 callback 内的同 Chunk 嵌套调用复用共享门闩，仍能完成。`access`/`recovery_access` callback 必须同步执行，只能操作指定 Chunk 或查询其 PG，不能跨 Chunk 嵌套调用或升级为 fence。PG 目录首次打开由独立 `call_once` 保护。
+
+Inventory 每次只持一个桶锁，按 ID 合并有界结果，保留分页排序。它不提供跨桶、跨页的全局瞬时快照；PG 修复仍依赖 fence 和后续核对。回收标记保存在各桶中；兼容原有磁盘 `retirements` 日志，其追加使用专用锁，普通 Append/Stat/Read 不获取此锁。后台删除按桶、PG、ID 维护游标，流量准入等待发生在桶锁之外。
+
+持久化错误采用原子、不可清除的失败标记：任何失败都会阻止后续服务，直到重启恢复；另一个桶的成功写不能将它清掉。正常在途 fsync 不设置失败标记。每次追加仍完成 fsync 才确认。
+
+分桶不是线程 owner 改造。FileReplica 容器节点和 FD 缓存仍可能由不同 RPC 线程更新、销毁，不能据此宣称满足全链路同线程申请/释放；相关范围见 [thread-memory.md](thread-memory.md)。
+
+## FSM 按 key 分桶
+
+每个 `KvFsm` 内部是 64 个独立的有序 map，不再由一棵大树保存全部 KV。完整二进制 key 经 FNV-1a、独立盐值和 64 位混合选择桶；空 key、NUL 和高位字节都参与计算。桶哈希与上层 Pool/Shard 的路由哈希分开，避免同一 shard 的 key 集中到少数桶。`KvFsm::bucket_count` 是内存布局常量，与拓扑配置的 `bucket_count`、PG 数量、业务 shard 数量没有对应关系。
+
+Get/Put/Delete 只查一个桶。覆盖写直接用 `string_view` 查找，避免为已有 key 再分配副本；`size()` 使用提交时更新的总数，`bucket_sizes()` 可在 owner 线程查看每桶条目数。每桶仍是有序 map，点查询平均查找规模从 N 缩到 N/64，但需要计算 key 哈希。
+
+所有桶仍由同一个固定 shard owner OS 线程创建、操作和销毁，读写路径没有新增 mutex；分桶不改变 FHA 的有序 apply，也不并行执行同一 shard 的日志。WriteBatch 先在临时桶中分配全部替换节点和重试命令，再通过无分配的节点转移、字符串 swap 和删除提交，最后推进 LSN；分配失败不会暴露部分桶的新状态。恢复同样先构造完整的临时桶集合，校验通过后整体交换，旧节点在同一个 owner 上释放。
+
+Scan 对各桶执行 lower_bound/upper_bound，以最多 64 个栈上游标作胜者树归并（每行最多更新 6 级比较），保留全局字节序、排他游标、prefix、字节预算和 has_more；不会为了排序再构造全量大 map。Snapshot 复用归并游标流式输出，继续使用原有全局有序 `FKV1` 字节格式和 CRC，旧快照可直接恢复，重放时重新分桶。恢复检查全局顺序而非仅检查桶内顺序，防止接受跨桶乱序或重复 key。分桶会增加有序 Scan 的归并成本；它仍是内存引擎，尚未变成落盘 LSM。
 
 ## 分段 Checkpoint 与发布
 
@@ -22,7 +46,7 @@
 
 KV 模式 Campaign 在恢复诊断载荷超过 8 MiB 时返回 `payload_omitted=true` 和 `checkpoint_bytes`，避免把整个大快照塞入一条 RPC；服务端仍完整 restore/apply 后才返回 leader。
 
-FHA Config 的 `checkpoint_interval_ms` 默认 60000，0 禁用自动快照，其他值至少 1000。到期后仅在用户 LSN 有变化或累计日志超过半块水位时生成快照，避免空闲 shard 每分钟制造新文件。FMeta 使用 Topology.metadata 中同名参数，由 FConfigSync 传递；这两个参数应在首次部署布局时指定，目前沿用 MetadataLayout 身份校验，不支持在线修改已初始化的 FMeta 布局参数。FMaster 的独立 FHA 启动配置可在重启时调整。手工 Snapshot 仍可调用。KvFsm 流式生成避免额外构造一份完整快照字符串；目前恢复仍会拼装完整镜像并建立新 KV 表，因此恢复峰值内存仍与快照大小相关，FSM 也仍是内存有序表。
+FHA Config 的 `checkpoint_interval_ms` 默认 60000，0 禁用自动快照，其他值至少 1000。到期后仅在用户 LSN 有变化或累计日志超过半块水位时生成快照，避免空闲 shard 每分钟制造新文件。FMeta 使用 Topology.metadata 中同名参数，由 FConfigSync 传递；这两个参数应在首次部署布局时指定，目前沿用 MetadataLayout 身份校验，不支持在线修改已初始化的 FMeta 布局参数。FMaster 的独立 FHA 启动配置可在重启时调整。手工 Snapshot 仍可调用。KvFsm 流式生成避免额外构造一份完整快照字符串；目前恢复仍会拼装完整镜像并建立新 KV 表，因此恢复峰值内存仍与快照大小相关，FSM 也仍是按 key 分桶的内存有序表。
 
 ## 日志回收与 PG 修复
 
@@ -45,7 +69,9 @@ Blob 和 Pool KV 的默认去重有效期为 **24 小时**。首次提交结果�
 ## 验证
 
 - `fha_storage_faults` 验证写满 4 MiB 的 1024 次 Append+Stat 没有历史 pread，同时保留每次 fsync；原有短写、同步失败和恢复测试保留。
+- `fha_storage_concurrency` 用同步点控制实际 fsync，覆盖跨桶并行、同桶串行、PG fence 与嵌套调用、并发 CAS/重试、跨桶持久化失败保持、分页/回收/重启和缓存淘汰；同步点不是磁盘性能模拟。
 - `fha_manifest` 覆盖两个慢副本不阻塞 quorum、单副本有序补写、队列上限及 owner 线程销毁。
+- `fha_fsm` 新增桶分布、上层路由与桶哈希独立、碰撞/二进制 key、跨桶 Scan 参考模型、FKV1 字节兼容、跨桶 WriteBatch 和恢复的逐分配失败回滚测试；继续检查 owner 线程约束。
 - `fha_fsm_shard` 检查空闲追尾无正文重传、单条增量、quorum 变化和游标重置。
 - `fha_checkpoint_gc` 覆盖大于 8 MiB 的快照、回收后追尾/接管、发布失败、LSN 0、快照期间续约、回收标记重启与 24 小时边界。
 - `named_space_kv` 覆盖去重到期、永久保留、旧记录迁移、主备切换和删除 quorum 失败。
@@ -62,3 +88,34 @@ Blob 和 Pool KV 的默认去重有效期为 **24 小时**。首次提交结果�
 | 整轮操作数/秒 | 76.4 | 2706.8 |
 
 测试共追加 1024 次（4 MiB），重点观察追加成本随历史长度增长的变化。硬件、文件系统和负载会影响绝对数值；这里没有测量分布式提交或普通 Pool 的端到端吞吐。原始六轮结果保存在本次工作区验证产物 `storage-benchmark.json`。
+
+## 分桶并发微基准（2026-12-03）
+
+`fha_storage_concurrent_bench [threads] [operations/thread]`：每线程一个独立 Chunk，运行 256 次 4 KiB Append＋Stat，追加经过 epoch 检查且每次真实 fsync。使用 PG 目录布局，文件创建、重启扫描及清理不计入吞吐。与 `3193cfb` 的原始 FileReplica 在同一环境交替运行三轮，取各组吞吐的中位数；测量时没有同时运行 onebox。
+
+| 并发线程 | 原全局锁（次/秒） | 64 桶（次/秒） | 比值 |
+| --- | ---: | ---: | ---: |
+| 1 | 3,697 | 3,562 | 0.96× |
+| 4 | 3,700 | 8,579 | 2.32× |
+| 8 | 2,971 | 10,507 | 3.54× |
+| 16 | 2,813 | 11,484 | 4.08× |
+
+8 线程使用的 8 个固定 ID 分布到 8 个桶，16 线程分布到 15 个桶。单线程本次中位数约低 3.7%；分桶主要消除并发请求等待其他 Chunk 落盘的时间，不能保证单线程收益。16 线程的增幅已明显放缓，继续扩桶不能线性提升磁盘同步能力。
+
+结果仅代表本机单副本 FileReplica，不包含网络、3/5 quorum、FHA/FSM 或普通 Pool 的端到端延迟。原始 24 组数据位于本次工作区产物 `fha-metadata-buckets-20261203/concurrent-benchmark.json`。
+
+## FSM 分桶微基准（2026-12-03）
+
+`fha_fsm_bench 200000` 在同一个固定 owner 线程预装 20 万个 key，key 长 23 字节、初始 value 长 32 字节。分别测量 100 万次随机 Get、20 万次随机覆盖 Put、256 条/页的完整 prefix Scan、快照生成和恢复；命令编码和查询序列在计时前准备。每次操作仍执行真实 KvFsm 逻辑和校验，但不包含 FHA 日志、网络和 fsync。与分桶前的原始源码/头文件交替运行三轮，以下为各指标中位数。
+
+| 指标 | 单 map | 64 桶 |
+| --- | ---: | ---: |
+| 随机 Get | 823,632 次/秒 | 836,705 次/秒 |
+| 随机覆盖 Put | 612,217 次/秒 | 655,254 次/秒 |
+| 全量有序 Scan | 2,060,420 条/秒 | 1,662,100 条/秒 |
+| Snapshot | 83.2 ms | 156.7 ms |
+| Restore | 161.1 ms | 179.8 ms |
+
+64 个桶平均 3,125 条，最少 3,000、最多 3,255 条。该组 Get 约提高 1.6%，Put 约提高 7.0%；Scan 吞吐约下降 19.3%，Snapshot 耗时约增加 88.3%，Restore 耗时约增加 11.6%。这是局部数据结构变化，不能宣称整体读写、快照都提速。点操作缩小了搜索树；有序扫描/快照增加跨桶归并与访问开销，哈希和每桶树头也有成本。当前优先保留旧 FKV1 全局顺序和升级兼容性，没有另加全局有序索引，也没有更换磁盘快照格式。
+
+原始六组数据位于本次工作区产物 `fha-fsm-buckets-20261203/fsm-benchmark.json`；新旧快照大小均为 10,195,973 字节，UT 另行校验 FKV1 完整字节兼容。数字受机器和负载影响，不能视为分布式 KV 吞吐承诺。

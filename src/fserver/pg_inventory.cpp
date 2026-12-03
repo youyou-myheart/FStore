@@ -2,6 +2,7 @@
 #include "common/chunk_id.hpp"
 #include "fserver/chunk_store.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <charconv>
@@ -34,18 +35,56 @@ void valid_pg(std::uint32_t pg) {
 }
 struct PGInventory::Group {
     mutable std::shared_mutex gate;
-    mutable std::mutex mutex;
-    std::map<std::string, State, std::less<>> chunks;
-    std::uint64_t open = 0, generation = 0, token = 0, epoch = 0;
+    // Membership changes share this gate; only inventory snapshots exclude
+    // them. Per-Chunk bucket locks serialize actual map mutations.
+    mutable std::shared_mutex members;
+    mutable std::atomic<unsigned> snapshots{0};
+    std::atomic<std::uint64_t> count{0}, open{0}, generation{0};
+    std::uint64_t token = 0, epoch = 0;
     PGMode mode = PGMode::Active;
+    struct Change {
+        std::shared_lock<std::shared_mutex> lock;
+        explicit Change(const Group& g) : lock(g.members, std::defer_lock) {
+            for (;;) {
+                const auto waiting = g.snapshots.load(std::memory_order_acquire);
+                if (waiting) { g.snapshots.wait(waiting, std::memory_order_acquire); continue; }
+                lock.lock();
+                if (!g.snapshots.load(std::memory_order_acquire)) break;
+                lock.unlock();
+            }
+        }
+    };
+    struct Snapshot {
+        struct Intent {
+            const Group& group;
+            explicit Intent(const Group& g) : group(g) { group.snapshots.fetch_add(1, std::memory_order_acq_rel); }
+            ~Intent() {
+                if (group.snapshots.fetch_sub(1, std::memory_order_acq_rel) == 1) group.snapshots.notify_all();
+            }
+        } intent;
+        std::unique_lock<std::shared_mutex> lock;
+        explicit Snapshot(const Group& g) : intent(g), lock(g.members) {}
+    };
 };
 struct PGInventory::Impl {
     const std::uint64_t instance = ++inventory_instances;
-    mutable std::shared_mutex mutex;
-    std::map<std::uint32_t, std::shared_ptr<Group>> groups;
+    struct alignas(64) DirectoryBucket {
+        mutable std::shared_mutex mutex;
+        std::map<std::uint32_t, std::shared_ptr<Group>> groups;
+    };
+    struct alignas(64) ChunkBucket {
+        mutable std::shared_mutex mutex;
+        // Allocate only occupied PG/bucket pairs, not 64 maps/locks per PG.
+        std::map<std::uint32_t, std::map<std::string, State, std::less<>>> groups;
+    };
+    std::array<DirectoryBucket, bucket_count> directory;
+    std::array<ChunkBucket, bucket_count> index;
     std::atomic<bool> failed{false};
     std::atomic<std::uint64_t> chunks{0};
 };
+std::size_t PGInventory::chunk_bucket(std::string_view id) noexcept {
+    return std::hash<std::string_view>{}(id) % bucket_count;
+}
 std::shared_ptr<PGInventory::Group> PGInventory::group(std::uint32_t pg) const {
     valid_pg(pg);
     if (impl_->failed.load()) throw WriteUnavailable("PG inventory failed; restart required");
@@ -57,12 +96,13 @@ std::shared_ptr<PGInventory::Group> PGInventory::group(std::uint32_t pg) const {
     auto remember = [&](const std::shared_ptr<Group>& value) {
         cached = {impl_->instance, pg, value}; return value;
     };
-    { std::shared_lock lock(impl_->mutex); const auto it = impl_->groups.find(pg); if (it != impl_->groups.end()) return remember(it->second); }
-    std::unique_lock lock(impl_->mutex);
-    auto [it, inserted] = impl_->groups.try_emplace(pg);
+    auto& bucket = impl_->directory[hash_chunk_index(pg) % bucket_count];
+    { std::shared_lock lock(bucket.mutex); const auto it = bucket.groups.find(pg); if (it != bucket.groups.end()) return remember(it->second); }
+    std::unique_lock lock(bucket.mutex);
+    auto [it, inserted] = bucket.groups.try_emplace(pg);
     if (inserted) {
         try { it->second = std::make_shared<Group>(); }
-        catch (...) { impl_->groups.erase(it); throw; }
+        catch (...) { bucket.groups.erase(it); throw; }
     }
     return remember(it->second);
 }
@@ -104,8 +144,10 @@ PGInventory::PGInventory(const fs::path& root) : impl_(std::make_shared<Impl>())
                 throw std::runtime_error("invalid active Chunk path during PG scan");
             }
             if (id.size() != 30) { ++legacy_; continue; }
-            auto g = group(ChunkId::parse(id).pg());
-            if (g->chunks.contains(id)) throw std::runtime_error("conflicting active Chunk files during PG scan");
+            const auto pg = ChunkId::parse(id).pg();
+            auto& groups = impl_->index[chunk_bucket(id)].groups;
+            const auto found = groups.find(pg);
+            if (found != groups.end() && found->second.contains(id)) throw std::runtime_error("conflicting active Chunk files during PG scan");
             update(id, ext == ".frozen" ? load_closed_state(entry.path()) : State::Open);
         }
     }
@@ -136,40 +178,88 @@ PGInventory::Guard PGInventory::guard(std::string_view id, std::uint64_t epoch, 
 void PGInventory::update(std::string_view id, State state) {
     if (id.size() != 30) return;
     try {
-        auto g = group(ChunkId::parse(id).pg()); std::lock_guard lock(g->mutex);
-        auto [it, added] = g->chunks.try_emplace(std::string(id), state);
-        if (added) { if (!is_closed(state)) ++g->open; ++g->generation; impl_->chunks.fetch_add(1, std::memory_order_relaxed); }
-        else if (it->second != state) {
-            if (!is_closed(it->second)) --g->open;
-            if (!is_closed(state)) ++g->open;
-            it->second = state; ++g->generation;
+        const auto pg = ChunkId::parse(id).pg();
+        auto g = group(pg); Group::Change change(*g);
+        auto& bucket = impl_->index[chunk_bucket(id)]; std::unique_lock lock(bucket.mutex);
+        auto& chunks = bucket.groups[pg];
+        auto it = chunks.find(id);
+        const bool added = it == chunks.end();
+        if (added) it = chunks.emplace(std::string(id), state).first;
+        if (added) {
+            if (!is_closed(state)) g->open.fetch_add(1, std::memory_order_relaxed);
+            g->count.fetch_add(1, std::memory_order_relaxed);
+            g->generation.fetch_add(1, std::memory_order_relaxed);
+            impl_->chunks.fetch_add(1, std::memory_order_relaxed);
+        } else if (it->second != state) {
+            if (!is_closed(it->second)) g->open.fetch_sub(1, std::memory_order_relaxed);
+            if (!is_closed(state)) g->open.fetch_add(1, std::memory_order_relaxed);
+            it->second = state; g->generation.fetch_add(1, std::memory_order_relaxed);
         }
     } catch (...) { impl_->failed.store(true); throw; }
 }
 void PGInventory::remove(std::string_view id) {
     if (id.size() != 30) return;
-    auto g = group(ChunkId::parse(id).pg()); std::lock_guard lock(g->mutex);
-    const auto it = g->chunks.find(id);
-    if (it != g->chunks.end()) { if (!is_closed(it->second)) --g->open; g->chunks.erase(it); ++g->generation; impl_->chunks.fetch_sub(1, std::memory_order_relaxed); }
+    const auto pg = ChunkId::parse(id).pg();
+    auto g = group(pg); Group::Change change(*g);
+    auto& bucket = impl_->index[chunk_bucket(id)]; std::unique_lock lock(bucket.mutex);
+    const auto found = bucket.groups.find(pg);
+    if (found == bucket.groups.end()) return;
+    auto& chunks = found->second; const auto it = chunks.find(id);
+    if (it != chunks.end()) {
+        if (!is_closed(it->second)) g->open.fetch_sub(1, std::memory_order_relaxed);
+        chunks.erase(it); g->count.fetch_sub(1, std::memory_order_relaxed);
+        g->generation.fetch_add(1, std::memory_order_relaxed);
+        impl_->chunks.fetch_sub(1, std::memory_order_relaxed);
+        if (chunks.empty()) bucket.groups.erase(found);
+    }
 }
 PGPage PGInventory::page(std::uint32_t pg, std::string_view after, std::uint32_t limit) const {
     if (!limit || limit > 1024) throw std::invalid_argument("PG inventory page must have 1..1024 entries");
-    auto g = group(pg); std::shared_lock gate(g->gate); std::lock_guard lock(g->mutex);
-    PGPage page; page.count = g->chunks.size(); page.open_count = g->open; page.generation = g->generation;
+    auto g = group(pg); std::shared_lock gate(g->gate); Group::Snapshot snapshot(*g);
+    PGPage page;
+    page.count = g->count.load(std::memory_order_relaxed); page.open_count = g->open.load(std::memory_order_relaxed);
+    page.generation = g->generation.load(std::memory_order_relaxed);
     page.token = g->token; page.epoch = g->epoch; page.mode = g->mode;
-    auto it = g->chunks.upper_bound(after);
-    while (it != g->chunks.end() && page.chunks.size() < limit) { page.chunks.push_back({it->first, it->second}); ++it; }
-    if (it != g->chunks.end()) page.next = page.chunks.back().id;
+    // Hold the PG snapshot gate throughout the merge, so entries and counters
+    // describe one consistent membership view. Other PGs remain writable.
+    std::map<std::string, State, std::less<>> merged;
+    const auto wanted = static_cast<std::size_t>(limit) + 1;
+    for (const auto& bucket : impl_->index) {
+        std::shared_lock lock(bucket.mutex);
+        const auto found = bucket.groups.find(pg); if (found == bucket.groups.end()) continue;
+        for (auto it = found->second.upper_bound(after); it != found->second.end(); ++it) {
+            if (merged.size() == wanted && it->first >= merged.rbegin()->first) break;
+            merged.insert(*it);
+            if (merged.size() > wanted) merged.erase(std::prev(merged.end()));
+        }
+    }
+    page.chunks.reserve(std::min<std::size_t>(limit, merged.size()));
+    for (const auto& [id, state] : merged) {
+        if (page.chunks.size() == limit) { page.next = page.chunks.back().id; break; }
+        page.chunks.push_back({id, state});
+    }
+    if (impl_->failed.load()) throw WriteUnavailable("PG inventory failed; restart required");
     return page;
 }
 std::vector<PGSummary> PGInventory::list(std::uint32_t start, std::uint32_t limit) const {
     if (start > global_pg_count || !limit || limit > 1024) throw std::invalid_argument("invalid inventory page");
     if (impl_->failed.load()) throw WriteUnavailable("PG inventory failed");
-    std::shared_lock lock(impl_->mutex); std::vector<PGSummary> result;
-    for (auto it = impl_->groups.lower_bound(start); it != impl_->groups.end() && result.size() < limit; ++it) {
-        std::lock_guard members(it->second->mutex);
-        if (!it->second->chunks.empty()) result.push_back({it->first, it->second->chunks.size(), it->second->open});
+    std::map<std::uint32_t, PGSummary> merged;
+    for (const auto& bucket : impl_->directory) {
+        std::shared_lock lock(bucket.mutex);
+        for (auto it = bucket.groups.lower_bound(start); it != bucket.groups.end(); ++it) {
+            if (merged.size() == limit && it->first >= merged.rbegin()->first) break;
+            auto& g = *it->second;
+            if (!g.count.load(std::memory_order_relaxed)) continue;
+            Group::Snapshot snapshot(g);
+            const auto count = g.count.load(std::memory_order_relaxed);
+            if (count) merged.emplace(it->first, PGSummary{it->first, count, g.open.load(std::memory_order_relaxed)});
+            if (merged.size() > limit) merged.erase(std::prev(merged.end()));
+        }
     }
+    if (impl_->failed.load()) throw WriteUnavailable("PG inventory failed");
+    std::vector<PGSummary> result; result.reserve(merged.size());
+    for (const auto& [id, summary] : merged) { (void)id; result.push_back(summary); }
     return result;
 }
 std::uint64_t PGInventory::chunk_count() const {

@@ -3,6 +3,7 @@
 #include "fha/fha_storage.hpp"
 
 #include <map>
+#include <array>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -50,6 +51,9 @@ void validate_set(std::string_view command);
 
 class KvFsm final : public Fsm {
 public:
+    // In-memory partitioning; not an FHA shard or a persisted routing choice.
+    static constexpr std::size_t bucket_count = 64;
+    static std::size_t bucket_index(std::string_view key) noexcept;
     KvFsm();
     ~KvFsm() override;
     KvFsm(const KvFsm&) = delete;
@@ -72,11 +76,16 @@ public:
     std::vector<SetEntry> scan(std::string_view prefix, std::optional<std::string_view> start_after,
                                std::size_t limit, std::size_t max_bytes = SIZE_MAX, bool* has_more = nullptr) const;
     std::size_t size() const;
+    std::array<std::size_t, bucket_count> bucket_sizes() const;
 
 private:
+    using Values = std::map<std::string, std::string, std::less<>>;
+    using Buckets = std::array<Values, bucket_count>;
+    struct OrderedCursor;
     void check_owner() const;
     const std::thread::id owner_;
-    std::map<std::string, std::string, std::less<>> values_;
+    Buckets buckets_;
+    std::size_t size_ = 0;
     std::uint64_t last_applied_ = 0;
     std::string last_command_;
 };

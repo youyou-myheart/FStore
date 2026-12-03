@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <shared_mutex>
 #include <map>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -236,14 +237,102 @@ struct FileReplica::Impl {
     fs::path directory;
     File directory_fd;
     File lock_fd;
-    std::recursive_mutex mutex;
-    bool failed = false;
+    std::atomic<bool> failed{false};
     const bool pg_layout;
+    // Only retirement ledger appends share this lock; foreground IO never does.
+    std::mutex retirement_mutex;
     File retirement_log;
     std::uint64_t retirement_end = 0;
-    std::map<std::string, std::uint64_t, std::less<>> retired;
-    std::string trash_cursor;
-    bool is_retired(const std::string& id) const { return retired.contains(id); }
+    std::mutex collector_mutex;
+    std::size_t trash_bucket = 0;
+    struct Cached {
+        std::array<char, 129> id{};
+        File file;
+        Head head;
+        std::uint64_t disk_end = file_header_size;
+        std::array<char, 4> magic{};
+        Anchors anchors{};
+        struct stat stamp{};
+        std::uint64_t used = 0;
+    };
+    struct alignas(64) Bucket {
+        std::recursive_mutex mutex;
+        std::map<std::uint32_t, std::map<std::string, Head, std::less<>>> journals, roots;
+        std::map<std::uint32_t, std::map<std::string, std::uint64_t, std::less<>>> retired;
+        std::array<Cached, 4> cache{};
+        std::uint64_t cache_tick = 0;
+        std::uint32_t trash_pg = metaspace::pg_begin;
+        std::string trash_cursor;
+    };
+    std::array<Bucket, metadata_bucket_count> buckets;
+    struct PGSlot {
+        std::shared_mutex gate;
+        std::atomic<unsigned> fence_waiters{0};
+        std::once_flag directory_once;
+        File directory;
+        PGState state;
+    };
+    std::array<PGSlot, metaspace::pg_count> pgs;
+    Bucket& bucket(const std::string& id) { return buckets[metadata_bucket(id)]; }
+    PGSlot& pg_slot(std::uint32_t pg) { return pgs.at(pg - metaspace::pg_begin); }
+    // std::shared_mutex is not recursive. Keep a stack-only TLS chain so RPC
+    // access -> write/head/pg_state can reuse its PG gate even with a queued fence.
+    struct PGRead {
+        PGSlot* slot;
+        PGRead* previous;
+        std::optional<std::shared_lock<std::shared_mutex>> lock;
+        inline static thread_local PGRead* top = nullptr;
+        static bool holds(PGSlot* slot) {
+            for (auto* frame = top; frame; frame = frame->previous) if (frame->slot == slot) return true;
+            return false;
+        }
+        explicit PGRead(PGSlot& value) : slot(&value), previous(top) {
+            if (!holds(slot)) for (;;) {
+                const auto pending = value.fence_waiters.load(std::memory_order_acquire);
+                if (pending) { value.fence_waiters.wait(pending, std::memory_order_acquire); continue; }
+                lock.emplace(value.gate);
+                if (!value.fence_waiters.load(std::memory_order_acquire)) break;
+                lock.reset();
+            }
+            top = this;
+        }
+        ~PGRead() { top = previous; }
+        PGRead(const PGRead&) = delete;
+        PGRead& operator=(const PGRead&) = delete;
+    };
+    struct PGWrite {
+        struct Intent {
+            PGSlot& slot;
+            explicit Intent(PGSlot& value) : slot(value) { slot.fence_waiters.fetch_add(1, std::memory_order_acq_rel); }
+            ~Intent() {
+                if (slot.fence_waiters.fetch_sub(1, std::memory_order_acq_rel) == 1) slot.fence_waiters.notify_all();
+            }
+        } intent;
+        std::unique_lock<std::shared_mutex> lock;
+        // Announce before locking, so a steady stream of new reads/writes
+        // cannot starve the fence. Nested operations reuse their existing gate.
+        explicit PGWrite(PGSlot& value) : intent(value), lock(value.gate) {}
+    };
+    struct ChunkGuard {
+        PGRead pg;
+        std::lock_guard<std::recursive_mutex> lock;
+        ChunkGuard(Impl& impl, const std::string& id)
+            : pg(impl.pg_slot(metaspace::pg(id))), lock(impl.bucket(id).mutex) {}
+    };
+    // A concurrent successful operation must never clear another bucket's IO
+    // failure. Latch only failed mutations, and only reset by reopening storage.
+    struct Mutation {
+        Impl& impl;
+        bool completed = false;
+        explicit Mutation(Impl& value) : impl(value) { impl.available(); }
+        ~Mutation() { if (!completed) impl.failed.store(true, std::memory_order_release); }
+        void commit() { impl.available(); completed = true; }
+    };
+    bool is_retired(const std::string& id) {
+        const auto& retired = bucket(id).retired;
+        const auto pg = retired.find(metaspace::pg(id));
+        return pg != retired.end() && pg->second.contains(id);
+    }
     void load_retirements() {
         retirement_log.fd = ::openat(directory_fd.fd, "retirements", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (retirement_log.fd < 0) io_error("open metadata retirements");
@@ -258,7 +347,7 @@ struct FileReplica::Impl {
             if (st.st_size - retirement_end < 20 + n) break;
             std::string bytes(n + 4, '\0'); read_all(retirement_log.fd, retirement_end + 16, bytes.data(), bytes.size());
             if (get32(bytes.data() + n) != crc32c(std::string_view(bytes.data(), n), crc32c(view(header)))) throw Corrupt("retirement checksum mismatch");
-            const auto id = bytes.substr(0, n); valid_id(id); retired.emplace(id, stamp);
+            const auto id = bytes.substr(0, n); valid_id(id); bucket(id).retired[metaspace::pg(id)].emplace(id, stamp);
             retirement_end += 20 + n;
         }
         if (::ftruncate(retirement_log.fd, retirement_end) < 0) io_error("recover retirement tail");
@@ -269,28 +358,15 @@ struct FileReplica::Impl {
         if (::renameat(directory, (id + ".meta").c_str(), directory, (id + ".trash").c_str()) < 0 && errno != ENOENT)
             io_error("move retired journal to trash");
         sync(directory);
-        for (auto& item : cache) if (id == item.id.data()) {
+        for (auto& item : bucket(id).cache) if (id == item.id.data()) {
             if (item.file.fd >= 0) ::close(item.file.fd);
             item.file.fd = -1; item.id[0] = 0; item.used = 0;
         }
     }
-    std::array<File, metaspace::pg_count> pg_directories;
-    std::map<std::uint32_t, std::map<std::string, Head, std::less<>>> journals, roots;
-    std::array<PGState, metaspace::pg_count> pg_states{};
-    struct Cached {
-        std::array<char, 129> id{};
-        File file;
-        Head head;
-        std::uint64_t disk_end = file_header_size;
-        std::array<char, 4> magic{};
-        Anchors anchors{};
-        struct stat stamp{};
-        std::uint64_t used = 0;
-    };
-    // Bounded FD/offset cache: no full payloads and no per-request cache allocations.
-    std::array<Cached, 128> cache{};
-    std::uint64_t cache_tick = 0;
     Cached& cached(const std::string& id) {
+        auto& owner = bucket(id);
+        auto& cache = owner.cache;
+        auto& cache_tick = owner.cache_tick;
         if (is_retired(id)) throw NotFound("metadata journal retired");
         struct stat st{};
         if (::fstatat(chunk_directory(id), (id + ".meta").c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0) {
@@ -323,9 +399,9 @@ struct FileReplica::Impl {
     void index(const std::string& id, const View& value, bool marked = false) {
         // Paxos has a different framing magic (FHP1). Unknown and empty files
         // are never promoted to ordinary repairable metadata by name alone.
-        if (value.data.starts_with("FHP1")) roots[metaspace::pg(id)][id] = {value.capacity, value.sealed, value.data.size()};
+        if (value.data.starts_with("FHP1")) bucket(id).roots[metaspace::pg(id)][id] = {value.capacity, value.sealed, value.data.size()};
         if (value.data.starts_with("FJM1") || (marked && value.data.empty()))
-            journals[metaspace::pg(id)][id] = {value.capacity, value.sealed, value.data.size()};
+            bucket(id).journals[metaspace::pg(id)][id] = {value.capacity, value.sealed, value.data.size()};
     }
 
     explicit Impl(const fs::path& path, bool layout) : directory(fs::absolute(path).lexically_normal()), directory_fd(-1), lock_fd(-1), pg_layout(layout) {
@@ -366,7 +442,7 @@ struct FileReplica::Impl {
                     for (const auto& alias : message.aliases()) state.moved.emplace(alias.from(), alias.to());
                 }
                 if (state.mode > 4 || (!state.endpoints.empty() && (state.endpoints.size() != 5 || std::set<std::string>(state.endpoints.begin(), state.endpoints.end()).size() != 5))) throw Corrupt("invalid persisted metadata route");
-                pg_states.at(pg - metaspace::pg_begin) = std::move(state);
+                pg_slot(pg).state = std::move(state);
                 continue;
             }
             if (pg_layout && name.starts_with("pg-") && fs::is_directory(entry.symlink_status())) {
@@ -382,14 +458,17 @@ struct FileReplica::Impl {
         sync(directory_fd.fd);
     }
     int pg_directory(std::uint32_t pg) {
-        auto& slot = pg_directories.at(pg - metaspace::pg_begin);
-        if (slot.fd >= 0) return slot.fd;
-        const auto name = "pg-" + std::to_string(pg);
-        if (::mkdirat(directory_fd.fd, name.c_str(), 0700) < 0 && errno != EEXIST) io_error("create metaspace PG directory");
-        File file(::openat(directory_fd.fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-        if (file.fd < 0) io_error("open metaspace PG directory");
-        sync(directory_fd.fd);
-        slot.fd = file.fd; file.fd = -1; return slot.fd;
+        auto& slot = pg_slot(pg);
+        std::call_once(slot.directory_once, [&] {
+            Mutation mutation(*this);
+            const auto name = "pg-" + std::to_string(pg);
+            if (::mkdirat(directory_fd.fd, name.c_str(), 0700) < 0 && errno != EEXIST) io_error("create metaspace PG directory");
+            File file(::openat(directory_fd.fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+            if (file.fd < 0) io_error("open metaspace PG directory");
+            sync(directory_fd.fd);
+            mutation.commit(); slot.directory.fd = file.fd; file.fd = -1;
+        });
+        return slot.directory.fd;
     }
     int chunk_directory(const std::string& id) { return pg_layout ? pg_directory(metaspace::pg(id)) : directory_fd.fd; }
     void mark_paxos(const std::string& id, int directory = -1) {
@@ -458,7 +537,7 @@ struct FileReplica::Impl {
                 mark_paxos(id);
             }
             index(id, recovered.view, journal_mark(file.fd));
-            if (paxos) roots[metaspace::pg(id)][id] = {recovered.view.capacity, recovered.view.sealed, recovered.view.data.size()};
+            if (paxos) bucket(id).roots[metaspace::pg(id)][id] = {recovered.view.capacity, recovered.view.sealed, recovered.view.data.size()};
             if (pg_layout && !pg) {
                 const auto target = chunk_directory(id);
                 struct stat info{};
@@ -470,7 +549,7 @@ struct FileReplica::Impl {
         }
     }
     void available() const {
-        if (failed) throw Unavailable("metadata persistence failed; restart before serving requests");
+        if (failed.load(std::memory_order_acquire)) throw Unavailable("metadata persistence failed; restart before serving requests");
     }
     int open(const std::string& id) {
         if (is_retired(id)) throw NotFound("metadata journal retired");
@@ -487,6 +566,13 @@ struct FileReplica::Impl {
     }
 };
 
+std::size_t FileReplica::metadata_bucket(std::string_view id) noexcept {
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char byte : id) hash = (hash ^ byte) * 1099511628211ULL;
+    // Independent mixing avoids coupling bucket low bits to PG modulo 200.
+    return hash_chunk_index(hash ^ 0x9e3779b97f4a7c15ULL) & (metadata_bucket_count - 1);
+}
+
 FileReplica::FileReplica(const fs::path& directory, bool pg_layout) : impl_(std::make_unique<Impl>(directory, pg_layout)) {}
 FileReplica::~FileReplica() = default;
 
@@ -495,7 +581,7 @@ void FileReplica::create_paxos(const std::string& id, std::uint64_t capacity) { 
 
 void FileReplica::create_impl(const std::string& id, std::uint64_t capacity, bool paxos) {
     valid_id(id); valid_capacity(capacity);
-    std::lock_guard lock(impl_->mutex); impl_->available();
+    Impl::ChunkGuard lock(*impl_, id); impl_->available();
     if (impl_->is_retired(id)) throw Conflict("retired journal cannot be recreated");
     try {
         File existing(impl_->open(id));
@@ -503,9 +589,9 @@ void FileReplica::create_impl(const std::string& id, std::uint64_t capacity, boo
         if (value.capacity != capacity) throw Conflict("metadata Chunk capacity differs");
         if (paxos) {
             if (journal_mark(existing.fd) || (!value.data.empty() && !value.data.starts_with("FHP1"))) throw Conflict("cannot register journal as Paxos root");
-            impl_->failed = true;
+            Impl::Mutation mutation(*impl_);
             if (::fsetxattr(existing.fd, "user.fha.paxos", "1", 1, 0) < 0) io_error("persist Paxos kind");
-            sync(existing.fd); impl_->mark_paxos(id); impl_->failed = false;
+            sync(existing.fd); impl_->mark_paxos(id); mutation.commit();
         }
         return;
     } catch (const NotFound&) {}
@@ -515,45 +601,45 @@ void FileReplica::create_impl(const std::string& id, std::uint64_t capacity, boo
     std::array<char, file_header_size> header{};
     std::memcpy(header.data(), file_magic.data(), file_magic.size());
     put64(header.data() + 8, capacity); put32(header.data() + 16, crc32c(std::string_view(header.data(), 16)));
-    impl_->failed = true;
+    Impl::Mutation mutation(*impl_);
     File file(::openat(directory, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (file.fd < 0) io_error("create metadata temporary file");
     if (paxos && ::fsetxattr(file.fd, "user.fha.paxos", "1", 1, 0) < 0) io_error("persist Paxos kind");
     write_all(file.fd, 0, view(header)); sync(file.fd);
     if (::renameat(directory, temporary.c_str(), directory, destination.c_str()) < 0) io_error("publish metadata Chunk");
     sync(directory);
-    if (paxos) { impl_->mark_paxos(id); impl_->roots[metaspace::pg(id)][id] = {capacity, false, 0}; }
-    impl_->failed = false;
+    if (paxos) { impl_->mark_paxos(id); impl_->bucket(id).roots[metaspace::pg(id)][id] = {capacity, false, 0}; }
+    mutation.commit();
 }
 
 View FileReplica::read(const std::string& id) {
-    valid_id(id); std::lock_guard lock(impl_->mutex); impl_->available();
+    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
     File file(impl_->open(id));
     return impl_->load(file.fd).view;
 }
 
 void FileReplica::create_journal(const std::string& id, std::uint64_t capacity) {
+    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
     create(id, capacity);
-    std::lock_guard lock(impl_->mutex); impl_->available();
     if (impl_->paxos_guard(id)) throw Conflict("Paxos root cannot be registered as a journal");
     File file(impl_->open(id)); const auto value = impl_->load(file.fd).view;
     if (!value.data.empty() && !value.data.starts_with("FJM1")) throw Conflict("cannot register Paxos or unknown history as a journal");
-    impl_->failed = true;
+    Impl::Mutation mutation(*impl_);
     if (!journal_mark(file.fd)) {
         if (::fsetxattr(file.fd, "user.fha.journal", "1", 1, 0) < 0) io_error("persist journal kind");
         sync(file.fd);
     }
     impl_->index(id, value, true);
-    impl_->failed = false;
+    mutation.commit();
 }
 
 Head FileReplica::head(const std::string& id) {
-    valid_id(id); std::lock_guard lock(impl_->mutex); impl_->available();
+    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
     return impl_->cached(id).head;
 }
 
 RangeView FileReplica::read_range(const std::string& id, std::uint64_t offset, std::uint64_t length) {
-    valid_id(id); std::lock_guard lock(impl_->mutex); impl_->available();
+    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
     auto& cached = impl_->cached(id);
     if (offset > max_chunk_bytes) throw std::invalid_argument("metadata range offset too large");
     const auto count = offset < cached.head.length ? std::min(length, cached.head.length - offset) : 0;
@@ -594,7 +680,7 @@ void FileReplica::write(const std::string& id, std::uint64_t offset, std::string
     if (offset > max_chunk_bytes || data.size() > max_chunk_bytes || (!seal && data.empty())) {
         throw std::invalid_argument("invalid metadata write offset or length");
     }
-    std::lock_guard lock(impl_->mutex); impl_->available();
+    Impl::ChunkGuard lock(*impl_, id); impl_->available();
     auto& cached = impl_->cached(id);
     const auto state = cached.head;
     if (offset < state.length || state.sealed) {
@@ -614,7 +700,7 @@ void FileReplica::write(const std::string& id, std::uint64_t offset, std::string
     std::array<char, frame_trailer_size> trailer{};
     put32(trailer.data(), crc32c(data, crc32c(std::string_view(header.data(), 28))));
     std::memcpy(trailer.data() + 4, "DONE", 4);
-    impl_->failed = true;
+    Impl::Mutation mutation(*impl_);
     write_all(cached.file.fd, cached.disk_end, view(header));
     write_all(cached.file.fd, cached.disk_end + header.size(), data);
     write_all(cached.file.fd, cached.disk_end + header.size() + data.size(), view(trailer));
@@ -628,29 +714,38 @@ void FileReplica::write(const std::string& id, std::uint64_t offset, std::string
     if (::fstat(cached.file.fd, &cached.stamp) < 0) io_error("stat durable metadata append");
     const auto magic = std::string_view(cached.magic.data(), cached.magic.size());
     if (magic == "FJM1" || (offset == 0 && data.empty() && journal_mark(cached.file.fd)))
-        impl_->journals[metaspace::pg(id)][id] = cached.head;
-    if (magic == "FHP1") impl_->roots[metaspace::pg(id)][id] = cached.head;
-    impl_->failed = false;
+        impl_->bucket(id).journals[metaspace::pg(id)][id] = cached.head;
+    if (magic == "FHP1") impl_->bucket(id).roots[metaspace::pg(id)][id] = cached.head;
+    mutation.commit();
 }
 
 std::vector<std::pair<std::string, Head>> FileReplica::journals(std::uint32_t pg, const std::string& after, unsigned limit) {
     if (!metaspace::contains(pg) || !limit || limit > 1024) throw std::invalid_argument("invalid journal inventory page");
-    std::lock_guard lock(impl_->mutex); impl_->available();
-    std::vector<std::pair<std::string, Head>> result;
-    const auto found = impl_->journals.find(pg);
-    if (found == impl_->journals.end()) return result;
-    for (auto it = found->second.upper_bound(after); it != found->second.end() && result.size() < limit; ++it)
-        if (impl_->journal_present(it->first)) result.push_back(*it);
-    return result;
+    Impl::PGRead gate(impl_->pg_slot(pg)); impl_->available();
+    std::map<std::string, Head> merged;
+    for (auto& bucket : impl_->buckets) {
+        std::lock_guard lock(bucket.mutex);
+        const auto found = bucket.journals.find(pg);
+        if (found == bucket.journals.end()) continue;
+        for (auto it = found->second.upper_bound(after); it != found->second.end(); ++it) {
+            if (merged.size() == limit && it->first >= merged.rbegin()->first) break;
+            if (impl_->journal_present(it->first)) merged.insert(*it);
+            if (merged.size() > limit) merged.erase(std::prev(merged.end()));
+        }
+    }
+    impl_->available();
+    return {merged.begin(), merged.end()};
 }
 
 View FileReplica::journal_snapshot(const std::string& id) {
+    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
     auto value = read(id);
     if (!value.sealed || (!value.data.starts_with("FJM1") && (!value.data.empty() || !journal_head(id)))) throw Conflict("repair source must be a sealed FHA journal, never a Paxos root");
     return value;
 }
 
 std::uint64_t FileReplica::seal_journal(const std::string& id) {
+    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
     // Conditional append fences a concurrent writer. Retry from inventory on
     // conflict; never guess a length and never close an untyped/Paxos Chunk.
     const auto value = journal_head(id);
@@ -660,9 +755,9 @@ std::uint64_t FileReplica::seal_journal(const std::string& id) {
 }
 
 std::optional<Head> FileReplica::journal_head(const std::string& id) {
-    valid_id(id); std::lock_guard lock(impl_->mutex); impl_->available();
-    const auto pg = impl_->journals.find(metaspace::pg(id));
-    if (pg == impl_->journals.end()) return std::nullopt;
+    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
+    const auto pg = impl_->bucket(id).journals.find(metaspace::pg(id));
+    if (pg == impl_->bucket(id).journals.end()) return std::nullopt;
     const auto item = pg->second.find(id);
     if (item == pg->second.end() || !impl_->journal_present(id)) return std::nullopt;
     return item->second;
@@ -677,7 +772,7 @@ void FileReplica::install_terminal(const std::string& id, std::uint64_t capacity
 void FileReplica::install_closed(const std::string& id, std::uint64_t capacity, std::string_view bytes, bool terminal) {
     valid_id(id); valid_capacity(capacity);
     if ((terminal ? !bytes.starts_with("FHP1") : (!bytes.empty() && !bytes.starts_with("FJM1"))) || bytes.size() > capacity) throw Conflict("repair payload is not an FHA journal");
-    std::lock_guard lock(impl_->mutex); impl_->available();
+    Impl::ChunkGuard lock(*impl_, id); impl_->available();
     if (impl_->is_retired(id)) throw Conflict("retired journal cannot be repaired");
     if (!terminal && impl_->paxos_guard(id)) throw Conflict("journal repair cannot replace a Paxos root");
     try {
@@ -690,11 +785,11 @@ void FileReplica::install_closed(const std::string& id, std::uint64_t capacity, 
             !bytes.starts_with(existing.data)) throw Conflict("journal repair would replace open, Paxos, longer or divergent history");
         if (existing.data == bytes && existing.sealed) {
             if (terminal) {
-                impl_->failed = true;
+                Impl::Mutation mutation(*impl_);
                 if (::fsetxattr(old.fd, "user.fha.paxos", "1", 1, 0) < 0) io_error("restore terminal Root kind");
                 sync(old.fd); impl_->mark_paxos(id);
-                impl_->roots[metaspace::pg(id)][id] = {capacity, true, bytes.size()};
-                impl_->failed = false;
+                impl_->bucket(id).roots[metaspace::pg(id)][id] = {capacity, true, bytes.size()};
+                mutation.commit();
             }
             return;
         }
@@ -703,6 +798,7 @@ void FileReplica::install_closed(const std::string& id, std::uint64_t capacity, 
     const auto temporary = id + ".creating", destination = id + ".meta";
     // Reuse the crash-recoverable create staging suffix. Publication is atomic;
     // no partially installed logical stream is ever visible to FHA readers.
+    Impl::Mutation mutation(*impl_);
     if (::unlinkat(directory, temporary.c_str(), 0) < 0 && errno != ENOENT) io_error("remove interrupted journal repair");
     File file(::openat(directory, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (file.fd < 0) io_error("create journal repair");
@@ -715,24 +811,25 @@ void FileReplica::install_closed(const std::string& id, std::uint64_t capacity, 
     put32(record.data() + 28, crc32c(std::string_view(record.data(), 28)));
     std::array<char, frame_trailer_size> trailer{};
     put32(trailer.data(), crc32c(bytes, crc32c(std::string_view(record.data(), 28)))); std::memcpy(trailer.data() + 4, "DONE", 4);
-    impl_->failed = true;
     write_all(file.fd, 0, view(header)); write_all(file.fd, header.size(), view(record));
     write_all(file.fd, header.size() + record.size(), bytes);
     write_all(file.fd, header.size() + record.size() + bytes.size(), view(trailer)); sync(file.fd);
     if (::renameat(directory, temporary.c_str(), directory, destination.c_str()) < 0) io_error("publish repaired journal");
     sync(directory);
-    (terminal ? impl_->roots : impl_->journals)[metaspace::pg(id)][id] = {capacity, true, bytes.size()};
+    (terminal ? impl_->bucket(id).roots : impl_->bucket(id).journals)[metaspace::pg(id)][id] = {capacity, true, bytes.size()};
     if (terminal) impl_->mark_paxos(id);
-    impl_->failed = false;
+    mutation.commit();
 }
 PGState FileReplica::pg_state(std::uint32_t pg) {
     if (!metaspace::contains(pg)) throw std::invalid_argument("invalid metadata PG");
-    std::lock_guard lock(impl_->mutex); impl_->available(); return impl_->pg_states.at(pg - metaspace::pg_begin);
+    Impl::PGRead gate(impl_->pg_slot(pg)); impl_->available(); return impl_->pg_slot(pg).state;
 }
 void FileReplica::fence_pg(std::uint32_t pg, std::uint64_t expected, std::uint64_t token, unsigned mode, const std::vector<std::string>& endpoints, const std::map<std::string, std::string>& moved) {
     if (!metaspace::contains(pg) || !token || mode > 4) throw std::invalid_argument("invalid metadata PG fence");
-    std::lock_guard lock(impl_->mutex); impl_->available();
-    auto& old = impl_->pg_states.at(pg - metaspace::pg_begin);
+    auto& slot = impl_->pg_slot(pg);
+    if (Impl::PGRead::holds(&slot)) throw Conflict("cannot upgrade an in-flight Chunk operation to a PG fence");
+    Impl::PGWrite gate(slot); impl_->available();
+    auto& old = slot.state;
     if (!endpoints.empty() && (endpoints.size() != 5 || std::set<std::string>(endpoints.begin(), endpoints.end()).size() != 5)) throw std::invalid_argument("invalid metadata destination route");
     if (old.token == token && !endpoints.empty() && (old.endpoints != endpoints || old.moved != moved)) throw Conflict("PG recovery route changed for same token");
     if (old.token == token && old.mode == mode) return;
@@ -751,50 +848,58 @@ void FileReplica::fence_pg(std::uint32_t pg, std::uint64_t expected, std::uint64
     if (payload.size() > 1024 * 1024 - 16) throw Conflict("metadata route history exceeds fence capacity");
     std::string bytes(16, '\0'); std::memcpy(bytes.data(), "FMETAPG2", 8);
     put32(bytes.data() + 8, payload.size()); put32(bytes.data() + 12, crc32c(payload)); bytes += payload;
-    impl_->failed = true;
+    Impl::Mutation mutation(*impl_);
     File f(::openat(impl_->directory_fd.fd, tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (f.fd < 0) io_error("write metadata fence");
     write_all(f.fd, 0, bytes); sync(f.fd);
     if (::renameat(impl_->directory_fd.fd, tmp.c_str(), impl_->directory_fd.fd, name.c_str()) < 0) io_error("publish metadata fence");
-    sync(impl_->directory_fd.fd); old = next; impl_->failed = false;
+    sync(impl_->directory_fd.fd); old = next; mutation.commit();
 }
 void FileReplica::access(const std::string& id, std::uint64_t epoch, bool mutation, const std::function<void()>& operation, bool allocation) {
-    valid_id(id); std::lock_guard lock(impl_->mutex); impl_->available();
-    const auto& state = impl_->pg_states.at(metaspace::pg(id) - metaspace::pg_begin);
+    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
+    const auto& state = impl_->pg_slot(metaspace::pg(id)).state;
     if (state.epoch != epoch || state.mode == 3 || (mutation && state.mode != 0 && state.mode != 4)) throw Conflict("metadata PG route is stale or fenced");
     if (allocation && state.mode == 4 && !impl_->journal_present(id)) throw Conflict("metadata PG is draining new allocations");
     operation();
 }
 void FileReplica::recovery_access(const std::string& id, std::uint64_t token, const std::function<void()>& operation) {
-    valid_id(id); std::lock_guard lock(impl_->mutex); impl_->available();
-    const auto& state = impl_->pg_states.at(metaspace::pg(id) - metaspace::pg_begin);
+    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
+    const auto& state = impl_->pg_slot(metaspace::pg(id)).state;
     if (!token || state.token != token || (state.mode != 1 && state.mode != 2)) throw Conflict("metadata repair fence changed");
     operation();
 }
 std::vector<InventoryEntry> FileReplica::inventory(std::uint32_t pg, const std::string& after, unsigned limit) {
     if (!metaspace::contains(pg) || !limit || limit > 1024) throw std::invalid_argument("invalid metadata inventory");
-    std::lock_guard lock(impl_->mutex); impl_->available();
+    Impl::PGRead gate(impl_->pg_slot(pg)); impl_->available();
     std::map<std::string, InventoryEntry> merged;
-    for (const auto* index : {&impl_->journals, &impl_->roots}) {
-        auto found = index->find(pg); if (found == index->end()) continue;
+    for (auto& bucket : impl_->buckets) {
+        std::lock_guard lock(bucket.mutex);
+        for (const auto* index : {&bucket.journals, &bucket.roots}) {
+            auto found = index->find(pg); if (found == index->end()) continue;
+            for (auto it = found->second.upper_bound(after); it != found->second.end(); ++it) {
+                if (merged.size() == limit && it->first >= merged.rbegin()->first) break;
+                if (impl_->journal_present(it->first)) merged.emplace(it->first, InventoryEntry{it->first, it->second.capacity, it->second.length, it->second.sealed, index == &bucket.roots});
+                if (merged.size() > limit) merged.erase(std::prev(merged.end()));
+            }
+        }
+        const auto found = bucket.retired.find(pg);
+        if (found == bucket.retired.end()) continue;
         for (auto it = found->second.upper_bound(after); it != found->second.end(); ++it) {
-            if (impl_->journal_present(it->first)) merged.emplace(it->first, InventoryEntry{it->first, it->second.capacity, it->second.length, it->second.sealed, index == &impl_->roots});
+            if (merged.size() == limit && it->first >= merged.rbegin()->first) break;
+            merged[it->first] = {it->first, 0, 0, true, false, true};
             if (merged.size() > limit) merged.erase(std::prev(merged.end()));
         }
     }
-    for (auto it = impl_->retired.upper_bound(after); it != impl_->retired.end(); ++it) {
-        if (metaspace::pg(it->first) != pg) continue;
-        merged[it->first] = {it->first, 0, 0, true, false, true};
-        if (merged.size() > limit) merged.erase(std::prev(merged.end()));
-    }
-    std::vector<InventoryEntry> result; for (auto& [id, value] : merged) { (void)id; result.push_back(std::move(value)); } return result;
+    impl_->available();
+    std::vector<InventoryEntry> result; result.reserve(merged.size());
+    for (auto& [id, value] : merged) { (void)id; result.push_back(std::move(value)); } return result;
 }
 
 bool FileReplica::journal_retired(const std::string& id) {
-    valid_id(id); std::lock_guard lock(impl_->mutex); impl_->available(); return impl_->is_retired(id);
+    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available(); return impl_->is_retired(id);
 }
 void FileReplica::retire_journal(const std::string& id) {
-    valid_id(id); std::lock_guard lock(impl_->mutex); impl_->available();
+    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
     if (impl_->is_retired(id)) return;
     if (impl_->paxos_guard(id)) throw Conflict("Paxos history cannot be garbage collected");
     try {
@@ -808,27 +913,50 @@ void FileReplica::retire_journal(const std::string& id) {
     const auto stamp = std::max<std::uint64_t>(1, std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     std::array<char, 16> header{}; std::memcpy(header.data(), "FGC1", 4); put32(header.data() + 4, id.size()); put64(header.data() + 8, stamp);
     std::array<char, 4> crc{}; put32(crc.data(), crc32c(id, crc32c(view(header))));
-    impl_->failed = true;
-    write_all(impl_->retirement_log.fd, impl_->retirement_end, view(header));
-    write_all(impl_->retirement_log.fd, impl_->retirement_end + header.size(), id);
-    write_all(impl_->retirement_log.fd, impl_->retirement_end + header.size() + id.size(), view(crc));
-    sync(impl_->retirement_log.fd); impl_->retirement_end += 20 + id.size();
-    impl_->retired.emplace(id, stamp); impl_->trash(id);
-    impl_->journals[metaspace::pg(id)].erase(id); impl_->failed = false;
+    Impl::Mutation mutation(*impl_);
+    {
+        std::lock_guard ledger(impl_->retirement_mutex); impl_->available();
+        Impl::Mutation ledger_mutation(*impl_);
+        write_all(impl_->retirement_log.fd, impl_->retirement_end, view(header));
+        write_all(impl_->retirement_log.fd, impl_->retirement_end + header.size(), id);
+        write_all(impl_->retirement_log.fd, impl_->retirement_end + header.size() + id.size(), view(crc));
+        sync(impl_->retirement_log.fd); impl_->retirement_end += 20 + id.size();
+        ledger_mutation.commit();
+    }
+    impl_->bucket(id).retired[metaspace::pg(id)].emplace(id, stamp); impl_->trash(id);
+    impl_->bucket(id).journals[metaspace::pg(id)].erase(id); mutation.commit();
 }
 unsigned FileReplica::collect_trash(std::uint64_t now, unsigned budget, const std::function<bool(std::uint64_t)>& admit) {
     if (!budget || budget > 1024) throw std::invalid_argument("invalid trash batch");
-    unsigned removed = 0;
-    // Admission happens outside the metadata mutex, keeping foreground IO live.
-    for (unsigned work = 0; work < budget; ++work) {
-        std::string id; std::uint64_t size = 0;
+    std::lock_guard collector(impl_->collector_mutex);
+    unsigned removed = 0, work = 0, visited = 0;
+    // Bounded cursor over buckets and PGs. No foreground lock is held while
+    // waiting for background traffic admission; empty buckets consume no budget.
+    while (work < budget && visited < metadata_bucket_count) {
+        auto& bucket = impl_->buckets[impl_->trash_bucket];
+        std::string id; std::uint64_t stamp = 0, size = 0;
         {
-            std::lock_guard lock(impl_->mutex); impl_->available();
-            auto it = impl_->retired.upper_bound(impl_->trash_cursor);
-            if (it == impl_->retired.end()) { impl_->trash_cursor.clear(); break; }
-            impl_->trash_cursor = it->first;
-            if (now < it->second || now - it->second < 24 * 3600) continue;
-            id = it->first; struct stat st{};
+            std::lock_guard lock(bucket.mutex); impl_->available();
+            auto pg = bucket.retired.lower_bound(bucket.trash_pg);
+            while (pg != bucket.retired.end()) {
+                auto it = pg->first == bucket.trash_pg ? pg->second.upper_bound(bucket.trash_cursor) : pg->second.begin();
+                if (it != pg->second.end()) {
+                    bucket.trash_pg = pg->first; bucket.trash_cursor = it->first;
+                    id = it->first; stamp = it->second; break;
+                }
+                ++pg;
+            }
+            if (id.empty()) {
+                bucket.trash_pg = metaspace::pg_begin; bucket.trash_cursor.clear();
+                impl_->trash_bucket = (impl_->trash_bucket + 1) % metadata_bucket_count; ++visited;
+                continue;
+            }
+            ++work;
+        }
+        if (now < stamp || now - stamp < 24 * 3600) continue;
+        {
+            Impl::ChunkGuard lock(*impl_, id); impl_->available();
+            struct stat st{};
             if (::fstatat(impl_->chunk_directory(id), (id + ".trash").c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0) {
                 if (errno == ENOENT) continue;
                 io_error("stat retired journal");
@@ -836,11 +964,16 @@ unsigned FileReplica::collect_trash(std::uint64_t now, unsigned budget, const st
             if (!S_ISREG(st.st_mode) || st.st_nlink != 1) throw Corrupt("invalid metadata trash file");
             size = st.st_size;
         }
-        if (admit && !admit(size)) break;
-        std::lock_guard lock(impl_->mutex); impl_->available();
+        if (admit && !admit(size)) {
+            // Retry this entry on the next sweep, rather than losing admission.
+            std::lock_guard lock(bucket.mutex);
+            bucket.trash_cursor.clear(); break;
+        }
+        Impl::ChunkGuard lock(*impl_, id); impl_->available();
         const auto directory = impl_->chunk_directory(id);
+        Impl::Mutation mutation(*impl_);
         if (::unlinkat(directory, (id + ".trash").c_str(), 0) < 0 && errno != ENOENT) io_error("delete metadata trash");
-        sync(directory); ++removed;
+        sync(directory); mutation.commit(); ++removed;
     }
     return removed;
 }

@@ -2,6 +2,8 @@
 
 FMeta 的每组业务 Shard 同时提供 Blob/Chunk 目录和用户 KV，复用 `Shard → KV → FHA → LOG/FSM`。用户 KV 与内部 Blob 元数据使用独立 key 前缀，同名不互相覆盖；例如用户写 `fmaster/layout` 只会写入用户命名空间。通用 FHA 控制接口禁止修改这些保留前缀。
 
+每个 Shard 的 KvFsm 内部再按完整 key 哈希划分 64 个有序 map，由同一固定 owner 线程维护；这是本地数据结构分桶，不改变 Pool 到 Shard 的路由。跨桶 WriteBatch 仍原子提交，Scan 保持全局字节序，原有 Checkpoint 格式兼容。实现与取舍见 [FSM 分桶说明](fha-performance.md#fsm-按-key-分桶)。
+
 ## 创建 Space、Pool 并启动 Shard
 
 新集群在 FMaster 的拓扑配置中使用以下 MetadataLayout，不提前列出 Shard：

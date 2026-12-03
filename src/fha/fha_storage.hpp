@@ -99,6 +99,9 @@ public:
 
 class FileReplica final : public Replica {
 public:
+    // In-memory striping only; independent of persisted PG placement.
+    static constexpr std::size_t metadata_bucket_count = 64;
+    static std::size_t metadata_bucket(std::string_view id) noexcept;
     // pg_layout is used by FServer; flat mode remains for local replicas/tools.
     explicit FileReplica(const std::filesystem::path& directory, bool pg_layout = false);
     ~FileReplica() override;
@@ -125,6 +128,8 @@ public:
     void install_journal(const std::string& id, std::uint64_t capacity, std::string_view bytes);
     PGState pg_state(std::uint32_t pg);
     void fence_pg(std::uint32_t pg, std::uint64_t expected, std::uint64_t token, unsigned mode, const std::vector<std::string>& endpoints = {}, const std::map<std::string, std::string>& moved = {});
+    // Callbacks may re-enter operations for this Chunk and inspect its PG.
+    // They must not access another Chunk or upgrade to fence_pg().
     void access(const std::string& id, std::uint64_t epoch, bool mutation, const std::function<void()>& operation, bool allocation = false);
     void recovery_access(const std::string& id, std::uint64_t token, const std::function<void()>& operation);
     std::vector<InventoryEntry> inventory(std::uint32_t pg, const std::string& after, unsigned limit);
