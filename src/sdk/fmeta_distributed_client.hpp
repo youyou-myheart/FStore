@@ -33,6 +33,7 @@ public:
     data::ListBlobChunksResponse list_blob_chunks(std::uint64_t seq_id, std::uint32_t limit = 100,
         std::optional<std::uint64_t> after_cursor = std::nullopt, bool allow_stale = false) const;
     data::LocateChunkResponse locate_chunk(std::string_view chunk_id) const;
+    data::FinalizeChunkResponse finalize_chunk(std::string_view chunk_id, std::uint64_t length, bool freeze_pending) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

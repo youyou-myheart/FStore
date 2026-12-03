@@ -1,3 +1,5 @@
+#include "fha/fha_storage.hpp"
+#include "common/metaspace.hpp"
 #include "fserver/fserver_heartbeat.hpp"
 #include "fserver/chunk_store.hpp"
 
@@ -88,8 +90,8 @@ void probe_disk(const wire::Disk& disk, wire::DiskReport& report) {
 }
 }
 
-FServerStatusService::FServerStatusService(const std::string& server_id, const std::string& endpoint, ChunkStore* store)
-    : store_(store), server_id_(server_id), endpoint_(advertised_endpoint(endpoint)) {
+FServerStatusService::FServerStatusService(const std::string& server_id, const std::string& endpoint, ChunkStore* store, fha::FileReplica* metadata)
+    : store_(store), metadata_(metadata), server_id_(server_id), endpoint_(advertised_endpoint(endpoint)) {
     validate_id(server_id_);
 }
 
@@ -112,7 +114,12 @@ void FServerStatusService::Heartbeat(google::protobuf::RpcController*,
         }
         validate_disks(request->server());
         if (store_) {
-            for (const auto& pg : request->retired_pgs()) store_->inventory().fence(pg.pg_id(), pg.epoch(), pg.epoch(), PGMode::Retired);
+            for (const auto& pg : request->retired_pgs()) {
+                if (metaspace::contains(pg.pg_id()) && metadata_) {
+                    const auto state = metadata_->pg_state(pg.pg_id());
+                    if (state.token <= pg.epoch()) metadata_->fence_pg(pg.pg_id(), state.epoch, pg.epoch(), 3);
+                } else store_->inventory().fence(pg.pg_id(), pg.epoch(), pg.epoch(), PGMode::Retired);
+            }
         }
         wire::HeartbeatReport report;
         if (store_) { report.set_chunk_count(store_->inventory().chunk_count()); report.set_pg_recovery_capable(true); }

@@ -47,8 +47,8 @@ std::string_view take_bytes(std::string_view& input, std::size_t length) {
     input.remove_prefix(length);
     return bytes;
 }
-std::string_view checked_payload(std::string_view bytes, std::string_view magic, std::size_t minimum) {
-    if (bytes.size() < minimum || bytes.size() > max_payload || !bytes.starts_with(magic)) {
+std::string_view checked_payload(std::string_view bytes, std::string_view magic, std::size_t minimum, std::size_t limit = max_payload) {
+    if (bytes.size() < minimum || bytes.size() > limit || !bytes.starts_with(magic)) {
         throw Corrupt("invalid FSM record framing or version");
     }
     auto trailer = bytes.substr(bytes.size() - 4);
@@ -117,10 +117,7 @@ DecodedCommand decode_command(std::string_view command) {
     if (!bytes.empty()) throw Corrupt("trailing bytes in FSM Set command");
     return decoded;
 }
-void reserve_more(std::string& bytes, std::size_t count) {
-    if (count > max_payload - bytes.size()) throw std::invalid_argument("FSM snapshot exceeds metadata Chunk capacity");
-    bytes.reserve(bytes.size() + count);
-}
+
 }
 
 std::string encode_set(std::string_view key, std::string_view value) {
@@ -264,23 +261,30 @@ void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
 }
 
 std::string KvFsm::snapshot() const {
-    check_owner();
-    std::string result(snapshot_magic);
-    reserve_more(result, 8 + 8 + 4 + last_command_.size() + 4);
-    put64(result, last_applied_);
-    put64(result, values_.size());
-    put32(result, static_cast<std::uint32_t>(last_command_.size()));
-    result.append(last_command_);
-    for (const auto& [key, value] : values_) {
-        // Leave room for the checksum while enforcing the total size bound.
-        reserve_more(result, 8 + key.size() + value.size() + 4);
-        put32(result, static_cast<std::uint32_t>(key.size()));
-        put32(result, static_cast<std::uint32_t>(value.size()));
-        result.append(key);
-        result.append(value);
-    }
-    put32(result, crc32(result));
+    std::string result;
+    snapshot_to([&](std::string_view part) { result.append(part); });
     return result;
+}
+
+void KvFsm::snapshot_to(const SnapshotSink& sink) const {
+    check_owner();
+    std::uint32_t checksum = ~0U;
+    const auto emit = [&](std::string_view bytes) {
+        while (!bytes.empty()) {
+            const auto part = bytes.substr(0, 64 * 1024);
+            for (const unsigned char byte : part) {
+                checksum ^= byte;
+                for (int bit = 0; bit != 8; ++bit) checksum = (checksum >> 1) ^ (0xedb88320U & (0U - (checksum & 1U)));
+            }
+            sink(part); bytes.remove_prefix(part.size());
+        }
+    };
+    std::string header(snapshot_magic); put64(header, last_applied_); put64(header, values_.size());
+    put32(header, last_command_.size()); emit(header); emit(last_command_);
+    for (const auto& [key, value] : values_) {
+        std::string sizes; put32(sizes, key.size()); put32(sizes, value.size()); emit(sizes); emit(key); emit(value);
+    }
+    std::string trailer; put32(trailer, ~checksum); sink(trailer);
 }
 
 void KvFsm::restore(std::uint64_t lsn, std::string_view snapshot_bytes) {
@@ -291,7 +295,7 @@ void KvFsm::restore(std::uint64_t lsn, std::string_view snapshot_bytes) {
         last_applied_ = 0;
         return;
     }
-    auto input = checked_payload(snapshot_bytes, snapshot_magic, 28);
+    auto input = checked_payload(snapshot_bytes, snapshot_magic, 28, SIZE_MAX);
     const auto embedded_lsn = take64(input), count = take64(input);
     if (embedded_lsn != lsn) throw Corrupt("FSM checkpoint LSN mismatch");
     const auto command_length = take32(input);

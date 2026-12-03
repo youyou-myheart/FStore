@@ -2,6 +2,7 @@
 #include "common/config/fconfig_delta.hpp"
 #include "support/unit.hpp"
 #include <functional>
+#include <future>
 #include <thread>
 #include <unistd.h>
 
@@ -52,6 +53,7 @@ void resources_and_validation() {
     invalid([](auto& value) { value.mutable_fmetas(0)->set_id(".."); });
     invalid([](auto& value) { value.set_cluster_id("different"); });
     invalid([](auto& value) { value.mutable_metadata()->set_capacity(2097152); });
+    invalid([](auto& value) { value.mutable_metadata()->set_checkpoint_interval_ms(1); });
     invalid([](auto& value) { value.mutable_metadata()->mutable_shards(0)->set_root_chunk_id("different-root"); });
     invalid([](auto& value) { value.mutable_scheduling()->set_replicas(0); });
     invalid([](auto& value) { value.mutable_scheduling()->set_operator_timeout_ms(999); });
@@ -175,8 +177,39 @@ void delta_order_retry_and_restart() {
     check(status.ready() && cfg::acknowledged(third, status) && status.full_pushes() == 1, "full fallback failed after restart");
 }
 
+void concurrent_worker_reassignment() {
+    Directory directory; master::Store source(directory.path / "source");
+    wire::ApplyConfigRequest seed; *seed.mutable_topology() = topology(); source.apply_config(seed);
+    const auto initial = request(source);
+    std::vector<std::future<void>> nodes;
+    // Repeatedly construct and retire the real owner threads while other
+    // runtimes do the same. This exercises startup state and route lifetimes
+    // used by Pool provisioning and scheduler reassignment.
+    for (unsigned node = 0; node < 4; ++node) nodes.push_back(std::async(std::launch::async, [&, node] {
+        meta::Runtime runtime(directory.path / ("meta-" + std::to_string(node)), "m0", "test-cluster", "127.0.0.1:19100");
+        auto push = initial;
+        for (unsigned turn = 0; turn < 24; ++turn) {
+            const bool assigned = turn % 2 == 0;
+            push.mutable_snapshot()->set_revision(turn + 1);
+            auto* topology = push.mutable_snapshot()->mutable_topology();
+            topology->set_revision(turn + 2);
+            for (auto& shard : *topology->mutable_metadata()->mutable_shards()) {
+                shard.clear_fmeta_ids();
+                if (assigned) shard.add_fmeta_ids("m0");
+                shard.add_fmeta_ids("m1");
+            }
+            *push.mutable_observations()->mutable_topology() = *topology;
+            meta::wire::MetaStatus status; runtime.push(push, status);
+            check(status.ready() == assigned && status.local_shards_size() == (assigned ? 2 : 0), "reassignment exposed incomplete worker startup");
+            if (assigned) { meta::Runtime::Call call(runtime); }
+        }
+    }));
+    for (auto& node : nodes) node.get();
+}
+
 }
 int main() { return unit::run({{"topology resources and invariants", resources_and_validation},
     {"scheduler configuration CAS and restart", scheduling_configuration_cas_and_restart},
     {"push identity/version, expiry, revocation and restart", push_version_identity_and_restart},
-    {"delta order, lost ACK, freshness and restart fallback", delta_order_retry_and_restart}}); }
+    {"delta order, lost ACK, freshness and restart fallback", delta_order_retry_and_restart},
+    {"concurrent worker startup and reassignment", concurrent_worker_reassignment}}); }

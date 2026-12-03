@@ -116,6 +116,10 @@ public:
                         std::uint32_t wait_timeout_ms) const;
     AppendResult append(std::string_view id, std::uint64_t offset, const butil::IOBuf& data,
                         std::uint32_t wait_timeout_ms) const;
+    // BlobWriter uses this form: any failed RPC requires a fresh Chunk.
+    AppendResult append_once(std::string_view id, std::uint64_t offset, const butil::IOBuf& data,
+                             std::uint32_t wait_timeout_ms) const;
+    // An exact-length Freeze succeeds when a strict majority acknowledges it.
     std::uint64_t freeze_chunk(std::string_view id, std::uint64_t expected_length) const;
     // All replicas must sync successfully and report the same durable length.
     std::uint64_t sync_chunk(std::string_view id, std::optional<std::uint64_t> expected_length = std::nullopt) const;
@@ -131,7 +135,9 @@ private:
         std::unique_ptr<ChunkClient> client;
     };
     std::vector<Node> nodes_;
-    template<class Operation> auto commit(const Operation& operation) const;
+    AppendResult append_impl(std::string_view id, std::uint64_t offset, const butil::IOBuf& data,
+                             std::uint32_t wait_timeout_ms, bool verify_existing) const;
+    template<class Operation> auto commit(const Operation& operation, std::size_t required = 0) const;
 };
 
 } // namespace chunkstore

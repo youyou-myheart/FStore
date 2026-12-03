@@ -49,6 +49,11 @@ def verify(root):
         return json.loads(r.stdout)
 
     def master(*args):
+        nonlocal active
+        # FMeta health observations belong to the current topology leader;
+        # a follower's replicated topology does not make its old probes fresh.
+        if not primary(addresses[5+active], 0) and primary(addresses[6-active], 0):
+            active = 1 - active
         return call('fmaster_cli', addresses[5+active], *args)
 
     def state():
@@ -60,6 +65,11 @@ def verify(root):
             result = fn()
             if result: return result
             time.sleep(.08)
+        observed['masters'] = []
+        for i in range(2):
+            if masters[i].process is not None and masters[i].process.poll() is None:
+                r = raw('fha_cli', addresses[5+i], 'status', 0)
+                observed['masters'].append((i, r.stdout.decode(), r.stderr.decode()))
         raise AssertionError((why, observed))
 
     def primary(address, shard):
@@ -111,9 +121,12 @@ def verify(root):
         pending = state()['topology']['metadata']['shards']
         assert all(s['provisioning'] for s in pending), 'missing fifth voter incorrectly authorized elections'
         servers[4].start()
+        # Change topology leadership while automatic Pool provisioning is still
+        # converging. All subsequent observations must follow the new leader.
+        call('fha_cli', addresses[6], 'campaign', 0)
         ready = eventually(lambda: serving(4), 'automatic root provisioning, assignment and election')
         with (root / 'sdk.err').open('w') as error:
-            sdk = subprocess.Popen([BUILD / 'named_space_sdk_test', addresses[5]], stdin=subprocess.PIPE,
+            sdk = subprocess.Popen([BUILD / 'named_space_sdk_test', addresses[5+active]], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=error, text=True, bufsize=1)
         sdk_reply('READY')
         old_identity = {s['id']: (s['root_chunk_id'], s['fmeta_ids']) for s in ready['topology']['metadata']['shards']}
@@ -127,8 +140,8 @@ def verify(root):
             for r in m['shards']:
                 if r['shard_id'] in old_slots and r['leader']: assert r['slot'] == old_slots[r['shard_id']], 'new Space restarted an existing leader'
         sdk_phase('verify')
-        call('fkv_cli', addresses[5], 'other', 'put', 'sdk/0', 'other-space', 'other-write')
-        assert raw('fkv_cli', addresses[5], 'other', 'get', 'sdk/0').stdout == b'other-space'
+        call('fkv_cli', addresses[5+active], 'other', 'put', 'sdk/0', 'other-space', 'other-write')
+        assert raw('fkv_cli', addresses[5+active], 'other', 'get', 'sdk/0').stdout == b'other-space'
         # Kill an actual leader, then use the same SDK object and pooled channels.
         victim = next(m['node_id'] for m in added['fmetas'] if any(r['leader'] and r['shard_id'] in space['shard_ids'] for r in m['shards']))
         index = int(victim[1:]); metas[index].stop(kill=True)
@@ -141,12 +154,12 @@ def verify(root):
         # Durable creation survives master failure while root provisioning waits.
         servers[4].stop(kill=True)
         third = master('pool-create', 'pending', 'data', '--shards=1')['pool']
-        masters[0].stop(kill=True); active = 1
-        eventually(lambda: primary(addresses[6], 0), 'FMaster automatic takeover')
+        masters[active].stop(kill=True); active = 1 - active
+        eventually(lambda: primary(addresses[5+active], 0), 'FMaster automatic takeover')
         servers[4].start(); eventually(lambda: serving(7), 'new master resumes pending root provisioning')
         assert master('pool-create', 'pending', 'data', '--shards=1')['pool'] == third
-        call('fkv_cli', addresses[6], 'pending', 'put', 'after-master-failover', 'ok')
-        assert raw('fkv_cli', addresses[6], 'pending', 'get', 'after-master-failover').stdout == b'ok'
+        call('fkv_cli', addresses[5+active], 'pending', 'put', 'after-master-failover', 'ok')
+        assert raw('fkv_cli', addresses[5+active], 'pending', 'get', 'after-master-failover').stdout == b'ok'
         sdk_phase('verify')  # Existing reads do not require FMaster on the hot path.
         for i in range(5):
             metadata = root / f'disk-{i}' / '.meta_space'
@@ -159,7 +172,7 @@ def verify(root):
         eventually(lambda: all(s['online'] for s in state()['servers']), 'metaspace PG files restart')
         sdk_phase('verify')
         sdk.stdin.close(); assert sdk.wait(timeout=10) == 0
-        print('PASS Pools/metaspace/KV: automatic provisioning, missing voter retry, 4-shard routing, binary KV, atomic batches, isolated namespaces, cached SDK, FMeta failover/rebuild, FMaster failover during creation')
+        print('PASS Pools/metaspace/KV: automatic provisioning, missing voter retry, 4-shard routing, binary KV, atomic batches, isolated namespaces, cached SDK, FMeta failover/rebuild, FMaster transfer/failover during creation')
     finally:
         if sdk is not None and sdk.poll() is None: sdk.kill(); sdk.wait()
         for p in masters + metas + servers: p.stop()

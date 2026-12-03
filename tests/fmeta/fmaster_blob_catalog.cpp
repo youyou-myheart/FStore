@@ -1,3 +1,4 @@
+#include "support/lease_clock.hpp"
 #include "fmeta/fmeta_shard.hpp"
 #include "kv/replicated_kv.hpp"
 #include "common/topology/fmaster_store.hpp"
@@ -55,6 +56,7 @@ wire::Space configure(master::Store& store, bool other_first = false, std::uint6
 }
 
 struct Fixture {
+    test::LeaseClock clock;
     Directory directory;
     master::Store store;
     wire::Space space;
@@ -75,7 +77,7 @@ struct Fixture {
         catalog = std::make_unique<chunkstore::meta::Shard>(*db, store, 0, 16, std::move(ranges), std::move(layout));
     }
     std::unique_ptr<fha::Instance> make_shard(const std::string& node, const std::string& root = "blob-root-0") {
-        return std::make_unique<fha::Instance>(replicas, root, node, fha::max_chunk_bytes, std::make_unique<fha::KvFsm>());
+        return std::make_unique<fha::Instance>(replicas, root, node, fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), &clock);
     }
     void heal() { for (auto& voter : voters) { voter->online = true; voter->lose_log_reply = false; } }
 };
@@ -254,8 +256,9 @@ void follower_reads_are_explicitly_stale_and_old_leader_is_fenced() {
     const auto before = rejected_result.SerializeAsString();
     const auto request = create_request(2, "cached-create");
     unit::expect<std::exception>([&] { f.catalog->create_blob(request, rejected_result); });
-    check(rejected_result.SerializeAsString() == before && !f.primary->status().leader,
-          "cached retry let an unfenced old primary serve after takeover");
+    check(rejected_result.SerializeAsString() == before,
+          "cached retry published stale metadata after takeover");
+    unit::expect<chunkstore::fha::Conflict>([&] { (void)f.primary->check_read_lease(); });
     unit::expect<std::exception>([&] { (void)get(*f.catalog, created.blob().seq_id()); });
     check(get(standby, created.blob().seq_id()).blob().chunk_count() == 4, "new primary lost its acknowledged extension");
 }
@@ -373,10 +376,46 @@ void invalid_requests_leave_response_and_allocator_unchanged() {
     wire::GetBlobResponse result; result.mutable_blob()->set_seq_id(999);
     rejected(result, wire::INVALID_ARGUMENT, [&] { f.catalog->get_blob(query, result); });
 }
+void finalized_lengths_survive_checkpoint_and_takeover() {
+    Fixture f; const auto created = create(*f.catalog, 2, "finalize-create");
+    wire::FinalizeChunkRequest request; request.set_space("logs");
+    request.set_chunk_id(created.chunks(0).chunk_id()); request.set_length(7); request.set_freeze_pending(true);
+    wire::FinalizeChunkResponse response; f.catalog->finalize_chunk(request, response);
+    check(response.closed().length() == 7 && response.closed().freeze_pending(), "failed Freeze boundary not recorded");
+    f.catalog->finalize_chunk(request, response); // Natural idempotency, no request table needed.
+    auto invalid = request; invalid.set_length(8);
+    rejected(response, wire::CONFLICT, [&] { f.catalog->finalize_chunk(invalid, response); });
+    invalid = request; invalid.set_length(65537);
+    rejected(response, wire::INVALID_ARGUMENT, [&] { f.catalog->finalize_chunk(invalid, response); });
+    invalid = request; invalid.set_chunk_id(chunkstore::ChunkId{created.blob().seq_id(), static_cast<std::uint8_t>(created.blob().space_id()), chunkstore::unhash_chunk_index(9999999)}.str());
+    rejected(response, wire::NOT_FOUND, [&] { f.catalog->finalize_chunk(invalid, response); });
+    auto replay = create(*f.catalog, 2, "finalize-create");
+    check(replay.chunks(0).has_closed() && replay.chunks(0).closed().length() == 7, "allocation retry reopened a finalized Chunk");
+    f.primary->snapshot();
+    auto follower = f.make_shard("finalize-follower"); follower->catch_up();
+    chunkstore::kv::DB database(*follower);
+    chunkstore::meta::Shard standby(database, f.store, 0, 16, {{0, 16}}, "catalog-layout-all-v1");
+    wire::ListBlobChunksRequest query; query.set_space("logs"); query.set_seq_id(created.blob().seq_id()); query.set_allow_stale(true);
+    const auto listed = page(standby, query);
+    check(listed.closed_chunks_size() == 1 && listed.closed_chunks(0).length() == 7 && listed.closed_chunks(0).freeze_pending(),
+          "follower/checkpoint lost logical extent");
+    follower->campaign();
+    request.set_freeze_pending(false); standby.finalize_chunk(request, response);
+    request.set_freeze_pending(true); standby.finalize_chunk(request, response);
+    check(!response.closed().freeze_pending(), "retry regressed a confirmed Freeze to pending");
+    wire::LocateChunkRequest locate; locate.set_name("logs"); locate.set_chunk_id(request.chunk_id());
+    wire::LocateChunkResponse located; standby.locate_chunk(locate, located);
+    check(located.chunk().has_closed() && located.chunk().closed().length() == 7, "locate lost logical boundary");
+    unit::expect<std::exception>([&] { f.catalog->finalize_chunk(request, response); });
+    request.set_chunk_id(created.chunks(1).chunk_id()); request.set_length(0);
+    standby.finalize_chunk(request, response);
+    check(response.has_closed() && response.closed().length() == 0, "zero logical length treated as unset");
+}
 } // namespace
 
 int main() {
     return unit::run({
+        {"finalized lengths and takeover", finalized_lengths_survive_checkpoint_and_takeover},
         {"create_metadata_and_ordered_pages", create_records_metadata_and_ordered_pages},
         {"create_retry_tokens", create_retry_tokens_are_idempotent_and_parameter_bound},
         {"zero_chunk_blobs_and_continuations", zero_chunk_blobs_and_persisted_continuations},

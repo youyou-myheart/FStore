@@ -84,6 +84,7 @@ public:
                         AppendSync append_sync = AppendSync::Always);
     TrafficLimiter& traffic();
     PGInventory& inventory();
+    ReplicaInfo inspect_chunk(std::string_view id, std::uint64_t epoch = 0);
     ~ChunkStore();
 
     ChunkStore(const ChunkStore&) = delete;
@@ -93,7 +94,7 @@ public:
     int open_snapshot(std::string_view id, ReplicaInfo& info, std::uint64_t epoch = 0, std::uint64_t recovery_token = 0,
                       bool require_closed = true);
     int open_repair_file(std::string_view id, std::uint64_t epoch = 0, std::uint64_t recovery_token = 0);
-    void install_replica(std::string_view id, int fd, const ReplicaInfo& info, std::uint64_t epoch = 0, std::uint64_t recovery_token = 0);
+    void install_replica(std::string_view id, int fd, const ReplicaInfo& info, std::uint64_t epoch = 0, std::uint64_t recovery_token = 0, bool extend_only = false);
 
     State create_chunk(std::string_view id, std::uint64_t capacity, std::uint64_t epoch = 0);
     AppendResult append(std::string_view id, std::string_view data, std::uint64_t epoch = 0);
@@ -115,10 +116,11 @@ public:
     std::uint64_t freeze_chunk(std::string_view id, std::optional<std::uint64_t> expected_length, std::uint64_t epoch = 0);
     std::uint64_t seal_chunk(std::string_view id, std::uint64_t recovery_token,
                             std::optional<std::uint64_t> expected_length = std::nullopt);
+    std::uint64_t seal_for_repair(std::string_view id, std::uint64_t epoch);
 
 private:
     std::uint64_t close_chunk(std::string_view id, std::optional<std::uint64_t> expected_length,
-                              std::uint64_t epoch, std::uint64_t recovery_token, State state);
+                              std::uint64_t epoch, std::uint64_t recovery_token, State state, bool online_repair = false);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

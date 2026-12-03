@@ -171,7 +171,10 @@ void snapshot_order_and_size_checks() {
     check(target.size() == 0 && target.last_applied() == 0, "duplicate snapshot keys were partially applied");
     const std::string large(max_chunk_bytes / 2, 'v');
     source.apply(3, encode_set("large", large));
-    unit::expect<std::invalid_argument>([&] { (void)source.snapshot(); });
+    const auto big = source.snapshot();
+    check(big.size() > max_chunk_bytes, "test must exceed a single Chunk");
+    target.restore(3, big);
+    check(target.get("large") == large && target.last_applied() == 3, "large snapshot did not restore");
     check(source.get("large") == large && source.last_applied() == 3, "oversize snapshot changed live state");
 }
 

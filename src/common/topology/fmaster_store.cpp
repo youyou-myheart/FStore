@@ -186,6 +186,8 @@ void normalize(wire::Topology& topology, bool resolve_hostnames = true) {
         if ((layout->routing_version() != 0 && !named) || (named && layout->bucket_count()) ||
             (!named && (!layout->bucket_count() || layout->shards_size() < 1)) || layout->shards_size() > 256 || layout->voter_endpoints_size() != 5)
             throw Error(wire::INVALID_ARGUMENT, "metadata layout needs buckets, 1..256 shards and five voters");
+        if (layout->has_checkpoint_interval_ms() && layout->checkpoint_interval_ms() && layout->checkpoint_interval_ms() < 1000)
+            throw Error(wire::INVALID_ARGUMENT, "checkpoint interval must be zero or at least 1000ms");
         if (!layout->capacity()) layout->set_capacity(8 * 1024 * 1024);
         if (layout->capacity() < 1024 || layout->capacity() > 8 * 1024 * 1024) throw Error(wire::INVALID_ARGUMENT, "invalid metadata Chunk capacity");
         std::set<std::string> voters, roots;
@@ -838,6 +840,9 @@ struct Store::Impl {
     mutable bthread::Mutex mutex;
     wire::Topology topology;
     wire::SpaceCatalog catalog;
+    // Disposable observations; restart/failover rebuilds these by scanning.
+    std::vector<wire::ChunkRepair> chunk_repairs;
+    std::uint64_t chunk_repair_sequence = 0;
     std::unordered_map<std::uint32_t, std::uint64_t> cursors;
     struct PickerState { FPicker value; std::uint64_t revision = 0; };
     // Fixed storage: FPicker never allocates memory on a request/bthread.
@@ -912,6 +917,12 @@ std::optional<wire::ConfigurationSnapshot> Store::configuration_update(std::uint
     if (!impl_->fha_configuration || !impl_->configuration_revision)
         throw Error(wire::CONFLICT, "FConfigSync requires committed FHA configuration");
     if (known_revision == impl_->configuration_revision) return std::nullopt;
+    return impl_->configuration(impl_->topology, impl_->catalog);
+}
+
+std::optional<wire::ConfigurationSnapshot> Store::routing_snapshot(std::uint64_t known) const {
+    auto guard = impl_->lock();
+    if (known == impl_->configuration_revision) return std::nullopt;
     return impl_->configuration(impl_->topology, impl_->catalog);
 }
 
@@ -1625,12 +1636,69 @@ void Store::list_recoveries(const wire::ListRecoveriesRequest& request, wire::Li
     if (limit > 1000) throw Error(wire::INVALID_ARGUMENT, "recovery page exceeds 1000");
     response.Clear(); response.mutable_status(); response.set_revision(impl_->catalog.revision());
     *response.mutable_failures() = impl_->catalog.failures();
+    for (const auto& job : impl_->chunk_repairs) {
+        if (request.space_name().empty() || job.space_name() == request.space_name()) *response.add_chunk_repairs() = job;
+    }
     for (const auto& job : impl_->catalog.recoveries()) {
         if (job.id() <= request.after_id() || (!request.space_name().empty() && request.space_name() != job.space_name()) ||
             (request.active_only() && job.phase() == wire::RECOVERED)) continue;
         if (response.recoveries_size() == static_cast<int>(limit)) { response.set_next_id(response.recoveries(response.recoveries_size() - 1).id()); break; }
         *response.add_recoveries() = job;
     }
+}
+
+std::optional<ScrubPG> Store::next_scrub_pg(std::uint32_t start) const {
+    auto guard = impl_->lock(); impl_->ensure_available();
+    std::optional<ScrubPG> result;
+    for (const auto& state : impl_->catalog.spaces()) {
+        const auto next = placement::next_cursor(state, start);
+        if (!next || *next >= placement::pg_count || (result && *next >= result->pg.id())) continue;
+        result = ScrubPG{state.space().name(), state.space().system(), placement::group(state, *next)};
+    }
+    return result;
+}
+
+void Store::enqueue_chunk_repair(const ScrubPG& scan, const std::string& chunk) {
+    auto guard = impl_->lock(); impl_->require_configuration_writer();
+    const auto& state = impl_->find_space(scan.space);
+    const auto current = placement::group(state, scan.pg.id());
+    if (current.recovering() || current.SerializeAsString() != scan.pg.SerializeAsString()) return;
+    if (scan.metadata != state.space().system() || (scan.metadata ?
+        chunk.empty() || chunk.size() > 128 || chunk.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != chunk.npos || metaspace::pg(chunk) != current.id() :
+        !valid_storage_chunk_id(chunk) || chunk.size() != 30 || ChunkId::parse(chunk).pg() != current.id()))
+        throw Error(wire::INVALID_ARGUMENT, "invalid Chunk repair identity");
+    for (const auto& job : impl_->chunk_repairs) if (job.space_name() == scan.space && job.chunk_id() == chunk) return;
+    if (impl_->chunk_repairs.size() >= 128) throw Error(wire::CONFLICT, "Chunk repair queue is full; retry on next scan");
+    if (impl_->chunk_repair_sequence == UINT64_MAX) throw Error(wire::CONFLICT, "Chunk repair sequence exhausted");
+    auto* job = &impl_->chunk_repairs.emplace_back(); job->set_id(++impl_->chunk_repair_sequence);
+    job->set_space_name(scan.space); *job->mutable_pg() = current; job->set_chunk_id(chunk); job->set_metadata(scan.metadata);
+    job->set_updated_unix_ms(wall_milliseconds());
+}
+
+std::vector<wire::ChunkRepair> Store::chunk_repairs() const {
+    auto guard = impl_->lock(); impl_->ensure_available();
+    return impl_->chunk_repairs;
+}
+
+bool Store::chunk_repair_current(const wire::ChunkRepair& job) const {
+    auto guard = impl_->lock(); impl_->ensure_available();
+    for (const auto& state : impl_->catalog.spaces()) if (state.space().name() == job.space_name() && placement::owns_pg(state, job.pg().id())) {
+        const auto current = placement::group(state, job.pg().id());
+        return !current.recovering() && current.SerializeAsString() == job.pg().SerializeAsString();
+    }
+    return false;
+}
+
+void Store::finish_chunk_repair(std::uint64_t id, const std::optional<std::string>& error) {
+    auto guard = impl_->lock(); impl_->require_configuration_writer();
+    auto* jobs = &impl_->chunk_repairs;
+    const auto found = std::find_if(jobs->begin(), jobs->end(), [&](const auto& job) { return job.id() == id; });
+    if (found == jobs->end()) return;
+    if (error) {
+        const auto message = error->substr(0, 4096);
+        if (message == found->error()) return;
+        found->set_error(message); found->set_updated_unix_ms(wall_milliseconds());
+    } else jobs->erase(found);
 }
 
 void Store::retirement_directives(const std::string& server, wire::ServerHeartbeatRequest& request) const {
@@ -1681,7 +1749,7 @@ void Store::plan_recoveries(std::uint64_t now, std::uint64_t grace, std::uint32_
         impl_->recovery_scan_space %= impl_->catalog.spaces_size();
         const auto space_index = impl_->recovery_scan_space;
         const auto& state = impl_->catalog.spaces(static_cast<int>(space_index));
-        const auto next = state.space().system() ? std::nullopt : placement::next_cursor(state, impl_->recovery_scan_pg);
+        const auto next = placement::next_cursor(state, impl_->recovery_scan_pg);
         if (!next || *next >= placement::pg_count) {
             ++impl_->recovery_scan_space; impl_->recovery_scan_pg = 0;
             if (++empty_spaces >= static_cast<unsigned>(impl_->catalog.spaces_size())) break;
@@ -1702,6 +1770,7 @@ void Store::plan_recoveries(std::uint64_t now, std::uint64_t grace, std::uint32_
                 live == impl_->live_servers.end() || !live->second.status.pg_recovery_capable()) survivors_healthy = false;
         }
         if (missing.empty() || missing.size() == static_cast<std::size_t>(old.replicas_size()) || !survivors_healthy) continue;
+        if (state.space().system() && old.replicas_size() - missing.size() < 3) continue;
         wire::PlacementGroup replacement = old;
         bool found_all = true;
         for (const auto slot : missing) {
@@ -1755,8 +1824,10 @@ void Store::advance_recovery(std::uint64_t id, wire::RecoveryPhase expected, wir
     if (next < expected || next > expected + 1 || expected == wire::RECOVERED ||
         (next == expected && expected != wire::SEALING && expected != wire::COPYING && expected != wire::VERIFYING)) throw Error(wire::INVALID_ARGUMENT, "invalid recovery transition");
     if ((next == expected && cursor.empty()) || (next != expected && !cursor.empty())) throw Error(wire::INVALID_ARGUMENT, "cursor must advance within a phase and reset between phases");
-    if (!cursor.empty() && (cursor.size() != 30 || !valid_storage_chunk_id(cursor) || ChunkId::parse(cursor).pg() != found->pg_id() ||
-                           (next == expected && cursor <= found->cursor()))) throw Error(wire::INVALID_ARGUMENT, "invalid recovery progress cursor");
+    const bool valid_cursor = found->space_name() == metaspace::name ?
+        cursor.size() <= 128 && cursor.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == cursor.npos && metaspace::pg(cursor) == found->pg_id() :
+        cursor.size() == 30 && valid_storage_chunk_id(cursor) && ChunkId::parse(cursor).pg() == found->pg_id();
+    if (!cursor.empty() && (!valid_cursor || (next == expected && cursor <= found->cursor()))) throw Error(wire::INVALID_ARGUMENT, "invalid recovery progress cursor");
     if (chunks > UINT64_MAX - found->copied_chunks() || bytes > UINT64_MAX - found->copied_bytes()) throw Error(wire::INVALID_ARGUMENT, "recovery counters overflow");
     found->set_phase(next); found->set_cursor(cursor); found->clear_error(); found->set_updated_unix_ms(wall_milliseconds());
     found->set_copied_chunks(found->copied_chunks() + chunks); found->set_copied_bytes(found->copied_bytes() + bytes);

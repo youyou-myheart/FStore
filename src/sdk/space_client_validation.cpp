@@ -16,6 +16,8 @@ bool same_space(const master::wire::Space& a, const master::wire::Space& b) {
 }
 }
 ValidatedRoute validate_route(const master::wire::ChunkRoute& route) {
+    if (route.has_closed() && (route.closed().chunk_id() != route.chunk_id() || route.closed().length() > route.space().spec().chunk_size()))
+        throw master::RpcError(EPROTO, "invalid finalized Chunk boundary");
     if (!route.has_space() || !route.has_pg() || !route.pg().active() ||
         route.pg().replicas_size() != static_cast<int>(route.space().spec().replicas()) ||
         route.space().spec().replicas() == 0 || route.space().spec().replicas() > 16 ||
@@ -114,6 +116,12 @@ void validate_blob_chunks_response(const master::wire::ListBlobChunksResponse& r
     }
     const auto& blob = response.blob();
     validate_blob_metadata(blob, space, sequence);
+    std::set<std::string> boundaries;
+    for (const auto& extent : response.closed_chunks()) {
+        if (extent.length() > blob.spec().chunk_size() || !boundaries.insert(extent.chunk_id()).second ||
+            std::find(response.chunk_ids().begin(), response.chunk_ids().end(), extent.chunk_id()) == response.chunk_ids().end())
+            throw master::RpcError(EPROTO, "invalid finalized boundary in Blob Chunk page");
+    }
     auto previous = after;
     for (const auto& text : response.chunk_ids()) {
         ChunkId id{};

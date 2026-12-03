@@ -61,6 +61,7 @@ public:
     wire::CreateBlobResponse create_blob(const wire::CreateBlobRequest& request) const;
     wire::GetBlobResponse get_blob(const wire::GetBlobRequest& request) const;
     wire::ListBlobChunksResponse list_blob_chunks(const wire::ListBlobChunksRequest& request) const;
+    wire::FinalizeChunkResponse finalize_chunk(const wire::FinalizeChunkRequest&) const;
     wire::AllocateChunksResponse allocate_chunks(const wire::AllocateChunksRequest& request) const;
     wire::LocateChunkResponse locate_chunk(const wire::LocateChunkRequest& request) const;
     wire::ProbeNowResponse probe_now(const std::string& server_id = {}) const;

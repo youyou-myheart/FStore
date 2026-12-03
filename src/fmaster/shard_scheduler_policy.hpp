@@ -9,7 +9,7 @@ namespace wire = ::fstore::master::v1;
 struct Decision {
     wire::Topology topology;
     // Execute only AFTER the topology/operator update is committed and fenced
-    // by a fresh FMaster quorum barrier. Campaign performs Paxos takeover.
+    // by a valid FMaster leader read lease. Campaign performs Paxos takeover.
     std::string campaign_target;
     std::uint32_t shard_id = 0;
 };

@@ -1,4 +1,5 @@
 #include "support/fmaster_fixture.hpp"
+#include "support/lease_clock.hpp"
 #include "fmeta/fmeta_shard.hpp"
 #include "fha/fha_instance.hpp"
 #include "kv/replicated_kv.hpp"
@@ -36,8 +37,9 @@ struct Replication : master::ConfigurationReplication {
 struct Voter : fha::Replica {
     fha::FileReplica file;
     bool online = true;
+    unsigned calls = 0;
     explicit Voter(const std::filesystem::path& p) : file(p) {}
-    void available() { if (!online) throw fha::Unavailable("offline"); }
+    void available() { ++calls; if (!online) throw fha::Unavailable("offline"); }
     void create(const std::string& id, std::uint64_t cap) override { available(); file.create(id, cap); }
     fha::View read(const std::string& id) override { available(); return file.read(id); }
     fha::Head head(const std::string& id) override { available(); return file.head(id); }
@@ -47,13 +49,14 @@ struct Worker {
     fha::Instance instance;
     kv::DB db;
     meta::Shard shard;
-    Worker(std::vector<std::shared_ptr<fha::Replica>> replicas, const master::Store& store, unsigned id, unsigned space, bool fresh, std::optional<std::uint64_t> pool = std::nullopt)
-        : instance(std::move(replicas), "root-" + std::to_string(id), fresh ? "primary" : "follower", fha::max_chunk_bytes, std::make_unique<fha::KvFsm>()),
-          db(instance), shard(db, store, id, 0, {}, "named-" + std::to_string(id), 2, space, pool) {
+    Worker(std::vector<std::shared_ptr<fha::Replica>> replicas, const master::Store& store, unsigned id, unsigned space, bool fresh, std::optional<std::uint64_t> pool = std::nullopt, fha::LeaseClock* clock = nullptr, meta::DedupOptions dedup = {})
+        : instance(std::move(replicas), "root-" + std::to_string(id), fresh ? "primary" : "follower", fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), clock),
+          db(instance), shard(db, store, id, 0, {}, "named-" + std::to_string(id), 2, space, pool, std::move(dedup)) {
         if (fresh) { instance.bootstrap(); instance.campaign(); } else instance.catch_up();
     }
 };
 struct Fixture {
+    test::LeaseClock clock;
     Directory directory;
     Replication replication;
     master::Store store;
@@ -81,10 +84,97 @@ struct Fixture {
         wire::PoolResponse response; store.create_pool(request, response); return response.pool();
     }
     Worker& worker(const wire::Pool& pool, unsigned id) {
-        auto& result = workers[id]; if (!result) result = std::make_unique<Worker>(replicas, store, id, pool.space_id(), true, pool.id()); return *result;
+        auto& result = workers[id]; if (!result) result = std::make_unique<Worker>(replicas, store, id, pool.space_id(), true, pool.id(), &clock); return *result;
     }
     Worker& owner(const wire::Pool& pool, std::string_view key) { return worker(pool, meta::name_shard(pool, key)); }
 };
+void blob_precheck_and_kv_double_check() {
+    Fixture f; const auto pool = f.create("logs", 1); auto& w = f.owner(pool, "item");
+    wire::CreateBlobRequest create; create.set_pool("logs"); create.set_blob_name("item");
+    wire::CreateBlobResponse made; w.shard.create_blob(create, made);
+    mw::KVPutRequest put; put.set_pool("logs"); put.set_key("item"); put.set_value("value");
+    mw::KVWriteResponse written; w.shard.put_kv(put, written);
+    wire::GetBlobRequest blob; blob.set_pool("logs"); blob.set_blob_name("item");
+    wire::GetBlobResponse found;
+    const auto io = [&] { unsigned calls = 0; for (const auto& v : f.voters) calls += v->calls; return calls; };
+    const auto before_io = io(); auto before_clock = f.clock.reads;
+    w.shard.get_blob(blob, found);
+    check(found.blob().seq_id() == made.blob().seq_id() && f.clock.reads == before_clock + 1,
+          "Blob did not perform exactly one pre-read lease check");
+    mw::KVGetRequest get; get.set_pool("logs"); get.set_key("item"); mw::KVGetResponse value;
+    before_clock = f.clock.reads; w.shard.get_kv(get, value);
+    check(value.value() == "value" && f.clock.reads == before_clock + 2, "KV omitted its post-read check");
+    mw::KVScanRequest scan; scan.set_pool("logs"); scan.set_shard_id(pool.shard_ids(0));
+    mw::KVScanResponse page; before_clock = f.clock.reads; w.shard.scan_kv(scan, page);
+    check(page.entries_size() == 1 && f.clock.reads == before_clock + 2 && io() == before_io,
+          "lease reads contacted storage or Scan omitted its postcheck");
+    const auto saved = value.SerializeAsString();
+    const auto after_read = f.clock.reads + 2;
+    f.clock.on_read = [&](unsigned count) { if (count == after_read) f.clock.advance(fha::read_lease_duration); };
+    unit::expect<fha::Conflict>([&] { w.shard.get_kv(get, value); });
+    check(value.SerializeAsString() == saved, "expired KV read published a partial response");
+    f.clock.on_read = {};
+    unit::expect<fha::Conflict>([&] { w.shard.get_blob(blob, found); });
+    w.instance.heartbeat();
+    const auto saved_page = page.SerializeAsString(); const auto after_scan = f.clock.reads + 2;
+    f.clock.on_read = [&](unsigned count) {
+        if (count == after_scan) { f.clock.on_read = {}; w.instance.campaign(); }
+    };
+    unit::expect<fha::Conflict>([&] { w.shard.scan_kv(scan, page); });
+    check(page.SerializeAsString() == saved_page, "term-changing Scan published a partial response");
+    w.shard.get_blob(blob, found); // The new generation has a fresh read lease.
+}
+
+void dedup_expiration_is_replicated_and_atomic() {
+    Fixture f; const auto pool = f.create("logs", 1); const auto id = pool.shard_ids(0);
+    std::uint64_t now = 10000; meta::DedupOptions options{1000, [&] { return now; }};
+    Worker a(f.replicas, f.store, id, pool.space_id(), true, pool.id(), &f.clock, options);
+    mw::KVPutRequest put; put.set_pool("logs"); put.set_key("item"); put.set_value("v1"); put.set_request_id("retry");
+    mw::KVWriteResponse first, repeated; a.shard.put_kv(put, first);
+    now = 10999; a.shard.put_kv(put, repeated); check(repeated.lsn() == first.lsn(), "dedup expired before deadline");
+    check(a.shard.collect_expired_requests() == 0, "GC deleted unexpired request");
+    Worker b(f.replicas, f.store, id, pool.space_id(), false, pool.id(), &f.clock, options);
+    a.instance.step_down(); b.instance.campaign(); b.shard.put_kv(put, repeated); check(repeated.lsn() == first.lsn(), "takeover lost dedup");
+    now = 11000;
+    check(b.shard.collect_expired_requests() == 1, "deadline GC did not delete expired request");
+    a.instance.catch_up();
+    const auto before = a.db.Scan("fmaster/dedup-", {}, 100, {kv::ReadConsistency::Local});
+    check(before.empty(), "follower retained expired dedup index");
+    put.set_value("v2"); b.shard.put_kv(put, repeated); check(repeated.lsn() > first.lsn(), "expired request ID was not reusable");
+    // Expired key reuse before the collector runs must replace the old index.
+    now = 12000; put.set_value("v3"); b.shard.put_kv(put, repeated);
+    check(b.shard.collect_expired_requests() == 0, "stale index deleted renewed request");
+    b.instance.snapshot(); a.instance.catch_up();
+    now = 13000;
+    for (unsigned i = 0; i < 3; ++i) f.voters[i]->online = false;
+    unit::expect<fha::Unavailable>([&] { b.shard.collect_expired_requests(); });
+    check(b.db.Scan("fmaster/dedup-gc/", {}, 100, {kv::ReadConsistency::Local}).size() == 1,
+          "failed quorum GC mutated the local FSM");
+    for (auto& voter : f.voters) voter->online = true;
+    a.instance.campaign(); a.shard.collect_expired_requests();
+    check(a.db.Scan("fmaster/dedup-gc/", {}, 100, {kv::ReadConsistency::Local}).empty(), "GC did not resume after failure");
+    mw::KVGetRequest get; get.set_pool("logs"); get.set_key("item"); mw::KVGetResponse value;
+    a.shard.get_kv(get, value); check(value.value() == "v3", "dedup GC deleted user data");
+}
+
+void legacy_dedup_gets_a_full_retention_window() {
+    Fixture f; const auto pool = f.create("logs", 1); const auto id = pool.shard_ids(0);
+    std::uint64_t now = 10000;
+    Worker a(f.replicas, f.store, id, pool.space_id(), true, pool.id(), &f.clock, {1000, [&] { return now; }});
+    a.db.Put("fmaster/request/legacy", "legacy-response");
+    check(a.shard.collect_expired_requests() == 0 && a.db.Get("fmaster/request/legacy").has_value(), "backfill expired a legacy token immediately");
+    now = 10999; check(a.shard.collect_expired_requests() == 0, "backfilled token expired early");
+    a.instance.snapshot();
+    Worker b(f.replicas, f.store, id, pool.space_id(), false, pool.id(), &f.clock, {1000, [&] { return now; }});
+    a.instance.step_down(); b.instance.campaign(); now = 11000;
+    check(b.shard.collect_expired_requests() == 1 && !b.db.Get("fmaster/request/legacy"), "backfilled expiry lost on snapshot/takeover");
+    meta::Shard permanent(b.db, f.store, id, 0, {}, "named-" + std::to_string(id), 2, pool.space_id(), pool.id(), {0, [&] { return now; }});
+    mw::KVPutRequest put; put.set_pool("logs"); put.set_key("item"); put.set_value("v"); put.set_request_id("permanent");
+    mw::KVWriteResponse first, second; permanent.put_kv(put, first); now += 1000000000;
+    permanent.collect_expired_requests(); permanent.put_kv(put, second);
+    check(first.lsn() == second.lsn(), "zero retention must preserve new dedup IDs permanently");
+}
+
 void atomic_space_resources_and_retry() {
     Fixture f;
     const auto space = f.data();
@@ -180,11 +270,11 @@ void kv_batches_binary_paging_and_failover() {
     batch.clear_request_id(); batch.add_mutations()->set_key(other);
     const auto before = a.instance.status().last_applied;
     check(unit::expect<master::Error>([&] { a.shard.write_kv(batch, again); }).code() == wire::WRONG_SHARD && a.instance.status().last_applied == before, "cross-shard batch partially committed");
-    Worker b(f.replicas, f.store, first.shard_id(), space.space_id(), false, space.id()); get.set_allow_stale(true); b.shard.get_kv(get, found); check(found.found(), "follower did not apply KV");
+    Worker b(f.replicas, f.store, first.shard_id(), space.space_id(), false, space.id(), &f.clock); get.set_allow_stale(true); b.shard.get_kv(get, found); check(found.found(), "follower did not apply KV");
     get.set_allow_stale(false); check(unit::expect<master::Error>([&] { b.shard.get_kv(get, found); }).code() == wire::NOT_LEADER, "follower strong read succeeded");
     b.instance.campaign(); mw::KVDeleteRequest del; del.set_pool("logs"); del.set_key(key); del.set_request_id("delete"); b.shard.delete_kv(del, again);
     b.shard.get_kv(get, found); check(!found.found(), "new leader delete failed");
-    b.instance.snapshot(); Worker restored(f.replicas, f.store, first.shard_id(), space.space_id(), false, space.id());
+    b.instance.snapshot(); Worker restored(f.replicas, f.store, first.shard_id(), space.space_id(), false, space.id(), &f.clock);
     get.set_allow_stale(true); restored.shard.get_kv(get, found); check(!found.found(), "checkpoint restore resurrected deleted value");
     for (unsigned i = 0; i < 3; ++i) f.voters[i]->online = false;
     put.clear_request_id(); put.set_value("must-not-apply"); unit::expect<std::exception>([&] { b.shard.put_kv(put, again); });
@@ -230,7 +320,7 @@ void legacy_named_space_keeps_its_namespace() {
     for (auto& shard : *old.mutable_topology()->mutable_metadata()->mutable_shards()) shard.clear_pool_id();
     f.replication.saved = old; f.store.apply_configuration(old);
     const auto id = meta::name_shard(*space, "old");
-    Worker worker(f.replicas, f.store, id, space->id(), true);
+    Worker worker(f.replicas, f.store, id, space->id(), true, {}, &f.clock);
     wire::CreateBlobRequest create; create.set_space("data"); create.set_blob_name("old");
     wire::CreateBlobResponse made; worker.shard.create_blob(create, made);
     check(!made.blob().has_pool_id(), "legacy Blob was relabeled with a Pool");
@@ -240,7 +330,7 @@ void legacy_named_space_keeps_its_namespace() {
     wire::PoolResponse newer; f.store.create_pool(request, newer);
     mw::KVGetRequest get; get.set_space("data"); get.set_key("old"); mw::KVGetResponse found;
     worker.shard.get_kv(get, found); check(found.value() == "legacy-value", "Pool creation remapped legacy KV");
-    Worker follower(f.replicas, f.store, id, space->id(), false);
+    Worker follower(f.replicas, f.store, id, space->id(), false, {}, &f.clock);
     get.set_allow_stale(true); follower.shard.get_kv(get, found); check(found.value() == "legacy-value", "legacy replay changed namespace");
     wire::GetBlobRequest blob; blob.set_space("data"); blob.set_blob_name("old"); blob.set_allow_stale(true); wire::GetBlobResponse restored;
     follower.shard.get_blob(blob, restored); check(restored.blob().seq_id() == made.blob().seq_id(), "legacy name index lost");
@@ -283,7 +373,7 @@ void pool_picker_balances_creates_extensions_and_retries() {
             disk->set_total_bytes(1000000); disk->set_free_bytes(900000); disk->set_available_bytes(800000); }
         renewed.record_heartbeat(report);
     }
-    Worker successor(f.replicas, renewed, meta::name_shard(pool, name), pool.space_id(), false, pool.id());
+    Worker successor(f.replicas, renewed, meta::name_shard(pool, name), pool.space_id(), false, pool.id(), &f.clock);
     successor.instance.campaign(); successor.shard.create_blob(create, retry);
     check(made.SerializeAsString() == retry.SerializeAsString(), "failover changed committed picker result");
     wire::AllocateChunksRequest extend; extend.set_pool(pool.name()); extend.set_seq_id(made.blob().seq_id()); extend.set_count(40);
@@ -293,7 +383,7 @@ void pool_picker_balances_creates_extensions_and_retries() {
 }
 
 }
-int main() { return unit::run({{"legacy named Space remains readable", legacy_named_space_keeps_its_namespace}, {"atomic Pool/Shard allocation and retries", atomic_space_resources_and_retry},
+int main() { return unit::run({{"legacy dedup migration and permanent retention", legacy_dedup_gets_a_full_retention_window}, {"replicated dedup expiration and failed quorum", dedup_expiration_is_replicated_and_atomic}, {"Blob precheck and KV double check without storage IO", blob_precheck_and_kv_double_check}, {"legacy named Space remains readable", legacy_named_space_keeps_its_namespace}, {"atomic Pool/Shard allocation and retries", atomic_space_resources_and_retry},
     {"Pool picker: shared Space, retries and takeover", pool_picker_balances_creates_extensions_and_retries},
     {"named Blob routing and user namespace isolation", named_blobs_and_namespace_isolation},
     {"binary KV, atomic batches, pagination, follower and failover", kv_batches_binary_paging_and_failover},

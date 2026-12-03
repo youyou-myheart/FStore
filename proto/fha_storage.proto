@@ -11,14 +11,17 @@ enum Code {
   NOT_FOUND = 5;
 }
 message Status { Code code = 1; string message = 2; }
-message CreateRequest { string space = 1; string chunk_id = 2; uint64 capacity = 3; optional uint32 pg_id = 4; }
-message CreateResponse { Status status = 1; }
+message CreateRequest { string space = 1; string chunk_id = 2; uint64 capacity = 3; optional uint32 pg_id = 4; bool journal = 5; bool paxos = 6; uint64 pg_epoch = 7; }
+message CreateResponse { Status status = 1; bool paxos_guarded = 2; }
 message ReadRequest {
   string space = 1;
   string chunk_id = 2;
   // Return metadata only; data must be empty in this mode.
   bool head_only = 3;
   optional uint32 pg_id = 4;
+  uint64 pg_epoch = 5;
+  optional uint64 offset = 6;
+  uint64 length = 7;
 }
 message ReadResponse {
   Status status = 1;
@@ -27,6 +30,7 @@ message ReadResponse {
   bytes data = 4;
   // Presence distinguishes head-aware replicas from older responders.
   optional uint64 logical_length = 5;
+  optional uint64 offset = 6;
 }
 message WriteRequest {
   string space = 1;
@@ -36,11 +40,30 @@ message WriteRequest {
   bytes data = 5;
   bool seal = 6;
   optional uint32 pg_id = 7;
+  uint64 pg_epoch = 8;
 }
 message WriteResponse { Status status = 1; }
 
+// Durable metadata namespace fences; epoch zero is the initial configuration.
+message RouteAlias { string from = 1; string to = 2; }
+message PGState { uint64 epoch = 1; uint64 token = 2; uint32 mode = 3; repeated string endpoints = 4; repeated RouteAlias aliases = 5; }
+message FenceRequest { uint32 pg_id = 1; uint64 expected_epoch = 2; uint64 token = 3; uint32 mode = 4; repeated string endpoints = 5; repeated RouteAlias aliases = 6; }
+message FenceResponse { Status status = 1; PGState state = 2; }
+message InventoryRequest { uint32 pg_id = 1; string after = 2; uint32 limit = 3; }
+message InventoryEntry { string id = 1; uint64 capacity = 2; uint64 length = 3; bool sealed = 4; bool paxos = 5; bool retired = 6; }
+message InventoryResponse { Status status = 1; PGState state = 2; repeated InventoryEntry entries = 3; bool more = 4; }
+message CloseRequest { string id = 1; uint64 token = 2; }
+message InstallRootRequest { string id = 1; uint64 capacity = 2; bytes data = 3; uint64 token = 4; }
+
+message RetireRequest { string space = 1; string chunk_id = 2; uint64 pg_epoch = 3; optional uint32 pg_id = 4; uint64 recovery_token = 5; }
+
 // Prepare/Accept are FHA logic, encoded into opaque Write records.
 service MetaChunkService {
+  rpc RetireJournal(RetireRequest) returns (WriteResponse);
+  rpc Fence(FenceRequest) returns (FenceResponse);
+  rpc Inventory(InventoryRequest) returns (InventoryResponse);
+  rpc CloseJournal(CloseRequest) returns (WriteResponse);
+  rpc InstallRoot(InstallRootRequest) returns (WriteResponse);
   rpc Create(CreateRequest) returns (CreateResponse);
   rpc Read(ReadRequest) returns (ReadResponse);
   rpc Write(WriteRequest) returns (WriteResponse);

@@ -1,3 +1,4 @@
+#include "fha/fha_paxos.hpp"
 #include "fserver/chunk_repair.hpp"
 #include "common/rpc/chunk_rpc_limits.hpp"
 
@@ -8,6 +9,7 @@
 #include <cerrno>
 #include <limits>
 #include <system_error>
+#include <sys/mman.h>
 
 namespace chunkstore {
 namespace wire = rpc::v1;
@@ -43,8 +45,8 @@ TrafficLane copy_lane(wire::CopyPriority priority) {
     }
 }
 
-RepairReceiver::RepairReceiver(ChunkStore& store)
-    : store_(store), cleanup_([this](std::stop_token stop) {
+RepairReceiver::RepairReceiver(ChunkStore& store, fha::FileReplica* metadata)
+    : store_(store), metadata_(metadata), cleanup_([this](std::stop_token stop) {
         std::unique_lock lock(mutex_);
         while (!stop.stop_requested()) {
             auto deadline = std::chrono::steady_clock::time_point::max();
@@ -77,6 +79,9 @@ void RepairReceiver::discard(std::string_view id) {
 std::uint64_t RepairReceiver::receive(const wire::RepairBlock& block, butil::IOBuf data) {
     const auto lane = copy_lane(block.priority());
     if (!block.abort()) {
+        if (block.terminal_root() && (!block.metadata() || !block.recovery_token())) throw RepairConflict("terminal Root requires metadata PG recovery");
+        if (block.metadata() && (!metadata_ || !block.extend_only() ||
+                                 block.capacity() > fha::max_chunk_bytes)) throw RepairConflict("invalid metadata repair namespace or bounds");
         if (!is_closed(detail::wire_state(block))) {
             throw RepairConflict("repair blocks must come from a frozen or sealed chunk");
         }
@@ -116,14 +121,19 @@ std::uint64_t RepairReceiver::receive(const wire::RepairBlock& block, butil::IOB
     } else if (!matches || active->next != block.offset() ||
                active->info.length != block.total_length() ||
                active->info.capacity != block.capacity() || active->epoch != block.pg_epoch() ||
-               active->recovery_token != block.recovery_token() || active->info.state != detail::wire_state(block)) {
+               active->recovery_token != block.recovery_token() || active->info.state != detail::wire_state(block) ||
+               active->metadata != block.metadata() || active->extend_only != block.extend_only() || active->terminal != block.terminal_root()) {
         throw RepairConflict("destination is receiving another transfer or expected a different block");
     }
     auto& transfer = *active;
     transfer.busy = true;
     lock.unlock();
     try {
-        if (!transfer.file.is_valid()) transfer.file.reset(store_.open_repair_file(transfer.id, transfer.epoch, transfer.recovery_token));
+        if (!transfer.file.is_valid()) {
+            transfer.file.reset(transfer.metadata ? ::memfd_create("fha-repair", MFD_CLOEXEC) :
+                store_.open_repair_file(transfer.id, transfer.epoch, transfer.recovery_token));
+            if (!transfer.file.is_valid()) throw std::system_error(errno, std::generic_category(), "open repair staging file");
+        }
         while (!data.empty()) {
             const auto count = data.pcut_into_file_descriptor(transfer.file.get(), transfer.next);
             if (count < 0 && errno == EINTR) {
@@ -134,7 +144,30 @@ std::uint64_t RepairReceiver::receive(const wire::RepairBlock& block, butil::IOB
         }
         const auto next = transfer.next;
         if (next == transfer.info.length) {
-            store_.install_replica(transfer.id, transfer.file.get(), transfer.info, transfer.epoch, transfer.recovery_token);
+            if (transfer.metadata) {
+                std::string bytes(transfer.info.length, '\0');
+                std::size_t offset = 0;
+                while (offset < bytes.size()) {
+                    const auto n = ::pread(transfer.file.get(), bytes.data() + offset, bytes.size() - offset, offset);
+                    if (n < 0 && errno == EINTR) continue;
+                    check_io(n, "read journal repair"); offset += n;
+                }
+                const auto install = [&] {
+                    if (transfer.terminal) {
+                        fha::validate_terminal_root(transfer.id, {transfer.info.capacity, true, bytes});
+                        try { (void)fha::terminal_root_archive(transfer.id, {{transfer.info.capacity, true, bytes}, metadata_->read(transfer.id)}); } catch (const fha::NotFound&) {}
+                        metadata_->install_terminal(transfer.id, transfer.info.capacity, bytes);
+                    } else {
+                        if (transfer.recovery_token) {
+                            if (const auto head = metadata_->journal_head(transfer.id); head && !head->sealed)
+                                metadata_->seal_journal(transfer.id);
+                        }
+                        metadata_->install_journal(transfer.id, transfer.info.capacity, bytes);
+                    }
+                };
+                if (transfer.recovery_token) metadata_->recovery_access(transfer.id, transfer.recovery_token, install);
+                else metadata_->access(transfer.id, transfer.epoch, true, install);
+            } else store_.install_replica(transfer.id, transfer.file.get(), transfer.info, transfer.epoch, transfer.recovery_token, transfer.extend_only);
         }
         lock.lock();
         if (next == transfer.info.length) {
@@ -219,11 +252,27 @@ void push_pg(ChunkStore& store, const wire::RepairPGRequest& request, wire::Repa
 }
 
 void push_replica(ChunkStore& store, const wire::RepairRequest& request,
-                  wire::RepairResponse& response) {
+                  wire::RepairResponse& response, fha::FileReplica* metadata) {
     const auto lane = copy_lane(request.priority());
     store.traffic().acquire(lane, 0);
     ReplicaInfo info;
-    butil::ScopedFD source(store.open_snapshot(request.chunk_id(), info, request.pg_epoch(), request.recovery_token()));
+    butil::ScopedFD source;
+    if (request.metadata()) {
+        if (!metadata || !request.extend_only() || (request.terminal_root() && !request.recovery_token())) throw RepairConflict("invalid metadata repair request");
+        fha::View view;
+        const auto snapshot = [&] { view = metadata->repair_snapshot(request.chunk_id(), request.terminal_root()); };
+        if (request.recovery_token()) metadata->recovery_access(request.chunk_id(), request.recovery_token(), snapshot);
+        else metadata->access(request.chunk_id(), request.pg_epoch(), false, snapshot);
+        info = {view.data.size(), view.capacity, State::Sealed};
+        source.reset(::memfd_create("fha-snapshot", MFD_CLOEXEC));
+        if (!source.is_valid()) throw std::system_error(errno, std::generic_category(), "journal snapshot");
+        std::size_t offset = 0;
+        while (offset < view.data.size()) {
+            const auto n = ::pwrite(source.get(), view.data.data() + offset, view.data.size() - offset, offset);
+            if (n < 0 && errno == EINTR) continue;
+            check_io(n, "stage journal snapshot"); offset += n;
+        }
+    } else source.reset(store.open_snapshot(request.chunk_id(), info, request.pg_epoch(), request.recovery_token()));
     brpc::Channel channel;
     brpc::ChannelOptions options;
     options.protocol = brpc::PROTOCOL_BAIDU_STD;
@@ -237,6 +286,8 @@ void push_replica(ChunkStore& store, const wire::RepairRequest& request,
     block.set_chunk_id(request.chunk_id());
     block.set_pg_epoch(request.pg_epoch());
     block.set_recovery_token(request.recovery_token());
+    block.set_terminal_root(request.terminal_root());
+    block.set_metadata(request.metadata()); block.set_extend_only(request.extend_only());
     block.set_priority(request.priority());
     block.set_transfer_id(butil::GenerateGUID());
     block.set_capacity(info.capacity);

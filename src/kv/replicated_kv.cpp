@@ -53,25 +53,33 @@ std::uint64_t DB::Write(const WriteBatch& batch) {
     CheckOwner(); batch.CheckOwner();
     return instance_.propose(fha::encode_write_batch(batch.entries_));
 }
-void DB::ReadBarrier() { CheckOwner(); (void)instance_.heartbeat(); }
-void DB::PrepareRead(ReadOptions options) {
+fha::ReadTerm DB::CheckReadLease() { CheckOwner(); return instance_.check_read_lease(); }
+void DB::ValidateReadLease(fha::ReadTerm term) { CheckOwner(); instance_.validate_read_lease(term); }
+void DB::ReadBarrier() { (void)CheckReadLease(); }
+std::optional<fha::ReadTerm> DB::PrepareRead(ReadOptions options) {
     CheckOwner();
     switch (options.consistency) {
-    case ReadConsistency::Linearizable: ReadBarrier(); break;
-    case ReadConsistency::Local: break;
+    case ReadConsistency::Linearizable: return CheckReadLease();
+    case ReadConsistency::Local: return {};
     default: throw std::invalid_argument("unknown KV read consistency");
     }
 }
 std::optional<std::string> DB::Get(std::string_view key, ReadOptions options) {
-    PrepareRead(options);
-    return instance_.get(key);
+    const auto term = PrepareRead(options);
+    auto result = instance_.get(key);
+    if (term) ValidateReadLease(*term);
+    return result;
 }
 std::vector<Entry> DB::Scan(std::string_view prefix, std::optional<std::string_view> start_after,
                             std::size_t limit, ReadOptions options, bool* has_more) {
     CheckOwner();
     if (limit > fha::max_set_batch_entries) throw std::invalid_argument("KV scan limit exceeds 4096");
-    PrepareRead(options);
-    return instance_.scan(prefix, start_after, limit, options.scan_max_bytes, has_more);
+    const auto term = PrepareRead(options);
+    bool more = false;
+    auto result = instance_.scan(prefix, start_after, limit, options.scan_max_bytes, &more);
+    if (term) ValidateReadLease(*term);
+    if (has_more) *has_more = more;
+    return result;
 }
 void DB::Checkpoint() { CheckOwner(); instance_.snapshot(); }
 State DB::GetState() const {

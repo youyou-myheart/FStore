@@ -35,4 +35,4 @@ python3 tools/onebox.py up --build-dir build --root /tmp/fstore-onebox
 
 onebox 默认启动 1 个 FMaster、2 个 FMeta、5 个 FServer 并初始化 FHA；不足五个 FServer 会拒绝正常部署。`--legacy` 仅保留旧的存储测试集群入口，不属于正常部署模式。
 
-第一版保留固定五个投票节点，不支持 metaspace 的在线成员替换、扩 PG 或普通回收站删除。普通 PG 故障修复器跳过系统 PG：不能用用户 Chunk 的 seal/copy 流程搬迁 Paxos acceptor。某个投票节点故障时剩余多数派可继续服务；丢失投票数据后的重建需要专门的共识成员恢复流程，不能用 bootstrap 创建空 acceptor 替代。
+metaspace 保持每 PG 五副本，支持由 RecoveryMonitor 调度节点替换；系统 PG 范围和普通回收站删除仍不开放。活动 PaxosRoot 先走 ChangeMember，旧 Root 归档已确认转移后随 PG 搬迁；Manifest、Log、Checkpoint 独立路由、封存和复制。丢失投票历史不能通过 bootstrap 补成空 acceptor。完整流程见 [FHA PG 恢复](fha-pg-recovery.md)。

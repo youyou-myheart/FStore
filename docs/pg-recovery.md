@@ -1,5 +1,7 @@
 # PG 故障恢复
 
+在线节点上的单 Chunk 缺失/长度差异由同属 RecoveryMonitor 的 [Chunk 副本巡检](chunk-scrub.md) 持续处理；下面描述节点故障触发的整 PG 迁移，两者共享复制通路和限流。
+
 本版针对 FServer 故障后自动补齐 PG 副本。正常状态对应路由的 `recovering=false`；修复状态对应 `recovering=true`。修复期间停止该 PG 的新建、追加、删除和恢复，允许读取已有数据。全部 Chunk 关闭后才开始复制，完成后发布新副本列表并恢复正常状态。原 Chunk 保持 frozen 或 sealed，业务继续写入需要分配新 Chunk。
 
 ## Freeze、Seal 与 Fence
@@ -12,7 +14,7 @@
 
 首次成功关闭决定该文件版本的原因；对已 Frozen 的 Chunk 执行 Seal 不覆盖 USER_FREEZE，对已 Sealed 的 Chunk 执行 Freeze 也不覆盖 PG_REPAIR。两种操作都可重复调用，并核对可选的预期长度。修复安装会整体替换文件版本，新目标继承选定源的关闭原因。
 
-`SealChunk` 是恢复控制 RPC，必须携带匹配本地 SOURCE fence 的非零 `recovery_token`。`SealPG` 在完成数据核对后逐个调用同一存储操作。解除 PG Fence 后，原有 Sealed Chunk 仍拒绝追加，错误码为 `SEALED`；用户 Frozen Chunk 返回 `FROZEN`。旧的 `SetPGFence` RPC 保留为 `FencePG` 的兼容入口。
+整 PG 恢复中的 `SealChunk` 必须携带匹配本地 SOURCE fence 的非零 `recovery_token`。在线单 Chunk 巡检则使用 `online_repair=true` 和匹配的 ACTIVE PG epoch；它先关闭各副本当前尾部，再选择最长数据补齐，不填零或截断。`SealPG` 在完成数据核对后逐个调用恢复模式的存储操作。解除 PG Fence 后，原有 Sealed Chunk 仍拒绝追加，错误码为 `SEALED`；用户 Frozen Chunk 返回 `FROZEN`。旧的 `SetPGFence` RPC 保留为 `FencePG` 的兼容入口。
 
 仍然一个 Chunk 对应一个文件。`.open` 表示可追加，`.frozen` 是兼容的只读文件后缀，两种关闭原因通过同一文件的 `user.chunkstore.close_reason` 扩展属性区分，值为 `USER_FREEZE` 或 `PG_REPAIR`。关闭时先写属性并 fsync 文件，再 rename 和同步目录；rename 前遗留在 `.open` 文件上的属性不生效。修复先将数据和原因写入临时文件再一起原子安装，移入回收站和恢复时属性随 inode 保留。
 
@@ -87,3 +89,5 @@ PG 初始 epoch 为 0，每次完成恢复使用新的持久化恢复序号。�
 - 容量检查是登记盘的初步准入，没有整个 PG 的字节预留。FServer 当前仍向启动指定的数据目录写入，尚未实现每盘放置调度；空间不足会使复制失败并保留 repair 状态。
 - 已完成任务用于旧成员退役指令，当前保留在 `spaces.pb`；该快照仍有 16 MiB 上限。全局 1,000 万 PG 的紧凑初始放置并不意味着可以无限累积逐 PG 恢复历史，生产规模需要后续分片元数据和历史压缩。
 - PG 配置拓扑仍保护被放置范围引用的节点，自动恢复不等于自动删除历史节点配置。退役副本的数据也不自动进入回收站。
+
+metaspace 使用专门的五副本恢复路径，至少需要三个健康旧位置；活动 Root 先 ChangeMember，终止 Root 归档后复制。它的 DRAINING 和 token/epoch 状态保存在 `.meta_space/fence-PG_ID`，不与普通 Chunk 的 `.pg_control` 混用。见 [FHA PG 恢复](fha-pg-recovery.md)。

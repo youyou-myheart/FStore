@@ -138,4 +138,9 @@ SpaceChunk SpaceClient::open_chunk(std::string_view id) const {
     const auto validated = detail::validate_located_chunk(response, space_, id);
     return make_chunk(response.chunk(), validated.endpoints);
 }
+master::wire::FinalizeChunkResponse SpaceClient::finalize_chunk(std::string_view id, std::uint64_t length, bool pending) const {
+    master::wire::FinalizeChunkRequest request;
+    request.set_space(space_); request.set_chunk_id(std::string(id)); request.set_length(length); request.set_freeze_pending(pending);
+    return meta_ ? meta_->finalize_chunk(request) : master_.finalize_chunk(request);
+}
 } // namespace chunkstore

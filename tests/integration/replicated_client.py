@@ -39,9 +39,9 @@ def verify(nodes):
     cli(replicas, "append", key, 0, 0, "-", data=data, errors=[
         a.endpoint + " ack 5", b.endpoint + " ack 5", c.endpoint + " RPC error"])
     c.start()
-    # The two full replicas may seal. The short one must stay writable.
-    cli(replicas, "freeze", key, length, errors=[
-        a.endpoint + " ack 5", b.endpoint + " ack 5", c.endpoint + " chunk error (15)"])
+    # Two exact-length acknowledgements satisfy quorum; the short replica
+    # remains writable until recovery closes and repairs it.
+    assert cli(replicas, "freeze", key, length) == b"5\n"
     cli(replicas, "create", key, length, errors=[
         a.endpoint + " ack frozen", b.endpoint + " ack frozen", c.endpoint + " ack open"])
     assert cli(replicas, "append", key, 0, 0, "-", data=data) == b"0 5\n"

@@ -35,12 +35,12 @@ FMeta 的主备进程与五个存储投票节点是两种角色。例如两个 F
 | 层 | 类型 / 文件 | 职责和接口 |
 |---|---|---|
 | Shard | `meta::Shard` / `src/fmeta/fmeta_shard.hpp` | `create_blob`、`allocate_blobs`（旧布局）、`allocate_chunks`、`get_blob`、`list_blob_chunks`、`locate_chunk`；以及用户 `put_kv/delete_kv/write_kv/get_kv/scan_kv`，全部通过 KV 层读写 |
-| KV | `kv::DB` / `src/kv/replicated_kv.hpp` | `Put/Delete/Write/Get/Scan/ReadBarrier/Checkpoint/GetState`；编码 KV 操作，封装强读/本地读 |
+| KV | `kv::DB` / `src/kv/replicated_kv.hpp` | `Put/Delete/Write/Get/Scan/CheckReadLease/ValidateReadLease/Checkpoint/GetState`；编码 KV 操作，封装强读/本地读 |
 | FHA | `fha::Instance` / `src/fha/fha_instance.hpp` | 选主、续租、退主、propose、追日志、恢复；协调日志多数派持久化与 FSM apply |
 | LOG | `ShardJournal` / `src/fha/fha_manifest.hpp` | 有边界的日志记录、Manifest、checkpoint 引用和持久化 |
 | FSM | `Fsm/KvFsm` / `src/fha/fha_fsm.hpp` | apply、内存查询、snapshot、restore；不负责选主或网络复制 |
 
-写路径是 `Shard → KV 编码 → FHA → LOG 多数派持久化 → FSM apply → 返回`。FHA 调度日志和 FSM，不把选主、propose 这些接口暴露为业务 Shard 接口。正常读通过 KV 的读屏障后读取 FHA 所管理的已应用 FSM，显式 Local 才允许陈旧读。Shard 额外读取只读的拓扑投影规划副本位置，不能修改集群配置。
+写路径是 `Shard → KV 编码 → FHA → LOG 多数派持久化 → FSM apply → 返回`。FHA 调度日志和 FSM，不把选主、propose 这些接口暴露为业务 Shard 接口。正常 Blob 元数据读先检查 leader 和有效读 Lease，再访问已应用 FSM；用户 KV Get/Scan 还在读后复查角色、Lease 和 term。显式 Local 才允许陈旧读，详见 [读 Lease](fha-read-lease.md)。Shard 额外读取只读的拓扑投影规划副本位置，不能修改集群配置。
 
 `ShardService`（`src/shard/shard_service.hpp`）是位于这些层之上的 RPC/线程组装层，负责路由、生命周期和维护调度；每个固定 OS worker 依次创建 `FHA Instance → KV DB → 业务 Shard`，反序销毁。FHA 核心库不依赖 FMaster/FMeta 业务模块。旧 `fha::Shard`、`master::BlobCatalog`、`fha::ControlService` 仅作为源代码兼容别名保留，新实现使用上述名称。RPC 名称、shard_id、日志/备份格式和已有 KV key 不变；C++ 库需重新编译。
 
@@ -155,7 +155,7 @@ auto data = chunk.read(0, 5);
 
 ## 同步、故障和第一版边界
 
-FMaster 的配置变更先在独立 FHA/KV 达到 3/5 持久化并 apply，然后更新内存投影和本地备份。FConfigSync 仅由配置 leader 发送，每轮先做 FHA 读屏障，默认每 500 ms 并行推送，单目标 RPC 超时 1 s。每个 FMeta 独立维护已 ACK 的配置基线：首次同步发送全量，后续按基线计算到当前版本的增量，可以跨越多个中间版本。无配置变化时只发送目标版本、CRC32C 和最新 FServer 健康观测；不复制/序列化完整 SpaceCatalog，也不在 FMeta 重装配置、重写备份或重建 workers。
+FMaster 的配置变更先在独立 FHA/KV 达到 3/5 持久化并 apply，然后更新内存投影和本地备份。FConfigSync 仅由配置 leader 发送，每轮先检查 FHA leader 读 Lease，默认每 500 ms 并行推送，单目标 RPC 超时 1 s。每个 FMeta 独立维护已 ACK 的配置基线：首次同步发送全量，后续按基线计算到当前版本的增量，可以跨越多个中间版本。无配置变化时只发送目标版本、CRC32C 和最新 FServer 健康观测；不复制/序列化完整 SpaceCatalog，也不在 FMeta 重装配置、重写备份或重建 workers。
 
 增量按 protobuf 字段号递归编码：标量字段替换/清除，message 字段递归修改，repeated message 按位置修改并支持追加/缩短。因此新增一个 PG override 或修改其 epoch 不会重传整个 Space 的 PG 清单。位置只在指定基线上有意义；请求包含 `base_revision/base_checksum` 和目标 `revision/checksum`，FMeta 先在临时副本上合并、验证最终校验值及配置约束，再调用 Store 应用。CRC32C 用于发现数据/基线不一致，不是身份认证。
 
@@ -223,7 +223,7 @@ operator_timeout_ms: 120000
 3. 如果源是 Leader，先持久化切主尝试，再向目标发起 `Campaign`；下一轮确认目标成为新 Leader。丢失 RPC 回复时等待观测，最短 3 秒后重试。
 4. 目标追平并且不再移除当前 Leader 时，提交移除源节点和完成状态。
 
-FMaster 在修改前使用拓扑 revision CAS 和 FHA quorum barrier，任务、重试意图和最近一次结果都随拓扑进入复制 KV。备用 FMaster 接管后，从持久化 Operator 和新收集的观测继续。失败或超时保留当前所有承载，不会因一次 RPC 失败移除旧副本；副本检查器随后可安全清理多余实例。人工修改同一 Shard 的 hosts 会使原任务取消，不会覆盖人工修改。无可用目标、未追平或缺少可靠 Leader 观测时等待。
+FMaster 在修改前使用拓扑 revision CAS 和 FHA leader 读 Lease 检查，任务、重试意图和最近一次结果都随拓扑进入复制 KV。备用 FMaster 接管后，从持久化 Operator 和新收集的观测继续。失败或超时保留当前所有承载，不会因一次 RPC 失败移除旧副本；副本检查器随后可安全清理多余实例。人工修改同一 Shard 的 hosts 会使原任务取消，不会覆盖人工修改。无可用目标、未追平或缺少可靠 Leader 观测时等待。
 
 `list` / `metas` 的 `fmetas` 观测包含确认的 `topology_revision`、每个 Shard 的 Leader/slot/Manifest/LSN 和查询错误。`schedulers` 返回策略、active、last、sequence、完成/失败计数；`last.result` 说明完成、超时或外部修改取消。FMeta 进程 ready 仅表示配置有效，调度推进还需要对应 Shard 的有效状态。
 

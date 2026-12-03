@@ -131,7 +131,7 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
         if (space.system()) {
             require(space.name() == metaspace::name && space.spec().replicas() == metaspace::replicas &&
                 space.spec().chunk_size() == metaspace::chunk_bytes && space.routing_version() == 0 &&
-                state.blob_sequences().empty() && state.overrides().empty() && state.ranges_size() == 1 &&
+                state.blob_sequences().empty() && state.ranges_size() == 1 &&
                 state.ranges(0).begin() == metaspace::pg_begin && state.ranges(0).end() == global_pg_count &&
                 state.ranges(0).candidates_size() == static_cast<int>(metaspace::replicas) &&
                 space.initial_pgs() == metaspace::pg_count, "invalid system metaspace");
@@ -229,7 +229,7 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
         require(failed_members.size() < old_members.size(), "recovery has no surviving source");
         for (const auto& node : old_members) require(new_members.contains(node) || failed_members.contains(node), "unrecorded removed replica");
         require(job.cursor().empty() || ((job.phase() == wire::SEALING || job.phase() == wire::COPYING || job.phase() == wire::VERIFYING) &&
-                job.cursor().size() == 30 && valid_storage_chunk_id(job.cursor()) && ChunkId::parse(job.cursor()).pg() == job.pg_id()), "invalid recovery cursor");
+                (job.space_name() == metaspace::name ? job.cursor().size() <= 128 && job.cursor().find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == job.cursor().npos && metaspace::pg(job.cursor()) == job.pg_id() : job.cursor().size() == 30 && valid_storage_chunk_id(job.cursor()) && ChunkId::parse(job.cursor()).pg() == job.pg_id())), "invalid recovery cursor");
         if (job.phase() != wire::RECOVERED) require(pending.emplace(job.space_name(), job.pg_id()).second, "overlapping PG recoveries");
         if (job.phase() != wire::RECOVERED) {
             auto blocked = job.old_pg(); blocked.set_recovering(true);

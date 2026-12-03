@@ -17,7 +17,9 @@ public:
     virtual ~Fsm() = default;
     virtual void validate(std::string_view command) const = 0;
     virtual void apply(std::uint64_t lsn, std::string_view command) = 0;
+    using SnapshotSink = std::function<void(std::string_view)>;
     virtual std::string snapshot() const = 0;
+    virtual void snapshot_to(const SnapshotSink& sink) const { const auto bytes = snapshot(); sink(bytes); }
     virtual void restore(std::uint64_t lsn, std::string_view snapshot) = 0;
     virtual std::uint64_t last_applied() const = 0;
 };
@@ -56,6 +58,7 @@ public:
     void validate(std::string_view command) const override;
     void apply(std::uint64_t lsn, std::string_view command) override;
     std::string snapshot() const override;
+    void snapshot_to(const SnapshotSink&) const override;
     // restore(0, {}) resets the initial empty state. Every other restore must
     // supply a complete snapshot whose embedded LSN matches the argument.
     void restore(std::uint64_t lsn, std::string_view snapshot) override;

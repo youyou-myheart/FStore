@@ -1,4 +1,7 @@
 #include "fmaster/fmaster_recovery.hpp"
+#include "fmaster/fmaster_scrub.hpp"
+#include "fmaster/fmaster_metadata_recovery.hpp"
+#include "common/metaspace.hpp"
 #include "chunk.pb.h"
 #include "common/rpc/chunk_wire_state.hpp"
 #include <brpc/channel.h>
@@ -36,12 +39,16 @@ void equal_inventory(const data::PGInventoryResponse& a, const data::PGInventory
 }
 struct RecoveryMonitor::Impl {
     Store& store;
+    ShardService* fha;
     std::chrono::milliseconds grace, interval, timeout;
     std::jthread thread;
-    Impl(Store& value, std::chrono::milliseconds delay, std::chrono::milliseconds period, std::chrono::milliseconds rpc_timeout)
-        : store(value), grace(delay), interval(period), timeout(rpc_timeout) {
+    std::unique_ptr<ChunkScrubber> scrubber;
+    Impl(Store& value, std::chrono::milliseconds delay, std::chrono::milliseconds period, std::chrono::milliseconds rpc_timeout,
+         std::chrono::milliseconds scrub_interval, unsigned scrub_pages, ShardService* control)
+        : store(value), fha(control), grace(delay), interval(period), timeout(rpc_timeout) {
         if (grace.count() <= 0 || interval.count() <= 0 || timeout.count() <= 0 || timeout.count() > INT_MAX) throw std::invalid_argument("invalid recovery timeouts");
         thread = std::jthread([this](std::stop_token stop) { run(stop); });
+        scrubber = std::make_unique<ChunkScrubber>(store, scrub_interval, timeout, scrub_pages);
     }
     template<class Request, class Response>
     Response call(const std::string& endpoint, const Request& request,
@@ -87,6 +94,10 @@ struct RecoveryMonitor::Impl {
         return result;
     }
     void step(const wire::PGRecovery& job, std::stop_token stop) {
+        if (job.space_name() == metaspace::name) {
+            if (!fha) throw std::runtime_error("metaspace recovery requires topology FHA");
+            recover_metadata_pg(store, *fha, job, timeout, stop); return;
+        }
         std::vector<wire::ReplicaTarget> sources, targets;
         for (const auto& node : job.new_pg().replicas()) {
             (contains(job.old_pg(), node.server_id()) ? sources : targets).push_back(node);
@@ -151,7 +162,8 @@ struct RecoveryMonitor::Impl {
         }
     }
 };
-RecoveryMonitor::RecoveryMonitor(Store& store, std::chrono::milliseconds grace, std::chrono::milliseconds interval, std::chrono::milliseconds timeout)
-    : impl_(std::make_unique<Impl>(store, grace, interval, timeout)) {}
+RecoveryMonitor::RecoveryMonitor(Store& store, std::chrono::milliseconds grace, std::chrono::milliseconds interval, std::chrono::milliseconds timeout,
+                                 std::chrono::milliseconds scrub_interval, unsigned scrub_pages, ShardService* fha)
+    : impl_(std::make_unique<Impl>(store, grace, interval, timeout, scrub_interval, scrub_pages, fha)) {}
 RecoveryMonitor::~RecoveryMonitor() = default;
 }

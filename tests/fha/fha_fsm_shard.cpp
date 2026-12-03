@@ -1,3 +1,4 @@
+#include "support/lease_clock.hpp"
 #include "fha/fha_instance.hpp"
 #include "support/unit.hpp"
 
@@ -21,7 +22,7 @@ struct Directory {
 class Peer final : public Replica {
 public:
     bool available = true;
-    std::size_t mutations = 0;
+    std::size_t mutations = 0, range_bytes = 0;
     std::string tracked_command;
     bool acknowledged = false;
     explicit Peer(const std::filesystem::path& path) : storage_(path) {}
@@ -30,6 +31,9 @@ public:
     }
     View read(const std::string& id) override { online(); return storage_.read(id); }
     Head head(const std::string& id) override { online(); return storage_.head(id); }
+    RangeView read_range(const std::string& id, std::uint64_t offset, std::uint64_t length) override {
+        online(); auto value = storage_.read_range(id, offset, length); range_bytes += value.data.size(); return value;
+    }
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) override {
         ++mutations; online(); storage_.write(id, offset, data, seal);
         if (!tracked_command.empty() && data.find(tracked_command) != data.npos) acknowledged = true;
@@ -39,6 +43,7 @@ private:
     void online() const { if (!available) throw Unavailable("peer offline"); }
 };
 struct Cluster {
+    test::LeaseClock clock;
     Directory directory;
     std::vector<std::shared_ptr<Replica>> replicas;
     Cluster() {
@@ -60,6 +65,36 @@ struct Cluster {
         return count;
     }
 };
+void incremental_tail_transfers_only_new_committed_bytes() {
+    Cluster c; Instance primary(c.replicas, "root", "a", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    primary.bootstrap(); primary.campaign();
+    for (unsigned i = 0; i < 64; ++i) primary.propose(encode_set("key-" + std::to_string(i), std::string(4096, 'x')));
+    Instance follower(c.replicas, "root", "b", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    follower.catch_up(); check(follower.status().last_applied == 64, "initial incremental recovery lost data");
+    const auto transferred = [&] { std::size_t n = 0; for (unsigned i = 0; i < 5; ++i) n += c.peer(i).range_bytes; return n; };
+    const auto initial = transferred();
+    for (unsigned i = 0; i < 10; ++i) follower.catch_up();
+    check(transferred() == initial, "idle tail retransferred old Manifest or Log payloads");
+    primary.propose(encode_set("new", "value")); follower.catch_up();
+    check(follower.get("new") == "value" && transferred() - initial < 1024, "one new entry caused full-log transfer");
+    primary.snapshot(); primary.propose(encode_set("after", "checkpoint")); follower.catch_up();
+    check(follower.get("after") == "checkpoint", "checkpoint interrupted incremental cursor");
+    primary.campaign(); primary.propose(encode_set("new-term", "ok")); follower.catch_up();
+    check(follower.get("new-term") == "ok", "manifest change did not reset incremental cursor");
+}
+
+void user_records_certify_preceding_commits_for_changed_read_quorum() {
+    Cluster c; Instance primary(c.replicas, "root", "a", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    primary.bootstrap(); primary.campaign(); c.online(3, false); c.online(4, false);
+    primary.propose(encode_set("one", "1")); primary.propose(encode_set("two", "2"));
+    c.online(0, false); c.online(1, false); c.online(3, true); c.online(4, true);
+    Instance follower(c.replicas, "root", "b", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    follower.catch_up();
+    check(follower.get("one") == "1" && !follower.get("two"), "busy log failed to certify only the prior committed LSN");
+    c.online(0, true); c.online(1, true); primary.heartbeat(); c.online(0, false); c.online(1, false);
+    follower.catch_up(); check(follower.get("two") == "2", "heartbeat failed to certify the final entry");
+}
+
 class SpyFsm final : public Fsm {
 public:
     KvFsm kv;
@@ -82,8 +117,8 @@ void user_and_internal_operations_dispatch_separately() {
     Cluster c;
     auto primary_fsm = std::make_unique<SpyFsm>(); auto* primary = primary_fsm.get();
     auto standby_fsm = std::make_unique<SpyFsm>(); auto* standby = standby_fsm.get();
-    Instance leader(c.replicas, "root-dispatch", "leader", 4096, std::move(primary_fsm));
-    Instance follower(c.replicas, "root-dispatch", "follower", 4096, std::move(standby_fsm));
+    Instance leader(c.replicas, "root-dispatch", "leader", 4096, std::move(primary_fsm), &c.clock);
+    Instance follower(c.replicas, "root-dispatch", "follower", 4096, std::move(standby_fsm), &c.clock);
     leader.bootstrap(); leader.campaign();
     const auto put = encode_set("keep", "FJM1-StepDown-is-user-value");
     c.track(put); primary->before_apply = [&] { check(c.acknowledged() >= 3, "user apply preceded quorum"); };
@@ -121,7 +156,7 @@ void proposal_applies_only_after_quorum() {
     Cluster c;
     auto machine = std::make_unique<SpyFsm>();
     auto* spy = machine.get();
-    Instance leader(c.replicas, "root-order", "leader", 4096, std::move(machine));
+    Instance leader(c.replicas, "root-order", "leader", 4096, std::move(machine), &c.clock);
     leader.bootstrap(); leader.campaign();
     const auto command = encode_set("key", "value");
     c.track(command);
@@ -135,8 +170,8 @@ void proposal_applies_only_after_quorum() {
 
 void follower_tails_without_storage_mutations() {
     Cluster c;
-    Instance leader(c.replicas, "root-tail", "leader", 4096, std::make_unique<KvFsm>());
-    Instance follower(c.replicas, "root-tail", "follower", 4096, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-tail", "leader", 4096, std::make_unique<KvFsm>(), &c.clock);
+    Instance follower(c.replicas, "root-tail", "follower", 4096, std::make_unique<KvFsm>(), &c.clock);
     unit::expect<Unavailable>([&] { (void)follower.get("key"); });
     leader.bootstrap();
     check(!follower.catch_up(), "empty root produced an initialized follower");
@@ -162,7 +197,7 @@ void checkpoint_rollover_and_restart_recovery() {
     std::string final;
     std::uint64_t slot = 0;
     {
-        Instance leader(c.replicas, "root-snapshot", "leader", 2048, std::make_unique<KvFsm>());
+        Instance leader(c.replicas, "root-snapshot", "leader", 2048, std::make_unique<KvFsm>(), &c.clock);
         leader.bootstrap(); leader.campaign();
         leader.propose(encode_set("stable", "preserved"));
         const auto first_log = leader.observe()->log_id;
@@ -172,21 +207,21 @@ void checkpoint_rollover_and_restart_recovery() {
             if (i == 8) leader.snapshot();
         }
         check(leader.observe()->log_id != first_log, "test did not exercise a LogChunk rollover");
-        Instance follower(c.replicas, "root-snapshot", "follower", 2048, std::make_unique<KvFsm>());
+        Instance follower(c.replicas, "root-snapshot", "follower", 2048, std::make_unique<KvFsm>(), &c.clock);
         const auto before = c.mutations();
         follower.catch_up();
         check(c.mutations() == before && follower.status().last_applied == 19 && follower.get("key") == final &&
               follower.get("stable") == "preserved", "checkpoint plus rolled log tail failed to restore follower");
         slot = leader.status().slot;
     }
-    Instance restarted(c.replicas, "root-snapshot", "restarted", 2048, std::make_unique<KvFsm>());
+    Instance restarted(c.replicas, "root-snapshot", "restarted", 2048, std::make_unique<KvFsm>(), &c.clock);
     unit::expect<Unavailable>([&] { (void)restarted.get("key"); });
     const auto recovery = restarted.campaign();
     check(recovery.root.slot > slot && recovery.recovery.has_checkpoint && recovery.recovery.checkpoint_lsn == 10 &&
           restarted.status().leader && restarted.status().last_applied == 19 && restarted.get("key") == final &&
           restarted.get("stable") == "preserved", "campaign returned leadership before checkpoint and log replay");
     check(restarted.propose(encode_set("key", "after restart")) == 20, "restart lost the next LSN");
-    Instance fresh_follower(c.replicas, "root-snapshot", "fresh-follower", 2048, std::make_unique<KvFsm>());
+    Instance fresh_follower(c.replicas, "root-snapshot", "fresh-follower", 2048, std::make_unique<KvFsm>(), &c.clock);
     const auto before = c.mutations();
     fresh_follower.catch_up();
     check(c.mutations() == before && fresh_follower.get("key") == "after restart" &&
@@ -198,7 +233,7 @@ void failed_apply_demotes_and_replays_before_leadership() {
     Cluster c;
     auto machine = std::make_unique<SpyFsm>();
     auto* spy = machine.get();
-    Instance leader(c.replicas, "root-apply-fail", "leader", 4096, std::move(machine));
+    Instance leader(c.replicas, "root-apply-fail", "leader", 4096, std::move(machine), &c.clock);
     leader.bootstrap(); leader.campaign();
     const auto command = encode_set("committed", "recover me");
     c.track(command);
@@ -222,8 +257,8 @@ void failed_apply_demotes_and_replays_before_leadership() {
 
 void minority_append_never_applies_before_recovery() {
     Cluster c;
-    Instance leader(c.replicas, "root-minority", "leader", 4096, std::make_unique<KvFsm>());
-    Instance follower(c.replicas, "root-minority", "follower", 4096, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-minority", "leader", 4096, std::make_unique<KvFsm>(), &c.clock);
+    Instance follower(c.replicas, "root-minority", "follower", 4096, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign();
     leader.propose(encode_set("key", "committed"));
     follower.catch_up();
@@ -250,7 +285,7 @@ void minority_append_never_applies_before_recovery() {
 
 void invalid_or_opaque_requests_do_not_write() {
     Cluster c;
-    Instance leader(c.replicas, "root-invalid", "leader", 4096, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-invalid", "leader", 4096, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign();
     const auto before = c.mutations();
     unit::expect<Corrupt>([&] { leader.propose("not a command"); });
@@ -260,7 +295,7 @@ void invalid_or_opaque_requests_do_not_write() {
           leader.status().last_applied == 0, "rejected input wrote data or demoted the leader");
     check(leader.propose(encode_set("valid", "value")) == 1 && leader.get("valid") == "value",
           "invalid input poisoned the active generation");
-    Instance opaque(c.replicas, "root-opaque", "opaque", 4096);
+    Instance opaque(c.replicas, "root-opaque", "opaque", 4096, nullptr, &c.clock);
     opaque.bootstrap(); opaque.campaign();
     unit::expect<Conflict>([&] { opaque.propose(encode_set("key", "value")); });
     unit::expect<Conflict>([&] { opaque.catch_up(); });
@@ -270,7 +305,7 @@ void invalid_or_opaque_requests_do_not_write() {
 
 void configured_capacity_rejections_keep_leadership() {
     Cluster c;
-    Instance leader(c.replicas, "root-capacity", "leader", 1024, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-capacity", "leader", 1024, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign();
     const auto before = c.mutations();
     const auto large_command = encode_set("large", std::string(1100, 'x'));
@@ -281,9 +316,11 @@ void configured_capacity_rejections_keep_leadership() {
         check(leader.propose(encode_set(std::to_string(i), std::string(200, static_cast<char>('a' + i)))) == i + 1,
               "individually fitting command failed");
     }
-    const auto before_snapshot = c.mutations();
-    unit::expect<std::invalid_argument>([&] { leader.snapshot(); });
-    check(c.mutations() == before_snapshot && leader.status().leader && leader.status().last_lsn == 4 &&
+    leader.snapshot();
+    Instance follower(c.replicas, "root-capacity", "follower", 1024, std::make_unique<KvFsm>(), &c.clock);
+    follower.catch_up();
+    check(follower.get("3") == std::string(200, 'd'), "segmented snapshot did not restore");
+    check(leader.status().leader && leader.status().last_lsn == 4 &&
           leader.status().last_applied == 4 && leader.get("3") == std::string(200, 'd'),
           "oversized snapshot changed state, wrote data, or demoted leader");
     check(leader.propose(encode_set("3", "small")) == 5, "oversized snapshot poisoned the generation");
@@ -292,9 +329,9 @@ void configured_capacity_rejections_keep_leadership() {
 void pending_activation_reports_progress_without_applying() {
     Cluster c;
     constexpr std::uint64_t capacity = 4096;
-    Instance leader(c.replicas, "root-pending", "leader", capacity, std::make_unique<KvFsm>());
-    Instance follower(c.replicas, "root-pending", "follower", capacity, std::make_unique<KvFsm>());
-    Instance fresh(c.replicas, "root-pending", "fresh", capacity, std::make_unique<KvFsm>());
+    Instance leader(c.replicas, "root-pending", "leader", capacity, std::make_unique<KvFsm>(), &c.clock);
+    Instance follower(c.replicas, "root-pending", "follower", capacity, std::make_unique<KvFsm>(), &c.clock);
+    Instance fresh(c.replicas, "root-pending", "fresh", capacity, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap();
     const auto elected = leader.campaign();
     leader.propose(encode_set("key", "baseline"));
@@ -334,7 +371,8 @@ void pending_activation_reports_progress_without_applying() {
 }
 
 int main() {
-    return unit::run({{"user_and_internal_operations_dispatch_separately", user_and_internal_operations_dispatch_separately},
+    return unit::run({{"incremental tail and cursor reset", incremental_tail_transfers_only_new_committed_bytes},
+        {"busy user records carry commit watermarks", user_records_certify_preceding_commits_for_changed_read_quorum},{"user_and_internal_operations_dispatch_separately", user_and_internal_operations_dispatch_separately},
         {"proposal_applies_only_after_quorum", proposal_applies_only_after_quorum},
         {"follower_tails_without_storage_mutations", follower_tails_without_storage_mutations},
         {"checkpoint_rollover_and_restart_recovery", checkpoint_rollover_and_restart_recovery},

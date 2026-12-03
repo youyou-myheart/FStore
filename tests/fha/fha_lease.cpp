@@ -9,6 +9,22 @@ using unit::check;
 namespace {
 const auto start = ProgressLease::Clock::time_point{} + 10s;
 
+void leader_read_deadline_and_term() {
+    LeaderLease lease; const ReadTerm first{7, 100}, next{8, 0};
+    lease.begin(first);
+    unit::expect<Conflict>([&] { lease.check(10s); });
+    check(lease.renew(first, 10s, 10s + 100ms), "successful append did not grant lease");
+    check(lease.check(10s + 499ms) == first, "lease lost its term");
+    unit::expect<Conflict>([&] { lease.check(10s + 500ms); });
+    check(!lease.renew(first, 11s, 11s + 500ms), "delayed ACK granted a fresh lease");
+    lease.begin(next);
+    check(!lease.renew(first, 12s, 12s), "old term ACK renewed new membership");
+    check(lease.renew(next, 12s, 12s) && lease.check(12s) == next, "config epoch/slot reset confused lease");
+    lease.revoke(); unit::expect<Conflict>([&] { lease.check(12s); });
+    unit::expect<Conflict>([&] { lease.renew(next, LeaseClock::Time::max(), LeaseClock::Time::max()); });
+    unit::expect<Conflict>([&] { lease.renew(next, 14s, 13s); });
+}
+
 void startup_grace_and_exact_deadline() {
     ProgressLease lease(1000ms, start);
     check(!lease.position() && lease.deadline() == start + 1000ms, "startup has no grace window");
@@ -124,7 +140,8 @@ void elapsed_extremes_saturate_without_overflow() {
 }
 
 int main() {
-    return unit::run({{"startup_grace_and_exact_deadline", startup_grace_and_exact_deadline},
+    return unit::run({{"leader lease deadline, late ACK and term", leader_read_deadline_and_term},
+        {"startup_grace_and_exact_deadline", startup_grace_and_exact_deadline},
         {"only_quorum_progress_renews", only_quorum_progress_renews},
         {"rollover_and_new_primary", rollover_and_new_primary},
         {"failures_and_old_timestamps", failures_and_old_timestamps},

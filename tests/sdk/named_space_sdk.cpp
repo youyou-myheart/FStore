@@ -1,4 +1,5 @@
 #include "sdk/fmeta_distributed_client.hpp"
+#include "sdk/blob_writer.hpp"
 #include "support/unit.hpp"
 #include <algorithm>
 #include <iostream>
@@ -45,7 +46,23 @@ int main(int argc, char** argv) {
         crossing[0].set_key(keys[shards[0]][0]); crossing[0].set_value("must-not-apply");
         crossing[1].set_key(keys[shards[1]][0]); crossing[1].set_value("must-not-apply");
         unit::expect<std::invalid_argument>([&] { client.Write(crossing); });
+        chunkstore::BlobWriter writer(argv[1], "logs", "writer/blob", "writer-create");
+        writer.append("abc");
+        const auto abandoned = writer.chunk_id();
+        const auto old_route = client.locate_chunk(abandoned).chunk();
+        chunkstore::ClientOptions writer_options; writer_options.pg_epoch = old_route.pg().epoch();
+        // Real storage rejection on one healthy replica; the other two append.
+        chunkstore::ChunkClient(old_route.pg().replicas(0).endpoint(), writer_options).freeze_chunk(abandoned, 3);
+        writer.append("def"); writer.close();
+        const auto replacement = writer.chunk_id();
+        check(abandoned != replacement && writer.length() == 6, "real BlobWriter did not replace the failed Chunk");
         const auto verify = [&] {
+            const auto chunks = client.list_blob_chunks(writer.seq_id());
+            check(chunks.chunk_ids_size() == 2 && chunks.closed_chunks_size() == 2, "Blob extents lost during takeover");
+            for (const auto& extent : chunks.closed_chunks()) check(extent.length() == 3, "logical boundary changed");
+            check(chunkstore::read_blob_chunk(client, abandoned, 0, 3).to_string() == "abc" &&
+                  chunkstore::read_blob_chunk(client, replacement, 0, 3).to_string() == "def", "Blob prefix/replacement data differs");
+            unit::expect<std::out_of_range>([&] { chunkstore::read_blob_chunk(client, abandoned, 3, 3); });
             for (const auto& [key, value] : values) check(client.Get(key) == std::optional(value), "KV changed after failure");
             for (const auto& [name, seq] : blobs) {
                 check(client.get_blob(name).blob().seq_id() == seq, "name index changed");

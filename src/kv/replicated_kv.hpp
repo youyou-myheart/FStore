@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fha/fha_fsm.hpp"
+#include "fha/fha_lease.hpp"
 
 namespace chunkstore::fha { class Instance; }
 namespace chunkstore::kv {
@@ -60,14 +61,17 @@ public:
     std::optional<std::string> Get(std::string_view key, ReadOptions options = {});
     std::vector<Entry> Scan(std::string_view prefix, std::optional<std::string_view> start_after,
                             std::size_t limit, ReadOptions options = {}, bool* has_more = nullptr);
-    // Establish one quorum barrier for several subsequent Local reads in the
-    // same synchronous owner-thread operation. This is not a lasting read lease.
+    // Blob reads check once before touching the owner-thread FSM. KV reads
+    // validate the returned term again before publishing their result.
+    fha::ReadTerm CheckReadLease();
+    void ValidateReadLease(fha::ReadTerm term);
+    // Compatibility name: now only checks the local lease, never writes IO.
     void ReadBarrier();
     void Checkpoint();
     State GetState() const;
 private:
     void CheckOwner() const;
-    void PrepareRead(ReadOptions options);
+    std::optional<fha::ReadTerm> PrepareRead(ReadOptions options);
     fha::Instance& instance_;
     const std::thread::id owner_ = std::this_thread::get_id();
 };

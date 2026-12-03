@@ -30,6 +30,7 @@ std::uint64_t number(std::string_view value) {
 }
 std::string blob_key(std::uint64_t seq) { return "fmaster/blob/" + hex(seq); }
 std::string chunk_prefix(std::uint64_t seq) { return "fmaster/chunk/" + hex(seq) + "/"; }
+std::string extent_key(std::string_view id) { return "fmaster/extent/" + std::string(id); }
 std::string batch_key(std::uint64_t seq, std::uint64_t cursor) { return "fmaster/batch/" + hex(seq) + "/" + hex(cursor); }
 std::uint64_t cursor_of(std::string_view id) { return hash_chunk_index(ChunkId::parse(id).index); }
 void token_valid(std::string_view token) {
@@ -59,12 +60,15 @@ struct Shard::Impl {
     std::optional<std::uint64_t> pool_id;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
     std::string layout;
+    DedupOptions dedup;
+    unsigned backfill_prefix = 0;
+    std::string backfill_cursor;
 
     Impl(kv::DB& database, const master::Store& t, std::uint32_t shard_id, std::uint32_t count,
          std::vector<std::pair<std::uint32_t, std::uint32_t>> owned, std::string identity,
-         std::uint32_t version, std::optional<std::uint32_t> space, std::optional<std::uint64_t> pool)
+         std::uint32_t version, std::optional<std::uint32_t> space, std::optional<std::uint64_t> pool, DedupOptions options)
         : db(database), store(t), id(shard_id), buckets(count), routing_version(version), space_id(space), pool_id(pool), ranges(std::move(owned)),
-          layout(pool ? "FMP1:" + identity + "|pool=" + hex(*pool) : (version == 2 ? "FMB2:" : "FMB1:") + identity) {
+          layout(pool ? "FMP1:" + identity + "|pool=" + hex(*pool) : (version == 2 ? "FMB2:" : "FMB1:") + identity), dedup(std::move(options)) {
         if (version == 2) {
             if (id < 1 || id > 256 || !space || *space > 255 || !ranges.empty() || identity.empty()) throw std::invalid_argument("invalid named shard identity");
             return;
@@ -127,9 +131,15 @@ struct Shard::Impl {
         if (!db.GetState().leader) throw Error(routing_version == 2 ? data::NOT_LEADER : data::CONFLICT, "Blob operation requires this shard's leader");
         layout_valid();
     }
-    void read_barrier(bool stale = false) {
-        if (!stale) { primary(); db.ReadBarrier(); }
-        else layout_valid();
+    std::optional<fha::ReadTerm> read_lease(bool stale = false) {
+        std::optional<fha::ReadTerm> term;
+        if (!stale) {
+            if (!db.GetState().leader) throw Error(routing_version == 2 ? data::NOT_LEADER : data::CONFLICT, "read requires this shard's leader");
+            term = db.CheckReadLease();
+        }
+        // Even the layout key is an FSM read, so check authorization first.
+        layout_valid();
+        return term;
     }
     void seq_valid(std::uint64_t seq) const {
         if (!seq || seq > ChunkId::max_sequence) throw Error(data::INVALID_ARGUMENT, "invalid 48-bit Blob sequence");
@@ -173,6 +183,8 @@ struct Shard::Impl {
             store.locate_allocated_chunk(request, saved.space_id(), current);
             same_space(saved, current.chunk().space());
             chunk.CopyFrom(current.chunk()); response.set_revision(current.revision());
+            if (const auto extent = read(extent_key(chunk.chunk_id())))
+                *chunk.mutable_closed() = decode<data::ChunkExtent>(*extent);
         }
     }
     void commit(kv::WriteBatch& entries) {
@@ -213,16 +225,43 @@ struct Shard::Impl {
     void initialize(data::Blob& info) const {
         info.set_shard_id(id); info.set_revision(1); info.set_created_unix_ms(now_ms());
     }
+    std::uint64_t dedup_now() const { return dedup.now_ms ? dedup.now_ms() : now_ms(); }
+    static std::string expiry_key(std::string_view key) { return "fmaster/dedup-expiry/" + std::string(key); }
+    static std::string gc_key(std::string_view key, std::uint64_t expires) { return "fmaster/dedup-gc/" + hex(expires) + "/" + std::string(key); }
+    bool expired(std::string_view key) const {
+        const auto value = read(expiry_key(key));
+        return value && number(*value) <= dedup_now();
+    }
+    void expire_at(std::string_view key, kv::WriteBatch& batch) const {
+        const auto expiry = expiry_key(key);
+        if (const auto previous = read(expiry)) batch.Delete(gc_key(key, number(*previous)));
+        if (!dedup.retention_ms) { batch.Delete(expiry); return; }
+        const auto now = dedup_now();
+        if (dedup.retention_ms > UINT64_MAX - now) throw Error(data::INVALID_ARGUMENT, "dedup expiry overflow");
+        const auto deadline = now + dedup.retention_ms;
+        batch.Put(expiry, hex(deadline)); batch.Put(gc_key(key, deadline), "");
+    }
+    void backfill_expiration(unsigned limit, kv::WriteBatch& batch) {
+        if (!dedup.retention_ms || backfill_prefix >= (space_id ? 2u : 1u)) return;
+        const auto prefix = backfill_prefix == 0 ? std::string("fmaster/request/") : request_prefix();
+        bool more = false;
+        const auto entries = db.Scan(prefix, backfill_cursor.empty() ? std::nullopt : std::optional<std::string_view>(backfill_cursor),
+                                     limit, {kv::ReadConsistency::Local, 64 * 1024}, &more);
+        for (const auto& entry : entries) if (!read(expiry_key(entry.key))) expire_at(entry.key, batch);
+        // Cursor publication is deferred until the batch commits by the caller.
+        if (more && !entries.empty()) backfill_cursor = entries.back().key;
+        else { ++backfill_prefix; backfill_cursor.clear(); }
+    }
     template<class Request, class Response>
     bool replay(const Request& request, std::string_view operation, Response& response) {
         token_valid(request.request_id());
         if (request.request_id().empty()) return false;
         const auto bytes = read("fmaster/request/" + request.request_id());
-        if (!bytes) return false;
+        if (!bytes || expired("fmaster/request/" + request.request_id())) return false;
         const auto signature = std::string(operation) + ':' + request.SerializeAsString();
         const auto header = hex(signature.size()) + signature;
         if (!bytes->starts_with(header)) throw Error(data::CONFLICT, "request_id was already used with different parameters");
-        read_barrier();
+        read_lease();
         response = decode<Response>(bytes->substr(header.size()));
         return true;
     }
@@ -231,7 +270,9 @@ struct Shard::Impl {
                   kv::WriteBatch& entries) const {
         if (request.request_id().empty()) return;
         const auto signature = std::string(operation) + ':' + request.SerializeAsString();
-        entries.Put("fmaster/request/" + request.request_id(), hex(signature.size()) + signature + response.SerializeAsString());
+        const auto key = "fmaster/request/" + request.request_id();
+        entries.Put(key, hex(signature.size()) + signature + response.SerializeAsString());
+        expire_at(key, entries);
     }
     template<class Response> void record_chunks(const data::Blob& info, const Response& response,
                                                std::uint64_t start, kv::WriteBatch& entries) {
@@ -250,9 +291,33 @@ struct Shard::Impl {
 
 Shard::Shard(kv::DB& db, const master::Store& store, std::uint32_t shard_id, std::uint32_t bucket_count,
     std::vector<std::pair<std::uint32_t, std::uint32_t>> owned_ranges, std::string layout_identity,
-    std::uint32_t routing_version, std::optional<std::uint32_t> space_id, std::optional<std::uint64_t> pool_id)
-    : impl_(std::make_unique<Impl>(db, store, shard_id, bucket_count, std::move(owned_ranges), std::move(layout_identity), routing_version, space_id, pool_id)) {}
+    std::uint32_t routing_version, std::optional<std::uint32_t> space_id, std::optional<std::uint64_t> pool_id, DedupOptions dedup)
+    : impl_(std::make_unique<Impl>(db, store, shard_id, bucket_count, std::move(owned_ranges), std::move(layout_identity), routing_version, space_id, pool_id, std::move(dedup))) {}
 Shard::~Shard() = default;
+unsigned Shard::collect_expired_requests(unsigned limit) {
+    if (!limit || limit > 512) throw std::invalid_argument("invalid dedup collection batch");
+    auto& s = *impl_; s.primary();
+    constexpr std::string_view prefix = "fmaster/dedup-gc/";
+    const auto records = s.db.Scan(prefix, std::nullopt, limit, {kv::ReadConsistency::Local, 64 * 1024});
+    kv::WriteBatch batch; unsigned count = 0; const auto now = s.dedup_now();
+    for (const auto& entry : records) {
+        const auto suffix = std::string_view(entry.key).substr(prefix.size());
+        if (suffix.size() <= 17 || suffix[16] != '/') throw kv::Corrupt("invalid dedup expiration index");
+        const auto expires = number(suffix.substr(0, 16));
+        if (expires > now) break;
+        const auto key = suffix.substr(17); const auto expiry = s.expiry_key(key);
+        if (!key.starts_with("fmaster/request/") && !key.starts_with("fuser/")) throw kv::Corrupt("invalid dedup target");
+        const auto current = s.read(expiry);
+        if (current && number(*current) == expires) { batch.Delete(key); batch.Delete(expiry); }
+        batch.Delete(entry.key); ++count;
+    }
+    const auto previous_prefix = s.backfill_prefix; const auto previous_cursor = s.backfill_cursor;
+    try {
+        s.backfill_expiration(limit, batch);
+        if (!batch.Empty()) s.db.Write(batch);
+    } catch (...) { s.backfill_prefix = previous_prefix; s.backfill_cursor = previous_cursor; throw; }
+    return count;
+}
 
 void Shard::create_blob(const data::CreateBlobRequest& request, data::CreateBlobResponse& response) {
     auto& s = *impl_; s.primary();
@@ -319,7 +384,7 @@ void Shard::allocate_chunks(const data::AllocateChunksRequest& request, data::Al
         if (const auto prior = s.read(batch_key(info.seq_id(), request.start_cursor()))) {
             result = decode<data::AllocateChunksResponse>(*prior);
             if (result.chunks_size() != static_cast<int>(count)) throw Error(data::CONFLICT, "cursor already allocated with another batch size");
-            s.read_barrier();
+            s.read_lease();
             kv::WriteBatch entries;
             s.remember(request, "chunks", result, entries);
             s.refresh_routes(result, info);
@@ -344,7 +409,7 @@ void Shard::allocate_chunks(const data::AllocateChunksRequest& request, data::Al
 }
 
 void Shard::get_blob(const data::GetBlobRequest& request, data::GetBlobResponse& response) {
-    auto& s = *impl_; s.read_barrier(request.allow_stale());
+    auto& s = *impl_; s.read_lease(request.allow_stale());
     data::GetBlobResponse result; result.mutable_status();
     auto sequence = request.seq_id();
     if (!request.blob_name().empty()) {
@@ -364,7 +429,7 @@ void Shard::list_blob_chunks(const data::ListBlobChunksRequest& request, data::L
     auto& s = *impl_;
     const auto limit = request.limit() ? request.limit() : 100;
     if (limit > 1024) throw Error(data::INVALID_ARGUMENT, "Chunk page limit must be at most 1024");
-    s.read_barrier(request.allow_stale());
+    s.read_lease(request.allow_stale());
     data::ListBlobChunksResponse result; result.mutable_status();
     *result.mutable_blob() = s.blob(request.seq_id(), request.space(), request.pool());
     const auto prefix = chunk_prefix(request.seq_id());
@@ -378,6 +443,8 @@ void Shard::list_blob_chunks(const data::ListBlobChunksRequest& request, data::L
         if (chunk.seq_id != request.seq_id() || chunk.space_id != result.blob().space_id() ||
             entries[i].key != prefix + hex(hash_chunk_index(chunk.index))) throw kv::Corrupt("invalid persisted Chunk index");
         result.add_chunk_ids(entries[i].value);
+        if (const auto extent = s.read(extent_key(entries[i].value)))
+            *result.add_closed_chunks() = decode<data::ChunkExtent>(*extent);
     }
     if (entries.size() > limit) result.set_next_after_cursor(cursor_of(entries[count - 1].value));
     const auto status = s.db.GetState(); result.set_applied_lsn(status.last_applied); result.set_leader(status.leader);
@@ -387,7 +454,7 @@ void Shard::list_blob_chunks(const data::ListBlobChunksRequest& request, data::L
 void Shard::locate_chunk(const data::LocateChunkRequest& request, data::LocateChunkResponse& response) {
     auto& s = *impl_;
     const auto chunk = ChunkId::parse(request.chunk_id());
-    s.read_barrier();
+    s.read_lease();
     const auto info = s.blob(chunk.seq_id, request.name(), request.pool());
     const auto saved = s.read(chunk_prefix(chunk.seq_id) + hex(hash_chunk_index(chunk.index)));
     if (chunk.space_id != info.space_id() || !saved || *saved != request.chunk_id()) {
@@ -396,7 +463,35 @@ void Shard::locate_chunk(const data::LocateChunkRequest& request, data::LocateCh
     data::LocateChunkResponse result;
     auto planned = request; planned.set_name(info.space_name());
     s.store.locate_allocated_chunk(planned, info.space_id(), result); s.same_space(info, result.chunk().space());
+    if (const auto extent = s.read(extent_key(request.chunk_id())))
+        *result.mutable_chunk()->mutable_closed() = decode<data::ChunkExtent>(*extent);
     response.Swap(&result);
+}
+
+void Shard::finalize_chunk(const data::FinalizeChunkRequest& request, data::FinalizeChunkResponse& response) {
+    auto& s = *impl_; s.primary();
+    const auto id = ChunkId::parse(request.chunk_id());
+    auto info = s.blob(id.seq_id, request.space(), request.pool());
+    const auto allocated = s.read(chunk_prefix(id.seq_id) + hex(hash_chunk_index(id.index)));
+    if (id.space_id != info.space_id() || !allocated || *allocated != request.chunk_id())
+        throw Error(data::NOT_FOUND, "Chunk ID has not been allocated in this Blob");
+    if (request.length() > info.spec().chunk_size()) throw Error(data::INVALID_ARGUMENT, "logical length exceeds Chunk capacity");
+    data::FinalizeChunkResponse result; result.mutable_status();
+    auto* extent = result.mutable_closed();
+    extent->set_chunk_id(request.chunk_id()); extent->set_length(request.length()); extent->set_freeze_pending(request.freeze_pending());
+    const auto key = extent_key(request.chunk_id());
+    if (const auto previous = s.read(key)) {
+        const auto saved = decode<data::ChunkExtent>(*previous);
+        if (saved.chunk_id() != request.chunk_id()) throw kv::Corrupt("invalid Chunk extent identity");
+        if (saved.length() != request.length()) throw Error(data::CONFLICT, "finalized Chunk length cannot change");
+        if (!saved.freeze_pending() || request.freeze_pending()) {
+            s.read_lease(); *extent = saved; response.Swap(&result); return;
+        }
+    }
+    if (info.revision() == UINT64_MAX) throw Error(data::CONFLICT, "Blob metadata revision exhausted");
+    info.set_revision(info.revision() + 1);
+    kv::WriteBatch entries; entries.Put(key, extent->SerializeAsString()); entries.Put(blob_key(id.seq_id), info.SerializeAsString());
+    s.commit(entries); response.Swap(&result);
 }
 void Shard::put_kv(const wire::KVPutRequest& request, wire::KVWriteResponse& response) {
     wire::KVWriteRequest write; write.set_space(request.space()); write.set_pool(request.pool()); write.set_request_id(request.request_id());
@@ -411,7 +506,7 @@ void Shard::delete_kv(const wire::KVDeleteRequest& request, wire::KVWriteRespons
 void Shard::write_kv(const wire::KVWriteRequest& request, wire::KVWriteResponse& response) {
     auto& s = *impl_; s.primary();
     const auto space = s.scope(request.space(), request.pool());
-    if (request.mutations_size() < 1 || request.mutations_size() > 4094 || request.ByteSizeLong() > fha::max_chunk_bytes - 4096)
+    if (request.mutations_size() < 1 || request.mutations_size() > 4090 || request.ByteSizeLong() > fha::max_chunk_bytes - 4096)
         throw Error(data::INVALID_ARGUMENT, "KV batch exceeds mutation or encoded size limits");
     token_valid(request.request_id());
     for (const auto& item : request.mutations()) {
@@ -421,9 +516,9 @@ void Shard::write_kv(const wire::KVWriteRequest& request, wire::KVWriteResponse&
     }
     const auto signature = request.request_id().empty() ? std::string{} : request.SerializeAsString();
     const auto dedup = s.request_prefix() + request.request_id();
-    if (!request.request_id().empty()) if (const auto previous = s.read(dedup)) {
+    if (!request.request_id().empty()) if (const auto previous = s.read(dedup); previous && !s.expired(dedup)) {
         if (previous->size() < 16 || previous->substr(16) != signature) throw Error(data::CONFLICT, "KV request_id reused with different content");
-        s.read_barrier(); wire::KVWriteResponse result; result.mutable_status(); result.set_shard_id(s.id); result.set_lsn(number(previous->substr(0, 16)));
+        s.read_lease(); wire::KVWriteResponse result; result.mutable_status(); result.set_shard_id(s.id); result.set_lsn(number(previous->substr(0, 16)));
         response.Swap(&result); return;
     }
     const auto applied = s.db.GetState().last_applied;
@@ -434,22 +529,24 @@ void Shard::write_kv(const wire::KVWriteRequest& request, wire::KVWriteResponse&
         if (item.operation() == wire::KVMutation::DELETE) batch.Delete(key); else batch.Put(key, item.value());
     }
     if (!s.read(layout_key)) batch.Put(layout_key, s.layout);
-    if (!request.request_id().empty()) batch.Put(dedup, hex(applied + 1) + signature);
+    if (!request.request_id().empty()) { batch.Put(dedup, hex(applied + 1) + signature); s.expire_at(dedup, batch); }
     const auto lsn = s.db.Write(batch);
     wire::KVWriteResponse result; result.mutable_status(); result.set_shard_id(s.id); result.set_lsn(lsn); response.Swap(&result);
 }
 void Shard::get_kv(const wire::KVGetRequest& request, wire::KVGetResponse& response) {
-    auto& s = *impl_; s.owns_key(s.scope(request.space(), request.pool()), request.key()); s.read_barrier(request.allow_stale());
+    auto& s = *impl_; s.owns_key(s.scope(request.space(), request.pool()), request.key()); const auto term = s.read_lease(request.allow_stale());
     wire::KVGetResponse result; result.mutable_status(); result.set_shard_id(s.id);
     if (const auto value = s.read(s.user_prefix() + request.key())) { result.set_found(true); result.set_value(*value); }
-    const auto state = s.db.GetState(); result.set_leader(state.leader); result.set_applied_lsn(state.last_applied); response.Swap(&result);
+    const auto state = s.db.GetState(); result.set_leader(state.leader); result.set_applied_lsn(state.last_applied);
+    if (term) s.db.ValidateReadLease(*term);
+    response.Swap(&result);
 }
 void Shard::scan_kv(const wire::KVScanRequest& request, wire::KVScanResponse& response) {
     auto& s = *impl_; (void)s.scope(request.space(), request.pool());
     if (request.shard_id() != s.id) throw Error(data::WRONG_SHARD, "Scan targets another shard");
     const auto limit = request.limit() ? request.limit() : 100;
     if (limit > 1024) throw Error(data::INVALID_ARGUMENT, "KV scan limit must be at most 1024");
-    s.read_barrier(request.allow_stale()); const auto base = s.user_prefix();
+    const auto term = s.read_lease(request.allow_stale()); const auto base = s.user_prefix();
     std::optional<std::string> after;
     if (request.has_start_after()) after = base + request.start_after();
     bool more = false;
@@ -459,6 +556,8 @@ void Shard::scan_kv(const wire::KVScanRequest& request, wire::KVScanResponse& re
     const auto count = std::min<std::size_t>(limit, entries.size());
     for (std::size_t i = 0; i < count; ++i) { auto* item = result.add_entries(); item->set_key(entries[i].key.substr(base.size())); item->set_value(entries[i].value); }
     if (more && count) result.set_next_after(result.entries(static_cast<int>(count - 1)).key());
-    const auto state = s.db.GetState(); result.set_leader(state.leader); result.set_applied_lsn(state.last_applied); response.Swap(&result);
+    const auto state = s.db.GetState(); result.set_leader(state.leader); result.set_applied_lsn(state.last_applied);
+    if (term) s.db.ValidateReadLease(*term);
+    response.Swap(&result);
 }
 } // namespace chunkstore::meta

@@ -6,14 +6,68 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
+#include "fha/fha_storage.hpp"
 
 namespace chunkstore::fha {
+
+// HeaderV3 protocol constants. Every candidate fences the predecessor and
+// waits takeover_grace before serving. Clock rates must stay within +/-10%:
+// 1000/1.1 ms > 500/0.9 ms. Wall-clock offsets do not participate.
+inline constexpr auto read_lease_duration = std::chrono::milliseconds(500);
+inline constexpr auto takeover_grace = std::chrono::milliseconds(1000);
+struct ReadTerm {
+    std::uint64_t config_epoch = 0, slot = 0;
+    bool operator==(const ReadTerm&) const = default;
+};
+
+class LeaseClock {
+public:
+    using Time = std::chrono::nanoseconds;
+    virtual ~LeaseClock() = default;
+    virtual Time now() const = 0;
+    virtual void wait_until(Time deadline) = 0;
+    static LeaseClock& system(); // Linux CLOCK_BOOTTIME includes host suspend.
+};
+
+// Owner-thread local read authorization. Follower progress remains separate.
+class LeaderLease {
+public:
+    void begin(ReadTerm term) { term_ = term; revoke(); }
+    void revoke() { valid_ = false; }
+    bool renew(ReadTerm term, LeaseClock::Time sent, LeaseClock::Time confirmed) {
+        if (term != term_) return false;
+        if (sent < LeaseClock::Time::zero() || confirmed < sent || sent > LeaseClock::Time::max() - read_lease_duration) {
+            revoke();
+            throw Conflict("invalid read lease clock interval");
+        }
+        const auto deadline = sent + read_lease_duration;
+        if (confirmed >= deadline) { revoke(); return false; }
+        sent_ = sent; deadline_ = deadline; valid_ = true; return true;
+    }
+    bool valid(LeaseClock::Time now) const { return valid_ && now >= sent_ && now < deadline_; }
+    bool recently_renewed(LeaseClock::Time now, LeaseClock::Time interval) const {
+        return valid(now) && now - sent_ < interval;
+    }
+    ReadTerm check(LeaseClock::Time now) const {
+        if (!valid(now)) throw Conflict("leader read lease expired; wait for a successful log renewal");
+        return term_;
+    }
+private:
+    ReadTerm term_;
+    LeaseClock::Time sent_{}, deadline_{};
+    bool valid_ = false;
+};
 
 struct ProgressPosition {
     std::uint64_t slot = 0;
     std::uint64_t log_sequence = 0;
     std::uint64_t length = 0;
-    auto operator<=>(const ProgressPosition&) const = default;
+    std::uint64_t config_epoch = 0;
+    auto operator<=>(const ProgressPosition& other) const {
+        return std::tie(config_epoch, slot, log_sequence, length) <=> std::tie(other.config_epoch, other.slot, other.log_sequence, other.length);
+    }
+    bool operator==(const ProgressPosition&) const = default;
 };
 
 // Local progress-based failure detector, NOT a linearizable read lease.

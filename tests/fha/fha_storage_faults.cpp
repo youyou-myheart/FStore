@@ -18,13 +18,14 @@ namespace {
 // or claim to reproduce power-loss persistence from the kernel page cache.
 enum class SyncFailure { None, File, Directory };
 struct Calls {
-    unsigned writes = 0, syncs = 0, file_syncs = 0, directory_syncs = 0;
+    unsigned reads = 0, writes = 0, syncs = 0, file_syncs = 0, directory_syncs = 0;
     unsigned write_interrupts = 0, sync_interrupts = 0;
     std::size_t short_write_limit = std::numeric_limits<std::size_t>::max();
     std::size_t fail_after_bytes = std::numeric_limits<std::size_t>::max();
     std::size_t written = 0;
     int write_error = 0; // Zero means a zero-progress return, otherwise errno.
     SyncFailure sync_failure = SyncFailure::None;
+    unsigned fail_sync_number = 0;
 };
 thread_local Calls* armed = nullptr;
 struct Inject {
@@ -50,6 +51,18 @@ void check_latched(fha::FileReplica& replica) {
     unit::expect<fha::Unavailable>([&] { replica.head("log"); });
     unit::expect<fha::Unavailable>([&] { replica.write("log", 4, "replacement"); });
     unit::expect<fha::Unavailable>([&] { replica.create("blocked", 32); });
+}
+
+void hot_append_and_stat_do_not_read_history() {
+    Directory root; fha::FileReplica replica(root.path); replica.create("log", 4 * 1024 * 1024);
+    (void)replica.head("log"); const std::string record(4096, 'x');
+    Inject injection;
+    for (unsigned i = 0; i < 1024; ++i) {
+        replica.write("log", i * record.size(), record);
+        check(replica.head("log").length == (i + 1) * record.size(), "cached tail was not published");
+    }
+    check(injection.calls.reads == 0 && injection.calls.file_syncs == 1024,
+          "hot append/Stat read historical payloads or skipped durability");
 }
 
 void interrupted_and_short_syscalls_complete_record() {
@@ -130,6 +143,26 @@ void append_sync_error_latches_and_recovers_uncertain_record() {
     check(restarted.read("log").data == "safeuncertain!", "uncertain exact retry duplicated or replaced the frame");
 }
 
+void paxos_creation_guards_recover_each_failed_durability_barrier() {
+    for (unsigned barrier = 1; barrier <= 4; ++barrier) {
+        Directory root;
+        {
+            fha::FileReplica replica(root.path);
+            {
+                Inject injection; injection.calls.fail_sync_number = barrier;
+                unit::expect<fha::Unavailable>([&] { replica.create_paxos("root", 8192); });
+                check(injection.calls.syncs == barrier, "wrong Paxos creation durability barrier");
+            }
+            check_latched(replica);
+        }
+        fha::FileReplica restarted(root.path);
+        restarted.create_paxos("root", 8192);
+        check(fs::exists(root.path / "root.paxos"), "Paxos creation guard missing after retry");
+        fs::remove(root.path / "root.meta");
+        unit::expect<fha::Conflict>([&] { restarted.create_paxos("root", 8192); });
+    }
+}
+
 void create_sync_errors_never_acknowledge_publication() {
     for (const auto failure : {SyncFailure::File, SyncFailure::Directory}) {
         Directory root;
@@ -198,6 +231,11 @@ void seal_sync_error_never_acknowledges_and_still_fences_after_recovery() {
 extern "C" ssize_t __real_pwrite(int, const void*, std::size_t, off_t);
 extern "C" int __real_fsync(int);
 
+extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
+extern "C" ssize_t __wrap_pread(int fd, void* buffer, std::size_t count, off_t offset) {
+    if (armed) ++armed->reads;
+    return __real_pread(fd, buffer, count, offset);
+}
 extern "C" ssize_t __wrap_pwrite(int fd, const void* buffer, std::size_t count, off_t offset) {
     if (!armed) return __real_pwrite(fd, buffer, count, offset);
     ++armed->writes;
@@ -215,6 +253,7 @@ extern "C" ssize_t __wrap_pwrite(int fd, const void* buffer, std::size_t count, 
 extern "C" int __wrap_fsync(int fd) {
     if (!armed) return __real_fsync(fd);
     ++armed->syncs;
+    if (armed->fail_sync_number == armed->syncs) { errno = EIO; return -1; }
     struct stat status{};
     if (::fstat(fd, &status) != 0) return -1;
     const bool directory = S_ISDIR(status.st_mode);
@@ -229,7 +268,8 @@ extern "C" int __wrap_fsync(int fd) {
 }
 
 int main() {
-    return unit::run({
+    return unit::run({{"hot append and Stat avoid historical reads", hot_append_and_stat_do_not_read_history},
+        {"paxos_creation_guards_recover_each_failed_durability_barrier", paxos_creation_guards_recover_each_failed_durability_barrier},
         {"interrupted_and_short_syscalls_complete_record", interrupted_and_short_syscalls_complete_record},
         {"partial_write_error_or_zero_progress_never_acknowledges", partial_write_error_or_zero_progress_never_acknowledges},
         {"append_sync_error_latches_and_recovers_uncertain_record", append_sync_error_latches_and_recovers_uncertain_record},

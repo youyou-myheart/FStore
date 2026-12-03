@@ -128,7 +128,7 @@ PGInventory::Guard PGInventory::guard(std::string_view id, std::uint64_t epoch, 
             throw WriteUnavailable("recovery token or PG role mismatch");
         }
     } else if (g.epoch != epoch || g.mode == PGMode::Target || g.mode == PGMode::Retired ||
-               (g.mode == PGMode::Source && (access == PGAccess::Append || access == PGAccess::Namespace || access == PGAccess::Repair || access == PGAccess::Snapshot))) {
+               (g.mode == PGMode::Source && (access == PGAccess::Append || access == PGAccess::Namespace || access == PGAccess::Repair || access == PGAccess::Snapshot || access == PGAccess::ScrubSeal))) {
         throw WriteUnavailable("stale PG epoch or PG recovery fence; refresh the route");
     }
     return result;

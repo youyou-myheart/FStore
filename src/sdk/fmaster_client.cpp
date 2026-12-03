@@ -260,4 +260,9 @@ wire::LocateChunkResponse Client::locate_chunk(const wire::LocateChunkRequest& r
     return response;
 }
 
+wire::FinalizeChunkResponse Client::finalize_chunk(const wire::FinalizeChunkRequest& request) const {
+    wire::FinalizeChunkResponse response; brpc::Controller call;
+    impl_->stub.FinalizeChunk(&call, &request, &response, nullptr); check_response(call, response); return response;
+}
+
 } // namespace chunkstore::master

@@ -164,10 +164,10 @@ struct Cluster {
     Cluster() {
         for (unsigned i = 0; i < 5; ++i) nodes.push_back(std::make_unique<MetaNode>(directory.path / std::to_string(i)));
     }
-    std::unique_ptr<Master> master(const std::string& node, bool kv = true, master::Store* store = nullptr) {
+    std::unique_ptr<Master> master(const std::string& node, bool kv = true, master::Store* store = nullptr, std::uint64_t capacity = 16384) {
         control::Config config;
-        config.set_node_id(node); config.set_bucket_count(16); config.set_capacity(16384);
-        config.set_rpc_timeout_ms(50); config.set_automatic_election(false); config.set_kv_fsm(kv); config.set_replicate_configuration(false);
+        config.set_node_id(node); config.set_bucket_count(16); config.set_capacity(capacity);
+        config.set_rpc_timeout_ms(capacity > 16384 ? 1000 : 50); config.set_automatic_election(false); config.set_kv_fsm(kv); config.set_replicate_configuration(false);
         config.set_heartbeat_interval_ms(100); config.set_election_timeout_ms(1000);
         for (const auto& voter : nodes) config.add_meta_endpoints(voter->endpoint);
         for (unsigned i = 0; i < 2; ++i) {
@@ -197,6 +197,79 @@ void explicit_step_down_and_takeover() {
     b->call(&control::FhaService_Stub::StepDown, request, wire::UNAVAILABLE);
     check(!b->status().shard().leader(), "failed StepDown retained local leadership");
     b->set("key", "unsafe", 1, wire::CONFLICT);
+}
+
+void membership_rpc_redirect_and_takeover() {
+    Cluster cluster; auto primary = cluster.master("member-primary"), standby = cluster.master("member-standby");
+    MetaNode replacement(cluster.directory.path / "replacement");
+    primary->bootstrap(); primary->campaign(); primary->set("committed", "before"); primary->snapshot();
+    const auto before = primary->status().shard();
+    control::ChangeMemberRequest request;
+    request.set_shard_id(1); request.set_change_id("replace-voter-e"); request.set_epoch(1);
+    request.set_old_root(before.root_chunk_id()); request.set_new_root("root-1-config-1");
+    request.set_manifest_id(before.manifest_id()); request.set_excluded(16);
+    for (unsigned i = 0; i < 5; ++i) {
+        request.add_old_members(cluster.nodes[i]->endpoint);
+        request.add_new_members(i == 4 ? replacement.endpoint : cluster.nodes[i]->endpoint);
+    }
+    standby->call(&control::FhaService_Stub::ChangeMember, request, wire::CONFLICT);
+    auto invalid = request; invalid.set_excluded(31);
+    primary->call(&control::FhaService_Stub::ChangeMember, invalid, wire::INVALID_ARGUMENT);
+    const auto changed = primary->call(&control::FhaService_Stub::ChangeMember, request);
+    check(changed.shard().root_chunk_id() == request.new_root() && changed.shard().config_epoch() == 1 &&
+        changed.shard().members(4) == replacement.endpoint && changed.shard().leader(), "ChangeMember RPC omitted active configuration");
+    primary->call(&control::FhaService_Stub::ChangeMember, request);
+    check(primary->set("committed", "after").lsn() == 2, "member change consumed user LSN");
+    const auto elected_manifest = primary->status().shard().manifest_id();
+    auto restarted = cluster.master("member-restarted");
+    const auto retried = restarted->call(&control::FhaService_Stub::ChangeMember, request);
+    check(!retried.shard().leader() && retried.shard().manifest_id() == elected_manifest &&
+          restarted->get("committed").value() == "after", "completed ChangeMember retry forced election or missed data");
+    check(primary->set("healthy", "leader").lsn() == 3 && primary->status().shard().manifest_id() == elected_manifest,
+          "restarted follower retry fenced healthy RPC leader");
+    primary.reset(); cluster.nodes[4]->stop();
+    const auto takeover = standby->campaign();
+    check(takeover.shard().config_epoch() == 1 && takeover.shard().root_chunk_id() == request.new_root() &&
+        standby->get("committed").value() == "after", "standby did not follow old root to new members");
+    check(standby->set("continued", "yes").lsn() == 4, "new root could not serve after primary exit");
+    check(standby->status(2).shard().config_epoch() == 0, "member change leaked into another shard");
+}
+
+void membership_rpc_with_unavailable_retained_voter() {
+    Cluster cluster; auto primary = cluster.master("degraded-primary");
+    MetaNode replacement(cluster.directory.path / "replacement");
+    primary->bootstrap(); primary->campaign(); primary->set("key", "committed");
+    const auto before = primary->status().shard();
+    control::ChangeMemberRequest request;
+    request.set_shard_id(1); request.set_change_id("replace-offline-e"); request.set_epoch(1);
+    request.set_old_root(before.root_chunk_id()); request.set_new_root("root-1-degraded");
+    request.set_manifest_id(before.manifest_id()); request.set_excluded(16);
+    for (unsigned i = 0; i < 5; ++i) {
+        request.add_old_members(cluster.nodes[i]->endpoint);
+        request.add_new_members(i == 4 ? replacement.endpoint : cluster.nodes[i]->endpoint);
+    }
+    cluster.nodes[2]->stop(); cluster.nodes[4]->stop(); // C/E down, A/B/D/F remain.
+    const auto changed = primary->call(&control::FhaService_Stub::ChangeMember, request);
+    check(changed.shard().leader() && changed.shard().root_chunk_id() == request.new_root() &&
+          primary->get("key").value() == "committed", "degraded RPC destination failed to activate");
+    check(primary->set("key", "continued").lsn() == 2, "degraded RPC transfer lost ability to write");
+}
+
+void offline_storage_heartbeats_keep_manifest() {
+    Cluster cluster; auto primary = cluster.master("quorum-heartbeats");
+    primary->bootstrap(); primary->campaign(); primary->set("key", "committed");
+    const auto before = primary->status().shard();
+    fha::RpcReplica storage(cluster.nodes[0]->endpoint, 1000);
+    const auto root = storage.read(before.root_chunk_id()).data;
+    cluster.nodes[4]->stop();
+    // The real owner timer keeps appending heartbeats while one storage RPC
+    // endpoint is down. It must not consume a new Paxos slot each interval.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    const auto after = primary->status().shard();
+    check(after.leader() && after.slot() == before.slot() && after.manifest_id() == before.manifest_id() &&
+          storage.read(before.root_chunk_id()).data == root, "offline endpoint caused heartbeat elections");
+    check(primary->set("key", "continued").lsn() == 2 && primary->get("key").value() == "continued",
+          "surviving quorum could not continue writing");
 }
 
 void startup_routing_and_error_contract() {
@@ -308,6 +381,19 @@ void binary_kv_tail_snapshot_and_shard_isolation() {
     const auto missing = restarted->get("not-present");
     check(!missing.found() && missing.last_applied() == 5, "missing-key response omitted applied position");
     check(a->get(key, 2).value() == "other-shard", "shard-one takeover altered shard two");
+}
+
+void large_kv_checkpoint_has_bounded_campaign_reply() {
+    Cluster cluster; auto a = cluster.master("large-a", true, nullptr, fha::max_chunk_bytes);
+    a->bootstrap(); a->campaign();
+    for (unsigned i = 0; i < 9; ++i) a->set("key" + std::to_string(i), std::string(1 << 20, 'a' + i));
+    a->snapshot(); a.reset();
+    auto b = cluster.master("large-b", true, nullptr, fha::max_chunk_bytes);
+    const auto result = b->campaign();
+    check(result.shard().leader() && result.shard().last_applied() == 9 && result.recovery().payload_omitted() &&
+          result.recovery().checkpoint_bytes() > fha::max_chunk_bytes && result.ByteSizeLong() < 4096,
+          "large KV Campaign tried to return its whole snapshot over one RPC");
+    check(b->get("key8").value() == std::string(1 << 20, 'i'), "bounded Campaign reply skipped restoring the actual state");
 }
 
 void opaque_mode_and_quorum_failure_contract() {
@@ -477,9 +563,12 @@ void bthread_error_release_keeps_serving_requests() {
 } // namespace
 
 int main() {
-    return unit::run({{"explicit_step_down_and_takeover", explicit_step_down_and_takeover},
+    return unit::run({{"membership_rpc_redirect_and_takeover", membership_rpc_redirect_and_takeover},{"explicit_step_down_and_takeover", explicit_step_down_and_takeover},
+        {"membership_rpc_with_unavailable_retained_voter", membership_rpc_with_unavailable_retained_voter},
+        {"offline_storage_heartbeats_keep_manifest", offline_storage_heartbeats_keep_manifest},
         {"startup_routing_and_error_contract", startup_routing_and_error_contract},
         {"binary_kv_tail_snapshot_and_shard_isolation", binary_kv_tail_snapshot_and_shard_isolation},
+        {"large KV checkpoint bounded campaign reply", large_kv_checkpoint_has_bounded_campaign_reply},
         {"opaque_mode_and_quorum_failure_contract", opaque_mode_and_quorum_failure_contract},
         {"blob_owner_dispatch_routing_and_catalog_guards", blob_owner_dispatch_routing_and_catalog_guards},
         {"bthread_error_release_keeps_serving_requests", bthread_error_release_keeps_serving_requests}});

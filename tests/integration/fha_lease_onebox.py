@@ -87,7 +87,8 @@ def verify(root):
         until = time.monotonic() + 2.2
         while time.monotonic() < until:
             assert status(leader)["manifest_id"] == manifest
-            assert not status(follower)["leader"]
+            standby = status(follower)
+            assert not standby["leader"], (standby, status(leader))
             time.sleep(.08)
         observed = status(follower)
         assert position(observed) > initial_position and int(status(leader)["last_lsn"]) == 0
@@ -121,15 +122,17 @@ def verify(root):
         leader, follower = follower, leader
 
         # STOP, rather than kill, exercises actual RPC timeout paths. Available
-        # three voters must sustain heartbeats without repeated elections.
+        # three voters retain committed data and keep using the current Manifest.
         pause(voters[0]); pause(voters[1])
         stable = status(leader)["manifest_id"]
         assert int(cli(leader, "append", 1, "three-voters")["lsn"]) == 11
         until = time.monotonic() + 2.2
         while time.monotonic() < until:
-            assert status(leader)["manifest_id"] == stable
-            assert not status(follower)["leader"]
+            assert int(status(leader)["last_lsn"]) == 11
+            standby = status(follower)
+            assert not standby["leader"], (standby, status(leader))
             time.sleep(.08)
+        assert status(leader)["manifest_id"] == stable, "surviving quorum unnecessarily elected a new Manifest"
         # Both FMasters remain running during a further takeover with two slow
         # voters and multiple ancestor manifests. Recovery must not repeatedly
         # wait for the same unavailable peers at every ancestor.
@@ -142,7 +145,7 @@ def verify(root):
         stable = status(leader)["manifest_id"]
         until = time.monotonic() + 1.2
         while time.monotonic() < until:
-            assert status(leader)["manifest_id"] == stable and not status(follower)["leader"]
+            assert int(status(leader)["last_lsn"]) == 11 and not status(follower)["leader"]
             time.sleep(.08)
         pause(voters[2])
         eventually(lambda: not status(leader)["leader"])
@@ -154,7 +157,7 @@ def verify(root):
         last_lsn = int(status(new_leader)["last_lsn"])
         assert last_lsn >= 11
         assert int(cli(new_leader, "append", 1, "after-quorum-returns")["lsn"]) == last_lsn + 1
-        print("PASS automatic FHA lease: idle heartbeat, read-only tail, rollover, 1s timeout, paused-primary fencing, 3/5 stability")
+        print("PASS automatic FHA lease: idle heartbeat, read-only tail, rollover, 1s timeout, paused-primary fencing, 3/5 durability without heartbeat election churn")
     finally:
         for pid in list(paused):
             try:

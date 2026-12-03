@@ -70,4 +70,9 @@ wire::KVScanResponse Client::scan_kv(const wire::KVScanRequest& request) const {
     impl_->stub.ScanKV(&call, &request, &response, nullptr); check(call, response); return response;
 }
 
+data::FinalizeChunkResponse Client::finalize_chunk(const data::FinalizeChunkRequest& request) const {
+    data::FinalizeChunkResponse response; brpc::Controller call;
+    impl_->stub.FinalizeChunk(&call, &request, &response, nullptr); check(call, response); return response;
+}
+
 }

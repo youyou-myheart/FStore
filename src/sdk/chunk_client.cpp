@@ -339,7 +339,7 @@ ReplicatedChunkClient::ReplicatedChunkClient(const std::vector<std::string>& end
 }
 
 template<class Operation>
-auto ReplicatedChunkClient::commit(const Operation& operation) const {
+auto ReplicatedChunkClient::commit(const Operation& operation, std::size_t required) const {
     using Value = std::invoke_result_t<Operation, const ChunkClient&, std::size_t>;
     struct Call {
         const ChunkClient* client;
@@ -376,11 +376,14 @@ auto ReplicatedChunkClient::commit(const Operation& operation) const {
     for (const auto& call : calls) {
         if (call.started) bthread_join(call.thread, nullptr);
     }
-    const auto value = calls.front().value;
-    const bool agreed = std::all_of(calls.begin(), calls.end(), [value](const Call& call) {
-        return !call.error && call.value == value;
-    });
-    if (agreed) return value;
+    if (!required) required = calls.size();
+    for (const auto& candidate : calls) {
+        if (candidate.error) continue;
+        const auto matches = std::count_if(calls.begin(), calls.end(), [&](const Call& call) {
+            return !call.error && call.value == candidate.value;
+        });
+        if (static_cast<std::size_t>(matches) >= required) return candidate.value;
+    }
 
     std::vector<ReplicaReply> replies;
     for (std::size_t i = 0; i < calls.size(); ++i) {
@@ -579,6 +582,16 @@ AppendResult ReplicatedChunkClient::append(std::string_view id, std::uint64_t of
 
 AppendResult ReplicatedChunkClient::append(std::string_view id, std::uint64_t offset,
                                            const butil::IOBuf& data, std::uint32_t wait_timeout_ms) const {
+    return append_impl(id, offset, data, wait_timeout_ms, true);
+}
+
+AppendResult ReplicatedChunkClient::append_once(std::string_view id, std::uint64_t offset,
+                                               const butil::IOBuf& data, std::uint32_t wait_timeout_ms) const {
+    return append_impl(id, offset, data, wait_timeout_ms, false);
+}
+
+AppendResult ReplicatedChunkClient::append_impl(std::string_view id, std::uint64_t offset,
+                                               const butil::IOBuf& data, std::uint32_t wait_timeout_ms, bool verify_existing) const {
     check_append(data.size(), wait_timeout_ms);
     // Prepare every attachment before starting any RPC. The immutable request and
     // each controller stay live until Join, including when a later launch fails.
@@ -617,6 +630,12 @@ AppendResult ReplicatedChunkClient::append(std::string_view id, std::uint64_t of
         }
     }
     if (all_confirmed) return {offset, data.size()};
+    if (!verify_existing) {
+        std::vector<ReplicaReply> replies;
+        for (std::size_t i = 0; i < calls.size(); ++i)
+            replies.push_back({nodes_[i].endpoint, calls[i].error ? "" : std::to_string(data.size()), calls[i].error});
+        throw ReplicaCommitError(std::move(replies), "append failed on a replica; abandon this Chunk");
+    }
 
     // Only failed range checks need a second, possibly blocking RPC. Use the
     // same parallel verifier and per-endpoint error reporting as lifecycle calls.
@@ -642,7 +661,7 @@ AppendResult ReplicatedChunkClient::append(std::string_view id, std::uint64_t of
 }
 
 std::uint64_t ReplicatedChunkClient::freeze_chunk(std::string_view id, std::uint64_t expected_length) const {
-    return commit([&](const ChunkClient& client, std::size_t) { return client.freeze_chunk(id, expected_length); });
+    return commit([&](const ChunkClient& client, std::size_t) { return client.freeze_chunk(id, expected_length); }, nodes_.size() / 2 + 1);
 }
 
 } // namespace chunkstore

@@ -7,6 +7,8 @@
 #include <charconv>
 #include <cstdint>
 #include <iostream>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -45,7 +47,7 @@ int main(int argc, char** argv) {
         if (argc < 4) throw std::invalid_argument("missing command arguments");
         const std::string_view command(argv[2]);
         const bool payload = command == "append" || command == "checkpoint";
-        const int arguments = command == "set" ? 6 : (payload || command == "get" ? 5 : 4);
+        const int arguments = command == "set" ? 6 : (payload || command == "get" || command == "change-member" ? 5 : 4);
         if (argc != arguments) throw std::invalid_argument("incorrect argument count");
         brpc::ChannelOptions options;
         options.protocol = brpc::PROTOCOL_BAIDU_STD;
@@ -68,6 +70,14 @@ int main(int argc, char** argv) {
         } else if (command == "status") {
             control::ShardRequest request; request.set_shard_id(shard_id(argv[3]));
             control::StatusResponse response; stub.Status(&call, &request, &response, nullptr); print(call, response);
+        } else if (command == "change-member") {
+            std::ifstream file(argv[4]);
+            if (!file) throw std::invalid_argument("cannot read membership request JSON");
+            std::string json((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            control::ChangeMemberRequest request;
+            if (!google::protobuf::util::JsonStringToMessage(json, &request).ok()) throw std::invalid_argument("invalid membership request JSON");
+            request.set_shard_id(shard_id(argv[3]));
+            control::StatusResponse response; stub.ChangeMember(&call, &request, &response, nullptr); print(call, response);
         } else if (command == "step-down") {
             control::ShardRequest request; request.set_shard_id(shard_id(argv[3]));
             control::StatusResponse response; stub.StepDown(&call, &request, &response, nullptr); print(call, response);
@@ -94,6 +104,7 @@ int main(int argc, char** argv) {
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n'
                   << "usage: fha_cli HOST:PORT bootstrap|campaign|step-down|status SHARD\n"
+                     "       fha_cli HOST:PORT change-member SHARD REQUEST.json\n"
                      "       fha_cli HOST:PORT set SHARD KEY VALUE\n"
                      "       fha_cli HOST:PORT get SHARD KEY  (local, possibly stale)\n"
                      "       fha_cli HOST:PORT snapshot SHARD\n"

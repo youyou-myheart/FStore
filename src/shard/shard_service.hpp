@@ -28,6 +28,9 @@ public:
                    ServiceRole role, const std::vector<std::uint32_t>& local_shards,
                    std::function<bool()> authorized = {});
     void configuration_barrier();
+    void drain_pg(const ::fstore::fha::control::v1::DrainPGRequest&);
+    void DrainPG(google::protobuf::RpcController*, const ::fstore::fha::control::v1::DrainPGRequest*,
+                 ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
     // Runtime must drain external calls before changing this metadata-only set.
     // Unchanged workers retain their FHA/FSM and leadership.
     void reconfigure(const ::fstore::fha::control::v1::Config&, const std::vector<std::uint32_t>& local_shards);
@@ -37,6 +40,8 @@ public:
                    ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
     void Campaign(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
                   ::fstore::fha::control::v1::CampaignResponse*, google::protobuf::Closure*) override;
+    void ChangeMember(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ChangeMemberRequest*,
+                      ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
     void StepDown(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
                   ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
     void Status(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
@@ -66,6 +71,7 @@ public:
     void allocate_chunks(const ::fstore::master::v1::AllocateChunksRequest&, ::fstore::master::v1::AllocateChunksResponse&);
     void get_blob(const ::fstore::master::v1::GetBlobRequest&, ::fstore::master::v1::GetBlobResponse&);
     void list_blob_chunks(const ::fstore::master::v1::ListBlobChunksRequest&, ::fstore::master::v1::ListBlobChunksResponse&);
+    void finalize_chunk(const ::fstore::master::v1::FinalizeChunkRequest&, ::fstore::master::v1::FinalizeChunkResponse&);
     void locate_chunk(const ::fstore::master::v1::LocateChunkRequest&, ::fstore::master::v1::LocateChunkResponse&);
 private:
     struct Impl;

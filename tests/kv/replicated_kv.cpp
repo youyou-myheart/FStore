@@ -1,3 +1,4 @@
+#include "support/lease_clock.hpp"
 #include "kv/replicated_kv.hpp"
 #include "fha/fha_instance.hpp"
 #include "support/unit.hpp"
@@ -25,12 +26,14 @@ class Voter final : public fha::Replica {
 public:
     explicit Voter(const std::filesystem::path& path) : file(path) {}
     bool online = true, lose_reply = false;
-    unsigned writes = 0;
+    unsigned writes = 0, reads = 0;
+    std::function<void()> after_write;
     void create(const std::string& id, std::uint64_t capacity) override { available(); file.create(id, capacity); }
-    fha::View read(const std::string& id) override { available(); return file.read(id); }
-    fha::Head head(const std::string& id) override { available(); return file.head(id); }
+    fha::View read(const std::string& id) override { available(); ++reads; return file.read(id); }
+    fha::Head head(const std::string& id) override { available(); ++reads; return file.head(id); }
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) override {
         available(); file.write(id, offset, data, seal); ++writes;
+        if (after_write) after_write();
         if (lose_reply && !seal && id.find("-l") != id.npos) throw fha::Unavailable("lost durable reply");
     }
 private:
@@ -38,6 +41,7 @@ private:
     void available() const { if (!online) throw fha::Unavailable("offline voter"); }
 };
 struct Fixture {
+    test::LeaseClock clock;
     Directory directory;
     std::array<std::shared_ptr<Voter>, 5> voters;
     std::vector<std::shared_ptr<fha::Replica>> replicas;
@@ -52,25 +56,27 @@ struct Fixture {
         db = std::make_unique<kv::DB>(*shard);
     }
     std::unique_ptr<fha::Instance> peer(const std::string& name) {
-        return std::make_unique<fha::Instance>(replicas, "kv-root", name, fha::max_chunk_bytes, std::make_unique<fha::KvFsm>());
+        return std::make_unique<fha::Instance>(replicas, "kv-root", name, fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), &clock);
     }
+    unsigned reads() const { unsigned count = 0; for (const auto& voter : voters) count += voter->reads; return count; }
     unsigned writes() const { unsigned count = 0; for (const auto& voter : voters) count += voter->writes; return count; }
 };
 
-void put_get_binary_and_read_barriers() {
+void put_get_binary_and_local_lease_checks() {
     Fixture f;
     const std::string key("k\0\xff", 3), value("v\0\xff", 3);
     check(f.db->Put(key, value) == 1 && f.db->Put("", "") == 2, "Put LSN incorrect");
-    auto writes = f.writes();
+    auto writes = f.writes(); const auto reads = f.reads();
     check(f.db->Get(key, local) == value && f.db->Get("", local) == "" && !f.db->Get("missing", local),
           "binary or missing values confused");
     check(f.writes() == writes, "Local reads wrote to voters");
-    check(f.db->Get(key) == value && f.writes() >= writes + 3, "default Get omitted quorum barrier");
+    check(f.db->Get(key) == value && f.writes() == writes, "lease Get performed quorum writes");
     writes = f.writes(); f.db->ReadBarrier();
-    check(f.writes() >= writes + 3, "explicit barrier did not reach quorum");
+    check(f.writes() == writes, "compatibility barrier wrote a log");
     writes = f.writes();
     check(f.db->Get(key, local) == value && f.db->Get("", local) == "" && f.writes() == writes,
           "multiple reads after barrier added extra quorum writes");
+    check(f.reads() == reads, "lease Get performed remote reads");
     check(f.db->GetState().last_applied == 2, "read barriers consumed business LSNs");
 }
 
@@ -95,7 +101,7 @@ void paginated_scan_consistency_and_binary_keys() {
     f.db->Write(batch);
     auto writes = f.writes();
     const auto page = f.db->Scan("a", std::nullopt, 1);
-    check(page == std::vector<kv::Entry>{{first, "one"}} && f.writes() >= writes + 3, "strong Scan omitted barrier or sorted incorrectly");
+    check(page == std::vector<kv::Entry>{{first, "one"}} && f.writes() == writes, "lease Scan wrote a log or sorted incorrectly");
     writes = f.writes();
     check(f.db->Scan("a", page.back().key, 1, local) == std::vector<kv::Entry>{{second, "two"}}, "exclusive scan cursor incorrect");
     check(f.db->Scan("a", second, 1, local).empty() && f.writes() == writes, "Local scan wrote or escaped prefix");
@@ -126,9 +132,11 @@ void follower_checkpoint_takeover_and_stale_primary_fencing() {
           "restart resurrected checkpointed deletes");
 }
 
-void quorum_loss_never_returns_a_strong_local_result() {
+void quorum_loss_permits_reads_only_until_lease_expiry() {
     Fixture f; f.db->Put("kept", "old");
     for (unsigned i = 0; i < 3; ++i) f.voters[i]->online = false;
+    check(f.db->Get("kept") == "old", "valid lease unnecessarily contacted unavailable storage");
+    f.clock.advance(fha::read_lease_duration);
     unit::expect<kv::Error>([&] { (void)f.db->Get("kept"); });
     check(f.db->Get("kept", local) == "old", "explicit Local read lost previously applied data");
     unit::expect<kv::Error>([&] { (void)f.db->Scan("", std::nullopt, 20); });
@@ -202,14 +210,78 @@ void owner_thread_checks_precede_allocations_and_io() {
     check(batch_rejected && f.writes() == writes, "owner DB accepted a foreign-owned batch");
     check(f.db->Write(batch) == 1 && f.db->Get("key") == "value", "owner stopped working after rejection");
 }
+
+void read_postcheck_rejects_expiry_role_and_term_change() {
+    for (unsigned fault = 0; fault < 3; ++fault) {
+        Fixture f; f.db->Put("key", "value");
+        const auto after_read = f.clock.reads + 2;
+        f.clock.on_read = [&](unsigned count) {
+            if (count != after_read) return;
+            f.clock.on_read = {};
+            if (fault == 0) f.clock.advance(fha::read_lease_duration);
+            else if (fault == 1) f.shard->step_down();
+            else f.shard->campaign();
+        };
+        unit::expect<kv::Conflict>([&] { (void)f.db->Get("key"); });
+        check(f.db->Get("key", local) == "value", "failed read damaged committed state");
+    }
+    Fixture f; f.db->Put("key", "value"); bool more = false;
+    const auto after_read = f.clock.reads + 2;
+    f.clock.on_read = [&](unsigned count) { if (count == after_read) f.clock.advance(fha::read_lease_duration); };
+    unit::expect<kv::Conflict>([&] { (void)f.db->Scan("", {}, 0, {}, &more); });
+    check(!more, "failed Scan published its pagination output");
+}
+
+void successful_business_writes_coalesce_background_heartbeats() {
+    Fixture f; f.db->Put("key", "value"); const auto writes = f.writes();
+    f.clock.advance(std::chrono::milliseconds(99)); f.shard->renew_lease_if_due(std::chrono::milliseconds(100));
+    check(f.writes() == writes && f.db->Get("key") == "value", "recent business write did not replace redundant heartbeat");
+    f.clock.advance(std::chrono::milliseconds(1)); f.shard->renew_lease_if_due(std::chrono::milliseconds(100));
+    check(f.writes() == writes + 5, "idle renewal missed the deadline");
+    const auto renewed = f.writes(); f.clock.advance(fha::read_lease_duration);
+    f.shard->renew_lease_if_due(std::chrono::seconds(10));
+    check(f.writes() == renewed + 5 && f.db->Get("key") == "value", "expired lease was incorrectly coalesced");
+}
+
+void late_and_failed_log_ack_do_not_extend_lease() {
+    Fixture f; f.db->Put("key", "old");
+    // Durable success may arrive after the request's read lease window.
+    bool delayed = false;
+    f.voters[0]->after_write = [&] { if (!delayed) { delayed = true; f.clock.advance(fha::read_lease_duration); } };
+    f.db->Put("key", "new"); f.voters[0]->after_write = {};
+    check(f.db->Get("key", local) == "new", "slow committed write failed to apply");
+    unit::expect<kv::Conflict>([&] { (void)f.db->Get("key"); });
+    f.shard->heartbeat(); check(f.db->Get("key") == "new", "fresh heartbeat did not restore lease");
+    for (unsigned i = 0; i < 3; ++i) f.voters[i]->lose_reply = true;
+    unit::expect<kv::Error>([&] { f.shard->heartbeat(); });
+    unit::expect<kv::Conflict>([&] { (void)f.db->Get("key"); });
+}
+
+void manual_takeover_waits_for_old_read_lease() {
+    Fixture f; f.db->Put("key", "old");
+    auto other = f.peer("candidate"); kv::DB next(*other);
+    const auto began = f.clock.time; bool saw_old_read = false;
+    f.clock.on_wait = [&](auto) {
+        check(!other->status().leader, "candidate served before old lease expired");
+        unit::expect<kv::Conflict>([&] { (void)next.Get("key"); });
+        if (f.clock.time == began) { check(f.db->Get("key") == "old", "old lease was invalidated without elapsed time"); saw_old_read = true; }
+    };
+    other->campaign(); f.clock.on_wait = {};
+    check(saw_old_read && f.clock.time >= began + fha::takeover_grace, "takeover omitted the lease drain interval");
+    next.Put("key", "new");
+    unit::expect<kv::Conflict>([&] { (void)f.db->Get("key"); });
+    check(next.Get("key") == "new", "new primary cannot serve after lease handoff");
+}
 } // namespace
 
 int main() {
-    return unit::run({{"put_get_binary_and_read_barriers", put_get_binary_and_read_barriers},
+    return unit::run({{"business writes coalesce lease heartbeats", successful_business_writes_coalesce_background_heartbeats},{"late or failed durable ACK cannot renew lease", late_and_failed_log_ack_do_not_extend_lease},{"KV postcheck rejects expiry/role/term change", read_postcheck_rejects_expiry_role_and_term_change},
+        {"manual takeover waits for old read lease", manual_takeover_waits_for_old_read_lease},
+        {"put_get_binary_and_local_lease_checks", put_get_binary_and_local_lease_checks},
         {"ordered_batch_delete_and_reuse", ordered_batch_delete_and_reuse},
         {"paginated_scan_consistency_and_binary_keys", paginated_scan_consistency_and_binary_keys},
         {"follower_checkpoint_takeover_and_stale_primary_fencing", follower_checkpoint_takeover_and_stale_primary_fencing},
-        {"quorum_loss_never_returns_a_strong_local_result", quorum_loss_never_returns_a_strong_local_result},
+        {"quorum_loss_permits_reads_only_until_lease_expiry", quorum_loss_permits_reads_only_until_lease_expiry},
         {"lost_durable_ack_recovers_whole_batch", lost_durable_ack_recovers_whole_batch},
         {"validation_and_capacity_preserve_state", validation_and_capacity_preserve_state},
         {"owner_thread_checks_precede_allocations_and_io", owner_thread_checks_precede_allocations_and_io}});

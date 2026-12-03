@@ -4,6 +4,8 @@
 #include "fha/fha_instance.hpp"
 #include "fha/fha_lease.hpp"
 #include "fha/fha_storage_rpc.hpp"
+#include "fha/fha_routing.hpp"
+#include "common/topology/fmaster_placement.hpp"
 #include "common/chunk_id.hpp"
 #include "fmeta/fmeta_shard.hpp"
 #include "kv/replicated_kv.hpp"
@@ -29,6 +31,7 @@
 #include <thread>
 
 namespace chunkstore {
+using fha::MembershipChange;
 using fha::Instance;
 using fha::InstanceStatus;
 using fha::CampaignResult;
@@ -123,6 +126,9 @@ control::Config validate_control_config(control::Config config) {
     }
     if (!config.has_capacity()) config.set_capacity(max_chunk_bytes);
     if (config.capacity() < 1024 || config.capacity() > max_chunk_bytes) throw std::invalid_argument("FHA chunk capacity must be 1024..8388608 bytes");
+    if (!config.has_checkpoint_interval_ms()) config.set_checkpoint_interval_ms(60000);
+    if (!config.has_dedup_retention_ms()) config.set_dedup_retention_ms(24ULL * 3600 * 1000);
+    if (config.checkpoint_interval_ms() && config.checkpoint_interval_ms() < 1000) throw std::invalid_argument("checkpoint interval must be zero or at least 1000ms");
     if (!config.has_heartbeat_interval_ms()) config.set_heartbeat_interval_ms(100);
     if (!config.has_election_timeout_ms()) config.set_election_timeout_ms(1000);
     if (!config.has_automatic_election()) config.set_automatic_election(true);
@@ -216,7 +222,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
         }
         void error(const std::exception& e) { last_error.assign(e.what(), std::min<std::size_t>(std::strlen(e.what()), 1023)); }
         void observe(Progress progress, Clock::time_point now) {
-            const ProgressPosition position{progress.slot, progress.log_sequence, progress.length};
+            const ProgressPosition position{progress.slot, progress.log_sequence, progress.length, progress.config_epoch};
             if (lease.observe(position, now)) {
                 observed = std::move(progress);
                 election_due.reset();
@@ -230,8 +236,8 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 static_cast<std::uint64_t>(lease.remaining(now).count()), last_error.c_str(), attempts, successes};
         }
     };
-    enum class Operation { Bootstrap, Campaign, StepDown, Status, Append, Checkpoint, Propose, LocalGet, Snapshot, ConfigurationBarrier,
-        CreateBlob, AllocateBlobs, AllocateChunks, GetBlob, ListBlobChunks, LocateChunk, CommitConfiguration, PutKV, DeleteKV, WriteKV, GetKV, ScanKV };
+    enum class Operation { DrainPG, Bootstrap, Campaign, ChangeMember, StepDown, Status, Append, Checkpoint, Propose, LocalGet, Snapshot, ConfigurationBarrier,
+        CreateBlob, AllocateBlobs, AllocateChunks, GetBlob, ListBlobChunks, FinalizeChunk, LocateChunk, CommitConfiguration, PutKV, DeleteKV, WriteKV, GetKV, ScanKV };
     struct Job {
         Operation operation;
         std::string_view data;
@@ -246,6 +252,8 @@ struct ShardService::Impl : master::ConfigurationReplication {
         wire::Code error = wire::OK;
         master_wire::Code master_error = master_wire::OK;
         std::array<char, 1024> message{};
+        const control::ChangeMemberRequest* membership = nullptr;
+        const control::DrainPGRequest* drain = nullptr;
         const CampaignResult* campaign = nullptr;
         const InstanceStatus* status = nullptr;
         const Diagnostics* diagnostics = nullptr;
@@ -273,7 +281,11 @@ struct ShardService::Impl : master::ConfigurationReplication {
         std::jthread thread;
 
         Worker(Impl& p, const control::Config& c, const control::ShardConfig& s, master::Store* attached)
-            : parent(p), config(c), spec(s), provisioning(s.provisioning()), store(attached), thread([this] { run(); }) {
+            : parent(p), config(c), spec(s), provisioning(s.provisioning()), store(attached) {
+            // Start only after every member (including routing/recovery state
+            // declared below thread) has finished initialization. Starting in
+            // thread's initializer races those later member initializers.
+            thread = std::jthread([this] { run(); });
             std::unique_lock lock(mutex);
             changed.wait(lock, [&] { return started; });
             if (startup_error[0]) throw std::runtime_error(startup_error.data());
@@ -289,6 +301,37 @@ struct ShardService::Impl : master::ConfigurationReplication {
         }
         bool configuration_owner() const { return store && config.replicate_configuration() && spec.id() == config.configuration_shard_id(); }
         std::optional<std::uint64_t> verified_configuration;
+        fha::RoutedStorage* routing = nullptr;
+        std::uint64_t routing_revision = UINT64_MAX;
+        std::uint64_t configuration_checkpoint_lsn = 0;
+        void routes(const master_wire::ConfigurationSnapshot& snapshot) {
+            if (!routing || routing_revision == snapshot.revision()) return;
+            std::vector<fha::StorageRoute> routes;
+            for (const auto& space : snapshot.catalog().spaces()) if (space.space().system()) {
+                for (std::uint32_t pg = metaspace::pg_begin; pg < global_pg_count; ++pg) {
+                    const auto placement = master::placement::group(space, pg);
+                    if (placement.replicas_size() != 5) throw Corrupt("metaspace PG lacks five positions");
+                    fha::StorageRoute route; route.pg = pg; route.epoch = placement.epoch(); route.recovering = placement.recovering();
+                    for (unsigned i = 0; i < 5; ++i) route.endpoints[i] = placement.replicas(i).endpoint();
+                    for (const auto& job : snapshot.catalog().recoveries()) if (job.pg_id() == pg && job.phase() == master_wire::RECOVERED && job.id() <= route.epoch) {
+                        for (int i = 0; i < 5; ++i) {
+                            const auto& from = job.old_pg().replicas(i).endpoint(); const auto& to = job.new_pg().replicas(i).endpoint();
+                            if (from == to) continue;
+                            for (auto& [key, value] : route.moved) { (void)key; if (value == from) value = to; }
+                            route.moved[from] = to;
+                        }
+                    }
+                    routes.push_back(std::move(route));
+                }
+            }
+            routing->update(routes); routing_revision = snapshot.revision();
+        }
+        void refresh_routes() {
+            if (!routing) return;
+            try { if (auto snapshot = store->routing_snapshot(routing_revision)) routes(*snapshot); }
+            catch (const master::Error& error) { if (error.code() != master_wire::CONFLICT) throw; }
+        }
+
         void sync_configuration(kv::DB* db, Runtime& runtime) {
             if (!configuration_owner() || !parent.configuration_active.load()) return;
             parent.configuration_leader.store(db->GetState().leader);
@@ -311,6 +354,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 }
                 if (!value || upgraded) db->Put(configuration_key, snapshot.SerializeAsString());
                 store->apply_configuration(snapshot);
+                routes(snapshot);
                 verified_configuration = snapshot.revision();
             } catch (const std::exception& error) { runtime.error(error); }
             parent.configuration_leader.store(db->GetState().leader);
@@ -326,6 +370,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
             std::optional<master_wire::AllocateChunksResponse> allocated_chunks;
             std::optional<master_wire::GetBlobResponse> found_blob;
             std::optional<master_wire::ListBlobChunksResponse> listed_chunks;
+            std::optional<master_wire::FinalizeChunkResponse> finalized_chunk;
             std::optional<master_wire::LocateChunkResponse> located_chunk;
             std::optional<meta_wire::KVWriteResponse> kv_written;
             std::optional<meta_wire::KVGetResponse> kv_found;
@@ -334,7 +379,25 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 if (parent.authorized && !parent.authorized()) throw Unavailable("FMeta configuration expired");
                 if (provisioning.load() && job.operation != Operation::Bootstrap && job.operation != Operation::Status)
                     throw master::Error(master_wire::NOT_LEADER, "Shard is awaiting initial provisioning");
+                if (job.operation != Operation::CommitConfiguration) refresh_routes();
                 switch (job.operation) {
+                    case Operation::DrainPG: {
+                        if (!routing || !job.drain || !metaspace::contains(job.drain->pg_id()) || !job.drain->recovery_token()) throw std::invalid_argument("invalid metadata PG drain");
+                        const auto state = instance.status();
+                        if (!state.leader) break;
+                        if (metaspace::pg(state.root_id) == job.drain->pg_id()) {
+                            const auto& target = routing->destination(job.drain->pg_id());
+                            MembershipChange change;
+                            change.change_id = "pgmove-" + std::to_string(job.drain->recovery_token()) + "-" + std::to_string(spec.id()) + "-" + std::to_string(state.config_epoch + 1);
+                            change.epoch = state.config_epoch + 1; change.old_root = state.root_id;
+                            change.new_root = routing->allocate_root(change.change_id, target.pg);
+                            change.manifest_id = state.manifest_id; change.old_members = state.members; change.new_members = target.endpoints;
+                            for (unsigned i = 0; i < 5; ++i) if (std::find(job.drain->failed_endpoints().begin(), job.drain->failed_endpoints().end(), state.members[i]) != job.drain->failed_endpoints().end()) change.excluded |= 1u << i;
+                            instance.change_member(change);
+                        }
+                        instance.heartbeat(); // Relocates active Manifest/Log off all draining PGs.
+                        status = instance.status(); break;
+                    }
                     case Operation::CommitConfiguration: {
                         if (!configuration_owner() || !db || !job.configuration) throw Conflict("configuration shard unavailable");
                         if (!db->GetState().leader) throw Conflict("configuration writes require the FHA configuration-shard leader");
@@ -345,6 +408,13 @@ struct ShardService::Impl : master::ConfigurationReplication {
                             job.configuration->revision() != job.expected_revision + 1 ||
                             current.layout_identity() != job.configuration->layout_identity()) throw Conflict("FHA configuration revision changed; retry after refresh");
                         job.lsn = db->Put(configuration_key, job.configuration->SerializeAsString());
+                        // PG recovery advances many configuration records. Bound
+                        // the materialized takeover history before draining the
+                        // configuration FHA's own active Chunk.
+                        if (parent.role == ServiceRole::Topology && job.lsn - configuration_checkpoint_lsn >= 64) {
+                            db->Checkpoint(); configuration_checkpoint_lsn = job.lsn;
+                        }
+                        routes(*job.configuration);
                         break;
                     }
                     case Operation::Bootstrap: instance.bootstrap(); status = instance.status(); break;
@@ -354,6 +424,21 @@ struct ShardService::Impl : master::ConfigurationReplication {
                         sync_configuration(db, runtime); status = instance.status();
                         runtime.next_tick = Clock::now();
                         break;
+                    case Operation::ChangeMember: {
+                        const auto& request = *job.membership;
+                        if (request.old_members_size() != 5 || request.new_members_size() != 5) throw std::invalid_argument("membership requires five old and new endpoints");
+                        MembershipChange change;
+                        change.change_id = request.change_id(); change.epoch = request.epoch();
+                        change.old_root = request.old_root(); change.new_root = request.new_root();
+                        change.manifest_id = request.manifest_id(); change.excluded = request.excluded();
+                        std::copy(request.old_members().begin(), request.old_members().end(), change.old_members.begin());
+                        std::copy(request.new_members().begin(), request.new_members().end(), change.new_members.begin());
+                        for (auto* members : {&change.old_members, &change.new_members})
+                            for (auto& member : *members) member = canonical_endpoint(member);
+                        instance.change_member(change); status = instance.status();
+                        if (auto progress = instance.observe()) runtime.observe(std::move(*progress), Clock::now());
+                        break;
+                    }
                     case Operation::StepDown:
                         // A stepped-down node stays eligible for a later election,
                         // but never immediately campaigns on an old expired timer.
@@ -364,7 +449,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
                         break;
                     case Operation::ConfigurationBarrier:
                         if (!configuration_owner() || !db) throw Conflict("not a configuration shard");
-                        db->ReadBarrier(); break;
+                        (void)db->CheckReadLease(); break;
                     case Operation::Status: status = instance.status(); break;
                     case Operation::Append: job.lsn = instance.append(job.data); break;
                     case Operation::Checkpoint: instance.checkpoint(job.data); job.lsn = instance.status().last_lsn; break;
@@ -423,6 +508,10 @@ struct ShardService::Impl : master::ConfigurationReplication {
                         if (!catalog) throw Conflict("FHA Blob catalog requires an attached Store and kv_fsm:true");
                         catalog->locate_chunk(*static_cast<const master_wire::LocateChunkRequest*>(job.blob_request), located_chunk.emplace());
                         job.blob_response = &*located_chunk; break;
+                    case Operation::FinalizeChunk:
+                        if (!catalog) throw Conflict("FinalizeChunk requires the FHA Blob catalog");
+                        catalog->finalize_chunk(*static_cast<const master_wire::FinalizeChunkRequest*>(job.blob_request), finalized_chunk.emplace());
+                        job.blob_response = &*finalized_chunk; break;
                 }
             } catch (const master::Error& e) { job.master_error = e.code(); job.error = wire::UNAVAILABLE; message(job.message, e.what()); }
               catch (const Conflict& e) { job.error = wire::CONFLICT; message(job.message, e.what()); }
@@ -442,6 +531,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
             job.changed.wait(lock, [&] { return job.consumed; });
         }
         void maintain(Instance& instance, Runtime& runtime) {
+            refresh_routes();
             const auto interval = std::chrono::milliseconds(config.heartbeat_interval_ms());
             if (provisioning.load()) { runtime.next_tick = Clock::now() + interval; return; }
             if (parent.authorized && !parent.authorized()) {
@@ -458,7 +548,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 try {
                     // The quorum-acknowledged write already proves the new
                     // tail. Primaries do not reread root/manifest/log headers.
-                    auto progress = instance.heartbeat();
+                    auto progress = instance.renew_lease_if_due(interval);
                     runtime.observe(std::move(progress), Clock::now());
                     heartbeat_written = true;
                 }
@@ -497,11 +587,25 @@ struct ShardService::Impl : master::ConfigurationReplication {
         void run() noexcept {
             owner = &parent;
             try {
+                std::array<std::string, 5> members;
+                std::copy(config.meta_endpoints().begin(), config.meta_endpoints().end(), members.begin());
+                std::optional<fha::RoutedStorage> routed;
+                if (store && parent.role != ServiceRole::LegacyCombined) {
+                    routed.emplace(members, config.rpc_timeout_ms()); routing = &*routed; refresh_routes();
+                }
                 std::vector<std::shared_ptr<Replica>> replicas;
-                for (const auto& endpoint : config.meta_endpoints()) replicas.push_back(std::make_shared<RpcReplica>(endpoint, config.rpc_timeout_ms()));
+                for (const auto& endpoint : config.meta_endpoints()) replicas.push_back(routing ? routing->voter(endpoint) : std::make_shared<RpcReplica>(endpoint, config.rpc_timeout_ms()));
                 std::unique_ptr<Fsm> fsm;
                 if (config.kv_fsm()) fsm = std::make_unique<KvFsm>();
                 Instance instance(std::move(replicas), spec.root_chunk_id(), config.node_id(), config.capacity(), std::move(fsm));
+                instance.configure_membership(std::move(members), [this, timeout = config.rpc_timeout_ms()](const std::string& endpoint) -> std::shared_ptr<Replica> {
+                    return routing ? routing->voter(endpoint) : std::make_shared<RpcReplica>(endpoint, timeout);
+                });
+                if (routing) {
+                    std::vector<std::shared_ptr<Replica>> journals;
+                    for (unsigned i = 0; i < 5; ++i) journals.push_back(routing->journal(i));
+                    instance.configure_journals(std::move(journals));
+                }
                 std::unique_ptr<kv::DB> db;
                 if (config.kv_fsm()) db = std::make_unique<kv::DB>(instance);
                 std::unique_ptr<meta::Shard> catalog;
@@ -513,9 +617,10 @@ struct ShardService::Impl : master::ConfigurationReplication {
                         std::move(owned), catalog_layout(config) + (config.routing_version() == 2 ?
                             "|shard=" + std::to_string(spec.id()) + "|root=" + spec.root_chunk_id() : ""),
                         config.routing_version(), spec.has_space_id() ? std::optional(spec.space_id()) : std::nullopt,
-                        spec.has_pool_id() ? std::optional(spec.pool_id()) : std::nullopt);
+                        spec.has_pool_id() ? std::optional(spec.pool_id()) : std::nullopt, meta::DedupOptions{config.dedup_retention_ms(), {}});
                 }
                 Runtime runtime(config, spec.id(), Clock::now());
+                auto next_checkpoint = Clock::now() + std::chrono::milliseconds(config.checkpoint_interval_ms());
                 { std::lock_guard lock(mutex); started = true; }
                 changed.notify_all();
                 for (;;) {
@@ -527,6 +632,15 @@ struct ShardService::Impl : master::ConfigurationReplication {
                         if (!stopping && Clock::now() >= runtime.next_tick) {
                             lock.unlock();
                             maintain(instance, runtime);
+                            if (instance.status().leader) try {
+                                if (db && config.checkpoint_interval_ms() && Clock::now() >= next_checkpoint) {
+                                    if (instance.checkpoint_due()) db->Checkpoint();
+                                    next_checkpoint = Clock::now() + std::chrono::milliseconds(config.checkpoint_interval_ms());
+                                }
+                                if (catalog) catalog->collect_expired_requests();
+                                instance.collect_garbage(1);
+                                instance.renew_lease_if_due(std::chrono::milliseconds(config.heartbeat_interval_ms()));
+                            } catch (const std::exception& e) { runtime.error(e); }
                             sync_configuration(db.get(), runtime);
                             continue;
                         }
@@ -712,6 +826,8 @@ struct ShardService::Impl : master::ConfigurationReplication {
     void copy_status(std::uint32_t id, const InstanceStatus& from, const Diagnostics& diagnostics, control::ShardStatus* to) const {
         to->set_shard_id(id); to->set_node_id(config.node_id()); to->set_leader(from.leader);
         to->set_slot(from.slot); to->set_last_lsn(from.last_lsn); to->set_manifest_id(from.manifest_id);
+        to->set_root_chunk_id(from.root_id); to->set_config_epoch(from.config_epoch);
+        for (const auto& member : from.members) to->add_members(member);
         to->set_last_applied(from.last_applied); to->set_fsm_enabled(from.fsm_enabled);
         to->set_automatic_election(config.automatic_election());
         to->set_heartbeat_interval_ms(config.heartbeat_interval_ms()); to->set_election_timeout_ms(config.election_timeout_ms());
@@ -721,7 +837,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
         if (diagnostics.observed) {
             const auto& progress = *diagnostics.observed;
             to->set_has_observed_progress(true); to->set_observed_slot(progress.slot); to->set_observed_manifest_id(progress.manifest_id);
-            to->set_observed_log_sequence(progress.log_sequence); to->set_observed_log_id(progress.log_id);
+            to->set_observed_config_epoch(progress.config_epoch); to->set_observed_log_sequence(progress.log_sequence); to->set_observed_log_id(progress.log_id);
             to->set_observed_log_length(progress.length); to->set_observed_log_sealed(progress.sealed);
         }
     }
@@ -732,6 +848,16 @@ ShardService::ShardService(const std::filesystem::path& path, master::Store* sto
 ShardService::ShardService(const control::Config& config, master::Store* store, ServiceRole role,
                                const std::vector<std::uint32_t>& local, std::function<bool()> authorized)
     : impl_(std::make_unique<Impl>(config, store, role, local, std::move(authorized))) {}
+void ShardService::drain_pg(const control::DrainPGRequest& request) {
+    for (const auto& [id, worker] : impl_->workers) {
+        (void)worker; Impl::Job job(Impl::Operation::DrainPG); job.drain = &request;
+        impl_->execute_on_owner(id, job, [](const Impl::Job& result) { if (result.error != wire::OK) throw Unavailable(result.message.data()); });
+    }
+}
+void ShardService::DrainPG(google::protobuf::RpcController* c, const control::DrainPGRequest* q, control::StatusResponse* r, google::protobuf::Closure* done) {
+    complete(c, done, r, [&] { drain_pg(*q); r->mutable_status()->set_code(wire::OK); });
+}
+
 void ShardService::configuration_barrier() {
     Impl::Job job(Impl::Operation::ConfigurationBarrier);
     impl_->execute_on_owner(impl_->config.configuration_shard_id(), job, [](const Impl::Job& completed) {
@@ -791,11 +917,28 @@ void ShardService::Campaign(google::protobuf::RpcController* controller, const c
             const auto& source = completed.campaign->recovery;
             auto* target = response->mutable_recovery();
             target->set_has_checkpoint(source.has_checkpoint); target->set_checkpoint_lsn(source.checkpoint_lsn);
-            target->set_checkpoint_data(source.checkpoint_data); target->set_last_lsn(source.last_lsn);
-            for (const auto& entry : source.entries) { auto* item = target->add_entries(); item->set_lsn(entry.lsn); item->set_data(entry.data); }
+            target->set_checkpoint_bytes(source.checkpoint_data.size()); target->set_last_lsn(source.last_lsn);
+            std::uint64_t diagnostic_bytes = source.checkpoint_data.size();
+            for (const auto& entry : source.entries) diagnostic_bytes += entry.data.size() + 32;
+            const bool omitted = completed.status->fsm_enabled && diagnostic_bytes > max_chunk_bytes;
+            target->set_payload_omitted(omitted);
+            if (!omitted) {
+                target->set_checkpoint_data(source.checkpoint_data);
+                for (const auto& entry : source.entries) { auto* item = target->add_entries(); item->set_lsn(entry.lsn); item->set_data(entry.data); }
+            }
         });
     });
 }
+void ShardService::ChangeMember(google::protobuf::RpcController* controller, const control::ChangeMemberRequest* request,
+                               control::StatusResponse* response, google::protobuf::Closure* done) {
+    complete(controller, done, response, [&] {
+        Impl::Job job(Impl::Operation::ChangeMember); job.membership = request;
+        impl_->execute(request->shard_id(), job, response->mutable_status(), [&](const Impl::Job& completed) {
+            impl_->copy_status(request->shard_id(), *completed.status, *completed.diagnostics, response->mutable_shard());
+        });
+    });
+}
+
 void ShardService::StepDown(google::protobuf::RpcController* controller, const control::ShardRequest* request,
                              control::StatusResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
@@ -920,6 +1063,11 @@ void ShardService::list_blob_chunks(const master_wire::ListBlobChunksRequest& re
 void ShardService::locate_chunk(const master_wire::LocateChunkRequest& request, master_wire::LocateChunkResponse& response) {
     const auto target = impl_->route_sequence(ChunkId::parse(request.chunk_id()).seq_id);
     Impl::Job job(Impl::Operation::LocateChunk); job.blob_request = &request;
+    impl_->execute_blob(target, job, response);
+}
+void ShardService::finalize_chunk(const master_wire::FinalizeChunkRequest& request, master_wire::FinalizeChunkResponse& response) {
+    const auto target = impl_->route_sequence(ChunkId::parse(request.chunk_id()).seq_id);
+    Impl::Job job(Impl::Operation::FinalizeChunk); job.blob_request = &request;
     impl_->execute_blob(target, job, response);
 }
 void ShardService::put_kv(const meta_wire::KVPutRequest& request, meta_wire::KVWriteResponse& response) {

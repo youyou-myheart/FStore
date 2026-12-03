@@ -88,6 +88,8 @@ void Runtime::push(const wire::PushConfigurationRequest& request, wire::MetaStat
             control::Config config;
             config.set_node_id(node_); config.set_kv_fsm(true); config.set_replicate_configuration(false);
             config.set_routing_version(topology.metadata().routing_version());
+            if (topology.metadata().has_checkpoint_interval_ms()) config.set_checkpoint_interval_ms(topology.metadata().checkpoint_interval_ms());
+            if (topology.metadata().has_dedup_retention_ms()) config.set_dedup_retention_ms(topology.metadata().dedup_retention_ms());
             config.set_capacity(topology.metadata().capacity()); config.set_bucket_count(topology.metadata().bucket_count());
             for (const auto& voter : topology.metadata().voter_endpoints()) config.add_meta_endpoints(voter);
             bool enabled = false;

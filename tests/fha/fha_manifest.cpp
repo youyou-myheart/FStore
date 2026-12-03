@@ -4,18 +4,34 @@
 #include <array>
 #include <map>
 #include <mutex>
+#include <thread>
 
 using namespace chunkstore::fha;
 using unit::check;
 namespace {
 class MemoryReplica final : public Replica {
 public:
-    bool offline = false;
+    bool offline = false, delay = false;
+    unsigned started_async = 0, released_async = 0;
     std::string reject_writes;
     bool lose_ack = false;
     unsigned reject_kind = 0;
     unsigned writes = 0, creates = 0, heads = 0, offline_calls = 0;
     std::map<std::string, View> chunks;
+    struct Delayed final : PendingWrite {
+        MemoryReplica& replica; std::string id, data; std::uint64_t offset; bool seal;
+        const std::thread::id owner = std::this_thread::get_id();
+        Delayed(MemoryReplica& r, std::string name, std::uint64_t at, std::string_view bytes, bool end)
+            : replica(r), id(std::move(name)), data(bytes), offset(at), seal(end) { ++replica.started_async; }
+        ~Delayed() override { if (owner != std::this_thread::get_id()) std::terminate(); ++replica.released_async; }
+        bool ready() const override { return !replica.delay; }
+        void finish() override { replica.write(id, offset, data, seal); }
+    };
+    std::unique_ptr<PendingWrite> begin_write(const std::string& id, std::uint64_t offset, std::string_view data,
+                                             bool seal, CompletionSignal&) override {
+        if (delay) return std::make_unique<Delayed>(*this, id, offset, data, seal);
+        write(id, offset, data, seal); return {};
+    }
     void create(const std::string& id, std::uint64_t capacity) override {
         ++creates;
         if (offline) { ++offline_calls; throw Unavailable("offline"); }
@@ -104,6 +120,52 @@ void malformed_internal_operations_fail_closed() {
         unit::expect<Corrupt>([&] { ShardJournal::tail(c.replicas, "invalid"); });
         unit::expect<Corrupt>([&] { ShardJournal::recover(c.replicas, "invalid"); });
     }
+}
+
+void parallel_quorum_orders_slow_lanes_and_bounds_backlog() {
+    Cluster c;
+    {
+        ShardJournal writer(c.replicas, "parallel"); writer.prepare(); writer.activate();
+        c.nodes[0]->delay = c.nodes[1]->delay = true;
+        for (unsigned i = 1; i <= 20; ++i) writer.append(i, "entry-" + std::to_string(i));
+        check(writer.last_lsn() == 20 && c.nodes[0]->started_async == 1 && c.nodes[1]->started_async == 1,
+              "slow replicas stalled quorum or reordered their pending writes");
+        c.nodes[0]->delay = c.nodes[1]->delay = false; writer.heartbeat();
+        for (const auto& node : c.nodes) check(node->chunks.at("parallel-l0").data == c.nodes[2]->chunks.at("parallel-l0").data,
+                                              "late lane did not catch up in offset order");
+        c.nodes[0]->delay = c.nodes[1]->delay = true;
+        for (unsigned i = 21; i <= 120; ++i) writer.append(i, "entry-" + std::to_string(i));
+        check(writer.last_lsn() == 120 && c.nodes[0]->started_async == 2,
+              "bounded backlog stalled or launched multiple writes on one lane");
+    }
+    for (const auto& node : c.nodes) check(node->started_async == node->released_async, "late requests leaked owner memory");
+}
+
+void lease_generation_header_and_legacy_takeover() {
+    Cluster c; ShardJournal old(c.replicas, "legacy"); old.prepare();
+    // Manufacture the exact older V2 empty header, including its valid CRC.
+    for (auto& node : c.nodes) {
+        auto& bytes = node->chunks.at("legacy").data;
+        check(bytes.size() == 13 && static_cast<unsigned char>(bytes[4]) == 14,
+              "new generation omitted the read-lease protocol version");
+        bytes[4] = static_cast<char>(JournalOperation::HeaderV2);
+        std::uint32_t crc = ~0U;
+        for (const unsigned char byte : std::string_view(bytes).substr(0, 9)) {
+            crc ^= byte;
+            for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));
+        }
+        crc = ~crc;
+        for (unsigned i = 0; i < 4; ++i) bytes[9 + i] = static_cast<char>(crc >> (24 - 8 * i));
+    }
+    old.activate(); old.append(1, "legacy-data");
+    ShardJournal next(c.replicas, "lease-generation"); next.prepare("legacy");
+    const auto restored = next.activate();
+    check(restored.last_lsn == 1 && restored.entries.size() == 1 && restored.entries[0].data == "legacy-data",
+          "V3 takeover lost V2 committed data");
+    for (const auto& node : c.nodes) check(static_cast<unsigned char>(node->chunks.at("lease-generation").data[4]) == 14,
+                                         "takeover reused an unsafe old header");
+    next.heartbeat(); next.append(2, "new-data");
+    check(ShardJournal::tail(c.replicas, "lease-generation").last_lsn == 2, "V3 generation cannot be tailed");
 }
 
 void checkpoint_and_takeover() {
@@ -315,16 +377,21 @@ void follower_tail_survives_changed_read_quorum() {
     c.nodes[0]->offline = c.nodes[1]->offline = false;
     c.nodes[2]->offline = c.nodes[3]->offline = true;
     // Only node 4 has the committed Manifest/checkpoint/copied log. Ready and
-    // Activation certify the baseline; requiring three equal copies would
-    // stall forever because heartbeats only catch up the active LogChunk.
+    // Activation certify the baseline even with just one intersecting copy.
     auto result = ShardJournal::tail(c.replicas, "new-quorum");
     check(result.checkpoint_lsn == 1 && result.checkpoint_data == "snapshot" && result.last_lsn == 2 &&
           result.entries.size() == 1 && result.entries.front().data == "two", "changed quorum lost committed baseline");
-    second.heartbeat();
+    // Returned positions are excluded for the old Chunk. With only one of its
+    // write set reachable, the old writer must stop and a new generation fence
+    // and materialize the committed baseline on the new reachable quorum.
+    unit::expect<Unavailable>([&] { second.heartbeat(); });
+    ShardJournal third(c.replicas, "resumed-quorum"); third.prepare("new-quorum");
+    check(third.activate().last_lsn == 2, "changed quorum takeover lost committed data");
+    third.heartbeat();
     Tail progress;
-    result = ShardJournal::tail(c.replicas, "new-quorum", &progress);
-    check(result.last_lsn == 2 && progress.length == second.current_tail().length && progress.log_sequence == 1,
-          "active-log catchup did not restore quorum progress");
+    result = ShardJournal::tail(c.replicas, "resumed-quorum", &progress);
+    check(result.last_lsn == 2 && progress.length == third.current_tail().length && progress.log_sequence == 1,
+          "new generation did not restore quorum progress");
 }
 
 void hidden_parent_minority_suffix_never_resurrects() {
@@ -397,15 +464,18 @@ void activation_probes_dead_voters_once_and_restores_membership() {
           "activation repeated dead-voter timeouts for copied records");
     c.nodes[0]->offline = c.nodes[1]->offline = false;
     c.nodes[2]->offline = c.nodes[3]->offline = true;
-    second.heartbeat(); second.append(15, "new-quorum");
-    check(ShardJournal::tail(c.replicas, "copy-probe-next").last_lsn == 15,
-          "activation reachability mask leaked into later writes");
+    unit::expect<Unavailable>([&] { second.heartbeat(); });
+    ShardJournal third(c.replicas, "copy-probe-final", 4096); third.prepare("copy-probe-next");
+    check(third.activate().last_lsn == 14, "new generation lost materialized baseline");
+    third.append(15, "new-quorum");
+    check(ShardJournal::tail(c.replicas, "copy-probe-final").last_lsn == 15,
+          "failed positions leaked into newly created Chunks");
 }
 
 }
 
 int main() {
-    return unit::run({{"internal_control_rollover_and_terminal_validation", internal_control_rollover_and_terminal_validation},
+    return unit::run({{"parallel quorum and bounded ordered slow lanes", parallel_quorum_orders_slow_lanes_and_bounds_backlog},{"lease protocol header and V2 takeover", lease_generation_header_and_legacy_takeover},{"internal_control_rollover_and_terminal_validation", internal_control_rollover_and_terminal_validation},
         {"malformed_internal_operations_fail_closed", malformed_internal_operations_fail_closed},
         {"checkpoint_and_takeover", checkpoint_and_takeover},
         {"quorum_intersection", quorum_intersection_keeps_committed_prefix},

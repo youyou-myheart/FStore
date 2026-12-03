@@ -75,5 +75,6 @@ service FMetaService {
   rpc AllocateChunks(fstore.master.v1.AllocateChunksRequest) returns (fstore.master.v1.AllocateChunksResponse);
   rpc GetBlob(fstore.master.v1.GetBlobRequest) returns (fstore.master.v1.GetBlobResponse);
   rpc ListBlobChunks(fstore.master.v1.ListBlobChunksRequest) returns (fstore.master.v1.ListBlobChunksResponse);
+  rpc FinalizeChunk(fstore.master.v1.FinalizeChunkRequest) returns (fstore.master.v1.FinalizeChunkResponse);
   rpc LocateChunk(fstore.master.v1.LocateChunkRequest) returns (fstore.master.v1.LocateChunkResponse);
 }

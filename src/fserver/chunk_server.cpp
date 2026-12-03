@@ -2,6 +2,7 @@
 #include "common/mpsc_inbox.hpp"
 #include "fserver/chunk_repair.hpp"
 #include "common/chunk_id.hpp"
+#include "common/metaspace.hpp"
 #include "common/rpc/chunk_rpc_limits.hpp"
 #include "chunk.pb.h"
 #include "fserver/fserver_heartbeat.hpp"
@@ -11,6 +12,7 @@
 #include <brpc/controller.h>
 #include <brpc/server.h>
 #include <brpc/protocol.h>
+#include <butil/crc32c.h>
 #include <bthread/processor.h>
 
 #include <algorithm>
@@ -148,8 +150,9 @@ void complete(google::protobuf::Closure* done, rpc::Status& status, Operation op
 
 class Service final : public rpc::ChunkService {
 public:
-    Service(chunkstore::ChunkStore& store, unsigned workers, unsigned concurrency, WorkerPolling polling)
-        : store_(store), repairs_(store), online_limit_(concurrency), waiting_limit_(concurrency / 2),
+    Service(chunkstore::ChunkStore& store, unsigned workers, unsigned concurrency, WorkerPolling polling,
+            chunkstore::fha::FileReplica* metadata = nullptr)
+        : store_(store), metadata_(metadata), repairs_(store, metadata), online_limit_(concurrency), waiting_limit_(concurrency / 2),
           worker_count_(workers), polling_(polling), queues_(std::make_unique<Worker[]>(workers)) {
         for (unsigned i = 0; i < senders_.size(); ++i) {
             senders_[i] = std::jthread([this, i](std::stop_token stop) {
@@ -185,8 +188,81 @@ public:
     void GetPGInventory(google::protobuf::RpcController* controller, const rpc::PGInventoryRequest* request,
                         rpc::PGInventoryResponse* response, google::protobuf::Closure* done) override {
         submit(controller, done, *response->mutable_status(), [this, request, response] {
+            if (!request->only_chunk().empty()) {
+                const auto& id = request->only_chunk();
+                std::optional<chunkstore::ReplicaInfo> info;
+                if (request->metadata()) {
+                    if (!metadata_ || chunkstore::metaspace::pg(id) != request->pg_id()) throw std::invalid_argument("wrong metadata PG");
+                    const auto pg = metadata_->pg_state(request->pg_id());
+                    response->set_pg_epoch(pg.epoch); response->set_mode(static_cast<rpc::PGFenceMode>(pg.mode)); response->set_recovery_token(pg.token);
+                    if (metadata_->journal_retired(id)) {
+                        auto* item = response->add_chunks(); item->set_chunk_id(id); item->set_has_lengths(true); item->set_retired(true);
+                        chunkstore::detail::set_wire_state(*item, chunkstore::State::Sealed); return;
+                    }
+                    if (const auto head = metadata_->journal_head(id)) info = {head->length, head->capacity,
+                        head->sealed ? chunkstore::State::Sealed : chunkstore::State::Open};
+                } else {
+                    if (chunkstore::ChunkId::parse(id).pg() != request->pg_id()) throw std::invalid_argument("wrong Chunk PG");
+                    const auto pg = store_.inventory().page(request->pg_id(), "", 1);
+                    response->set_pg_epoch(pg.epoch); response->set_mode(static_cast<rpc::PGFenceMode>(pg.mode));
+                    try { info = store_.inspect_chunk(id, pg.epoch); }
+                    catch (const std::system_error& e) { if (e.code().value() != ENOENT) throw; }
+                }
+                if (info) {
+                    auto* item = response->add_chunks(); item->set_chunk_id(id); item->set_has_lengths(true);
+                    item->set_length(info->length); item->set_capacity(info->capacity); chunkstore::detail::set_wire_state(*item, info->state);
+                    if (request->has_digest_length()) {
+                        if (!chunkstore::is_closed(info->state) || request->digest_length() > info->length) throw chunkstore::RepairConflict("digest requires a closed prefix");
+                        std::uint32_t crc = 0;
+                        if (request->metadata()) {
+                            store_.traffic().acquire(TrafficLane::CopyNormal, info->length);
+                            const auto snapshot = metadata_->journal_snapshot(id);
+                            crc = butil::crc32c::Value(snapshot.data.data(), request->digest_length());
+                        } else {
+                            chunkstore::ReplicaInfo stable;
+                            butil::ScopedFD fd(store_.open_snapshot(id, stable, response->pg_epoch()));
+                            if (stable.length != info->length || stable.capacity != info->capacity) throw chunkstore::RepairConflict("digest snapshot changed");
+                            std::array<char, 65536> bytes{};
+                            for (std::uint64_t offset = 0; offset < request->digest_length();) {
+                                const auto size = std::min<std::uint64_t>(bytes.size(), request->digest_length() - offset);
+                                store_.traffic().acquire(TrafficLane::CopyNormal, size);
+                                const auto count = ::pread(fd.get(), bytes.data(), size, offset);
+                                if (count < 0 && errno == EINTR) continue;
+                                if (count <= 0) throw std::system_error(count == 0 ? EIO : errno, std::generic_category(), "digest Chunk");
+                                crc = butil::crc32c::Extend(crc, bytes.data(), count); offset += count;
+                            }
+                        }
+                        item->set_crc32c(crc);
+                    }
+                }
+                return;
+            }
+            if (request->metadata()) {
+                if (!metadata_ || !chunkstore::metaspace::contains(request->pg_id())) throw std::invalid_argument("invalid metadata inventory PG");
+                const auto limit = request->limit() ? request->limit() : 100;
+                const auto pg = metadata_->pg_state(request->pg_id());
+                response->set_pg_epoch(pg.epoch); response->set_mode(static_cast<rpc::PGFenceMode>(pg.mode)); response->set_recovery_token(pg.token);
+                const auto page = metadata_->inventory(request->pg_id(), request->after_chunk(), limit);
+                for (const auto& head : page) {
+                    if (head.paxos) continue;
+                    auto* item = response->add_chunks(); item->set_chunk_id(head.id); item->set_retired(head.retired);
+                    chunkstore::detail::set_wire_state(*item, head.sealed ? chunkstore::State::Sealed : chunkstore::State::Open);
+                    item->set_length(head.length); item->set_capacity(head.capacity); item->set_has_lengths(true);
+                }
+                if (page.size() == limit) response->set_next_chunk(page.back().id);
+                return;
+            }
             const auto page = store_.inventory().page(request->pg_id(), request->after_chunk(), request->limit() ? request->limit() : 100);
-            for (const auto& chunk : page.chunks) { auto* item = response->add_chunks(); item->set_chunk_id(chunk.id); chunkstore::detail::set_wire_state(*item, chunk.state); }
+            for (const auto& chunk : page.chunks) {
+                std::optional<chunkstore::ReplicaInfo> info;
+                if (request->include_lengths()) {
+                    try { info = store_.inspect_chunk(chunk.id, page.epoch); }
+                    catch (const std::system_error& e) { if (e.code().value() == ENOENT) continue; throw; }
+                }
+                auto* item = response->add_chunks(); item->set_chunk_id(chunk.id);
+                chunkstore::detail::set_wire_state(*item, info ? info->state : chunk.state);
+                if (info) { item->set_length(info->length); item->set_capacity(info->capacity); item->set_has_lengths(true); }
+            }
             if (page.next) response->set_next_chunk(*page.next);
             response->set_chunk_count(page.count); response->set_open_count(page.open_count); response->set_generation(page.generation);
             response->set_recovery_token(page.token); response->set_pg_epoch(page.epoch); response->set_mode(static_cast<rpc::PGFenceMode>(page.mode));
@@ -270,7 +346,7 @@ public:
                 return;
             }
             queue.emplace_back([this, request, response, done, &status] {
-                complete(done, status, [&] { chunkstore::push_replica(store_, *request, *response); });
+                complete(done, status, [&] { chunkstore::push_replica(store_, *request, *response, metadata_); });
             });
             guard.release();
             sender_available_.notify_all();
@@ -393,6 +469,17 @@ public:
     void SealChunk(google::protobuf::RpcController* controller, const rpc::SealChunkRequest* request,
                    rpc::SealResponse* response, google::protobuf::Closure* done) override {
         submit(controller, done, *response->mutable_status(), [this, request, response] {
+            if (request->online_repair()) {
+                if (request->recovery_token() || request->has_expected_length())
+                    throw std::invalid_argument("invalid online SealChunk parameters");
+                if (request->metadata() && !metadata_) throw std::invalid_argument("metadata store unavailable");
+                if (request->metadata()) {
+                    metadata_->access(request->chunk_id(), request->pg_epoch(), true, [&] { response->set_length(metadata_->seal_journal(request->chunk_id())); }); return;
+                }
+                response->set_length(store_.seal_for_repair(request->chunk_id(), request->pg_epoch()));
+                return;
+            }
+            if (request->metadata() || request->pg_epoch()) throw std::invalid_argument("invalid recovery SealChunk parameters");
             response->set_length(store_.seal_chunk(request->chunk_id(), request->recovery_token(),
                 request->has_expected_length() ? std::optional<std::uint64_t>(request->expected_length()) : std::nullopt));
         }, &request->chunk_id(), TrafficLane::CopyNormal);
@@ -851,6 +938,7 @@ private:
     }
 
     chunkstore::ChunkStore& store_;
+    chunkstore::fha::FileReplica* metadata_;
     chunkstore::RepairReceiver repairs_;
     std::mutex sender_mutex_;
     std::condition_variable_any sender_available_;
@@ -940,14 +1028,15 @@ int main(int argc, char** argv) {
         const auto sync = append_sync.value_or(chunkstore::AppendSync::Always);
         chunkstore::ChunkStore store(argv[1], rate, sync);
         std::cerr << "append-sync=" << (sync == chunkstore::AppendSync::Always ? "always" : "none (page-cache acknowledgement)") << '\n';
-        Service service(store, workers, static_cast<unsigned>(concurrency), polling);
         // Meta-space writes always persist their CAS records before replying,
         // independently of ordinary Chunk append-sync and PG recovery.
-        chunkstore::fha::MetaService meta_service(std::filesystem::path(argv[1]) / ".meta_space");
+        chunkstore::fha::MetaService meta_service(std::filesystem::path(argv[1]) / ".meta_space",
+            [&](std::uint64_t bytes, std::stop_token stop) { return store.traffic().acquire(chunkstore::TrafficLane::Trash, bytes, stop); });
+        Service service(store, workers, static_cast<unsigned>(concurrency), polling, &meta_service.store());
         std::unique_ptr<chunkstore::FServerStatusService> heartbeat;
         if (server_id) {
             heartbeat = std::make_unique<chunkstore::FServerStatusService>(
-                *server_id, advertised_endpoint.value_or(endpoint), &store);
+                *server_id, advertised_endpoint.value_or(endpoint), &store, &meta_service.store());
         }
         brpc::FLAGS_max_body_size = (server_id ? 16 * 1024 * 1024 : chunkstore::max_rpc_payload) + 64 * 1024;
         brpc::Server server;
@@ -969,6 +1058,7 @@ int main(int argc, char** argv) {
             return EXIT_FAILURE;
         }
         server.RunUntilAskedToQuit();
+        return EXIT_SUCCESS;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return EXIT_FAILURE;

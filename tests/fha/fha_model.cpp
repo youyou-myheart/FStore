@@ -1,6 +1,8 @@
+#include "support/lease_clock.hpp"
 #include "fha/fha_instance.hpp"
 #include "support/unit.hpp"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <map>
@@ -26,11 +28,18 @@ class Voter final : public Replica {
 public:
     explicit Voter(const std::filesystem::path& path) : file_(path) {}
     bool online = true, lose_log_ack = false;
+    std::uint64_t stored_lsn = 0;
+    std::string stored_command;
     void create(const std::string& id, std::uint64_t capacity) override { available(); file_.create(id, capacity); }
     View read(const std::string& id) override { available(); return file_.read(id); }
     Head head(const std::string& id) override { available(); return file_.head(id); }
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) override {
         available(); file_.write(id, offset, data, seal);
+        if (data.size() >= 21 && data.starts_with("FJM1") && static_cast<unsigned char>(data[4]) == 4) {
+            stored_lsn = 0;
+            for (unsigned i = 9; i < 17; ++i) stored_lsn = (stored_lsn << 8) | static_cast<unsigned char>(data[i]);
+            stored_command.assign(data.substr(17, data.size() - 21));
+        }
         if (lose_log_ack && !seal && id.find("-l") != id.npos) throw Unavailable("durable log reply lost");
     }
 private:
@@ -69,9 +78,9 @@ public:
                     unit::expect<Unavailable>([&] { nodes_[follower]->get(keys_[0]); });
                     synchronize();
                 } else if (action == 9) {
-                    // Three arbitrary durable voters still accept writes. The
-                    // next successful heartbeat brings a returning active log
-                    // copy up to date before its follower observes progress.
+                    // Three reachable voters may include positions excluded
+                    // earlier from this Chunk. If its write set loses quorum,
+                    // set() verifies non-apply then recovers on fresh Chunks.
                     const auto first = next() % 5, second = (first + 1 + next() % 4) % 5;
                     voters_[first]->online = voters_[second]->online = false;
                     set(next() % keys_.size(), value());
@@ -96,6 +105,7 @@ public:
 
 private:
     Directory directory_;
+    test::LeaseClock clock_;
     std::array<std::shared_ptr<Voter>, 5> voters_;
     std::vector<std::shared_ptr<Replica>> replicas_;
     std::array<std::unique_ptr<Instance>, 2> nodes_;
@@ -106,7 +116,7 @@ private:
 
     std::unique_ptr<Instance> make_node(unsigned node) {
         return std::make_unique<Instance>(replicas_, "model-root", "model-node-" + std::to_string(node),
-                                       256 * 1024, std::make_unique<KvFsm>());
+                                       256 * 1024, std::make_unique<KvFsm>(), &clock_);
     }
     std::uint64_t next() {
         random_ ^= random_ << 13; random_ ^= random_ >> 7; random_ ^= random_ << 17;
@@ -134,9 +144,27 @@ private:
         verify(*nodes_[1 - leader_]);
     }
     void set(unsigned key, const std::string& data) {
-        check(nodes_[leader_]->propose(encode_set(keys_[key], data)) == lsn_ + 1, "proposal returned wrong LSN");
-        record(key, data);
+        const auto command = encode_set(keys_[key], data);
+        try {
+            check(nodes_[leader_]->propose(command) == lsn_ + 1, "proposal returned wrong LSN");
+            record(key, data);
+        } catch (const Unavailable&) {
+            check(!nodes_[leader_]->status().leader, "lost write quorum retained leadership");
+            verify(*nodes_[leader_]);
+            const bool persisted = stored(command);
+            heal();
+            if (persisted) record(key, data);
+            takeover();
+        }
         verify(*nodes_[leader_]);
+    }
+    bool stored(const std::string& command) const {
+        // Independent test-side observation of successful durable writes, not
+        // the production recovery result. With all five readable, any complete
+        // compatible uncertain tail must be retained during takeover.
+        return std::any_of(voters_.begin(), voters_.end(), [&](const auto& voter) {
+            return voter->stored_lsn == lsn_ + 1 && voter->stored_command == command;
+        });
     }
     void takeover() {
         const auto old = leader_;
@@ -156,13 +184,14 @@ private:
             // All five persist it, but three acknowledgements are lost.
             for (unsigned i = 0; i < 3; ++i) voters_[i]->lose_log_ack = true;
         }
-        unit::expect<Unavailable>([&] { nodes_[leader_]->propose(encode_set(keys_[key], data)); });
+        const auto command = encode_set(keys_[key], data);
+        unit::expect<Unavailable>([&] { nodes_[leader_]->propose(command); });
         check(!nodes_[leader_]->status().leader, "uncertain proposal kept its primary role");
         verify(*nodes_[leader_]); // Must not speculatively apply an unacknowledged write.
         heal();
         // With all original voters readable, recovery adopts a complete
         // uncertain suffix if it exists. This is not a failed-write rollback.
-        if (mode != 0) record(key, data);
+        if (stored(command)) record(key, data);
         takeover();
     }
 };

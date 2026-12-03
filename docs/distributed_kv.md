@@ -68,7 +68,7 @@ for (auto shard : db.Shards()) {
 | `Put` | `PutKV` | 覆盖或新增，返回已提交且 apply 的业务 LSN |
 | `Delete` | `DeleteKV` | 删除；不存在也成功 |
 | `Write(vector<KVMutation>)` | `WriteKV` | 同一 Shard 内有序 Put/Delete 原子批次，最后一次同 key 操作生效 |
-| `Get` | `GetKV` | 默认 leader quorum 屏障后的强读；显式 `allow_stale` 允许 follower 本地结果 |
+| `Get` | `GetKV` | 默认在读 FSM 前后检查 leader、有效 Lease、term 不变；显式 `allow_stale` 允许 follower 本地结果 |
 | `Scan(shard_id, prefix, after, limit)` | `ScanKV` | 指定 Shard 的字节序前缀分页，默认强读；单页最多 1024 条、约 4 MiB；单条超过字节预算时允许单独返回以保证游标前进 |
 | `ShardFor / Shards / Refresh` | FMaster 查询 | 查询 key 归属、列出 Pool 的 Shard、刷新缓存 |
 
@@ -76,7 +76,7 @@ for (auto shard : db.Shards()) {
 
 SDK 与服务端都会拒绝跨 Shard 的原子批次，拒绝前不修改数据；不提供跨 Shard 事务或全局一致快照。分页之间可以发生写入，游标不持有快照。Blob 目录 SDK 还提供按名称或 seq_id 查询、继续分配 Chunk、列出 Chunk ID、定位 Chunk。创建 Blob 只提交目录分配，物理 Chunk 的创建和数据读写仍由 FServer 接口负责。
 
-写入通过 `Shard → KV → FHA → LOG 3/5 持久化 → FSM apply` 返回。request_id 可选，最多 128 个安全 ASCII 字符；在该 Pool 的目标 Shard 内对完整批次去重，重复相同请求返回原 LSN，同 token 不同内容返回冲突。token 不提供跨 Shard 去重，也尚无自动回收。单批最多 4094 次操作；实际编码（含命名空间、去重记录）受元数据 Chunk 容量限制，过大请求在提交前拒绝。当前 FSM 全量 checkpoint 仍受 8 MiB 限制，尚未提供大规模 KV 的分块 checkpoint、日志/去重记录 GC、TTL 或 CAS API。
+写入通过 `Shard → KV → FHA → LOG 3/5 持久化 → FSM apply` 返回。request_id 可选，最多 128 个安全 ASCII 字符；在该 Pool 的目标 Shard 内对完整批次去重，重复相同请求返回原 LSN，同 token 不同内容返回冲突。token 不提供跨 Shard 去重，默认保留 24 小时，过期后同一 ID 可作为新请求使用；到期清理通过 FHA 复制。单批最多 4090 次操作；实际编码（含命名空间、去重记录）受单条日志容量限制，过大请求在提交前拒绝。Checkpoint 已支持分段写入，配套日志、快照及去重记录回收；用户 KV 的 TTL/CAS API 仍未提供。参数、恢复内存限制与升级要求见 [FHA 性能与回收](fha-performance.md)。
 
 SDK 在明确的 `NOT_LEADER/WRONG_SHARD` 提交前拒绝时尝试其他承载节点，并最多刷新一次路由；读请求还会尝试跳过不可达节点。写请求遇到网络错误或其他结果不确定错误直接返回，不自行重发；调用方可等待恢复、`Refresh()` 后携带相同 request_id 和参数重试。FMaster 地址由调用方提供，目前不自动发现 FMaster 主节点。
 
@@ -107,3 +107,7 @@ FSTORE_NAMED_ARTIFACT_DIR=/tmp/fstore-named-run \
 `named_space_onebox` 启动 5 个 FServer、2 个 FMaster、4 个 FMeta，不手工 bootstrap 业务 Shard；验证缺少一个投票节点时等待、自动初始化和选主、真实 SDK 二进制 KV/批次/Blob、增加共享 Space 的 Pool 不重启旧 Leader、缓存客户端读写、FMeta 故障和空目录恢复、FMaster 在创建过程中故障后续做任务。
 
 Pool 的元数据使用 `fmaster/pool-name/<pool-id>/...`、`fuser/pool/<pool-id>/data/...` 和 `fuser/pool/<pool-id>/request/...` 前缀，并在 Blob 中记录 Pool ID/name。Chunk ID 仍携带 backing Space ID；Pool 不占用 8-bit Space ID。所有 Pool Shard 的 FHA 文件都进入系统 [metaspace](metaspace.md)，用户 Chunk 才进入 backing Space 的 PG。
+
+## 本地 Lease 强读
+
+Get/Scan 不再为每次查询追加 quorum 日志。读前获取 `(config_epoch, slot)`，读后再次检查角色、Lease 和完整 term，检查失败不发布 value、entries 或分页游标。后台日志心跳仍每 100 ms 续约；Lease 期限从发送日志的时刻计算，当前协议为 500 ms。Scan 每一页独立检查，没有跨页快照。Blob 元数据读按约定只做读前检查。接管等待、时钟假设和 HeaderV3 升级要求见 [FHA 读 Lease](fha-read-lease.md)。

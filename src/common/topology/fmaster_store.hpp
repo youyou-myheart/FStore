@@ -14,6 +14,7 @@
 namespace chunkstore::master {
 namespace wire = ::fstore::master::v1;
 enum class PGSelection { Cursor, Balanced };
+struct ScrubPG { std::string space; bool metadata = false; wire::PlacementGroup pg; };
 
 class Error : public std::runtime_error {
 public:
@@ -93,6 +94,9 @@ public:
     void enable_fha_configuration(const std::string& layout_identity);
     void attach_configuration(ConfigurationReplication* replication);
     wire::ConfigurationSnapshot configuration_seed() const;
+    // Startup routing comes from the durable backup; FHA later validates the
+    // authoritative image. It must be available before the FSM is recovered.
+    std::optional<wire::ConfigurationSnapshot> routing_snapshot(std::uint64_t known_revision) const;
     wire::ConfigurationSnapshot configuration_snapshot() const;
     // Avoid copying a large catalog on unchanged FConfigSync refresh rounds.
     std::optional<wire::ConfigurationSnapshot> configuration_update(std::uint64_t known_revision) const;
@@ -106,6 +110,11 @@ public:
     void advance_recovery(std::uint64_t id, wire::RecoveryPhase expected, wire::RecoveryPhase next,
                           const std::string& cursor = {}, std::uint64_t chunks = 0, std::uint64_t bytes = 0);
     void recovery_error(std::uint64_t id, const std::string& error);
+    std::optional<ScrubPG> next_scrub_pg(std::uint32_t start) const;
+    void enqueue_chunk_repair(const ScrubPG&, const std::string& chunk);
+    std::vector<wire::ChunkRepair> chunk_repairs() const;
+    bool chunk_repair_current(const wire::ChunkRepair&) const;
+    void finish_chunk_repair(std::uint64_t id, const std::optional<std::string>& error = std::nullopt);
     void retirement_directives(const std::string& server, wire::ServerHeartbeatRequest&) const;
     void record_meta(const std::string& id, const std::string& endpoint, const wire::MetaObservation&);
     void record_heartbeat(const wire::HeartbeatReport& report);

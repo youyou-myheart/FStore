@@ -14,17 +14,21 @@ public:
     const std::string& id() const noexcept { return route_.chunk_id(); }
     ChunkId decoded_id() const { return ChunkId::parse(id()); }
     const master::wire::ChunkRoute& route() const noexcept { return route_; }
-    State create() const { return replicas_->create_chunk(id(), route_.space().spec().chunk_size()); }
+    State create() const { writable(); return replicas_->create_chunk(id(), route_.space().spec().chunk_size()); }
     AppendResult append(std::uint64_t offset, const butil::IOBuf& data, std::uint32_t wait_ms) const {
+        writable();
         return replicas_->append(id(), offset, data, wait_ms);
     }
     AppendResult append(std::uint64_t offset, std::string_view data, std::uint32_t wait_ms) const {
+        writable();
         return replicas_->append(id(), offset, data, wait_ms);
     }
     butil::IOBuf read(std::uint64_t offset, std::size_t length) const {
+        readable(offset, length);
         return replicas_->read_chunk(id(), offset, length);
     }
     std::vector<ReplicaReadResult> read_replicas(std::uint64_t offset, std::size_t length) const {
+        readable(offset, length);
         return replicas_->read_replicas(id(), offset, length);
     }
     std::uint64_t freeze(std::uint64_t expected_length) const {
@@ -35,6 +39,13 @@ public:
     }
 private:
     friend class SpaceClient;
+    void writable() const {
+        if (route_.has_closed()) throw std::logic_error("Chunk has a finalized Blob boundary");
+    }
+    void readable(std::uint64_t offset, std::size_t length) const {
+        if (route_.has_closed() && (offset > route_.closed().length() || length > route_.closed().length() - offset))
+            throw std::out_of_range("read exceeds logical Chunk length");
+    }
     SpaceChunk(master::wire::ChunkRoute route, std::shared_ptr<ReplicatedChunkClient> replicas);
     master::wire::ChunkRoute route_;
     std::shared_ptr<ReplicatedChunkClient> replicas_;
@@ -90,6 +101,7 @@ public:
     ChunkBatch allocate_chunks(std::uint64_t seq_id, std::uint64_t start_cursor, std::uint32_t count,
                                std::string_view request_id = {}) const;
     SpaceChunk open_chunk(std::string_view id) const;
+    master::wire::FinalizeChunkResponse finalize_chunk(std::string_view id, std::uint64_t length, bool freeze_pending) const;
 private:
     struct ReplicaPool;
     SpaceChunk make_chunk(master::wire::ChunkRoute route, const std::vector<std::string>& endpoints) const;

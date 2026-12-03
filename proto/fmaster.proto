@@ -104,6 +104,8 @@ message MetadataLayout {
   uint64 capacity = 3;
   repeated MetadataShard shards = 4;
   uint32 routing_version = 5; // 0: legacy global buckets; 2: Pool/name hashing (legacy named Spaces remain readable).
+  optional uint32 checkpoint_interval_ms = 6; // Default 60000; zero disables automatic checkpoint.
+  optional uint64 dedup_retention_ms = 7; // Default 86400000 (24 hours); zero = permanent.
 }
 message SetMetaRequest { FMeta meta = 1; optional uint64 expected_revision = 2; }
 message RemoveMetaRequest { string id = 1; optional uint64 expected_revision = 2; }
@@ -294,6 +296,7 @@ service FMasterService {
   rpc CreateBlob(CreateBlobRequest) returns (CreateBlobResponse);
   rpc GetBlob(GetBlobRequest) returns (GetBlobResponse);
   rpc ListBlobChunks(ListBlobChunksRequest) returns (ListBlobChunksResponse);
+  rpc FinalizeChunk(FinalizeChunkRequest) returns (FinalizeChunkResponse);
   rpc LocateChunk(LocateChunkRequest) returns (LocateChunkResponse);
 }
 
@@ -341,7 +344,18 @@ message ChunkRoute {
   string chunk_id = 1; // 30 hex digits: seq_id:48 | space_id:8 | index:64.
   Space space = 2;
   PlacementGroup pg = 3;
+  ChunkExtent closed = 4; // Logical Blob boundary, independent of physical repair length.
 }
+message ChunkExtent {
+  string chunk_id = 1;
+  uint64 length = 2; // Last successful append, immutable once recorded.
+  bool freeze_pending = 3; // FreezeAtLength did not reach quorum.
+}
+message FinalizeChunkRequest {
+  string space = 1; string pool = 2; string chunk_id = 3;
+  uint64 length = 4; bool freeze_pending = 5;
+}
+message FinalizeChunkResponse { Status status = 1; ChunkExtent closed = 2; }
 message CreateSpaceRequest {
   string name = 1;
   SpaceSpec spec = 2;
@@ -495,6 +509,7 @@ message ListBlobChunksResponse {
   optional uint64 next_after_cursor = 4;
   uint64 applied_lsn = 5;
   bool leader = 6;
+  repeated ChunkExtent closed_chunks = 7; // Only finalized IDs on this page.
 }
 message LocateChunkRequest { string name = 1; string chunk_id = 2; string pool = 3; }
 message LocateChunkResponse { Status status = 1; uint64 revision = 2; ChunkRoute chunk = 3; }
@@ -554,4 +569,17 @@ message ListRecoveriesRequest { string space_name = 1; uint64 after_id = 2; uint
 message ListRecoveriesResponse {
   Status status = 1; uint64 revision = 2; repeated PGRecovery recoveries = 3;
   repeated ServerFailure failures = 4; optional uint64 next_id = 5;
+  repeated ChunkRepair chunk_repairs = 6;
+}
+
+// Volatile observation, exposed for diagnostics only. Rebuilt by scanning after
+// restart; discarded when the PG epoch or membership changes.
+message ChunkRepair {
+  uint64 id = 1;
+  string space_name = 2;
+  PlacementGroup pg = 3;
+  string chunk_id = 4;
+  bool metadata = 5;
+  string error = 6;
+  uint64 updated_unix_ms = 7;
 }

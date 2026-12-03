@@ -52,6 +52,23 @@ void conditional_append_and_retry() {
     unit::expect<std::invalid_argument>([&] { replica.create("large", fha::max_chunk_bytes + 1); });
     unit::expect<std::invalid_argument>([&] { replica.write("paxos.1", 6, ""); });
 }
+void cached_ranges_retry_eviction_and_replacement() {
+    Directory root; fha::FileReplica replica(root.path); replica.create("log", 256 * 1024);
+    const std::string a(65533, 'a'), b(70000, 'b'); replica.write("log", 0, a); replica.write("log", a.size(), b);
+    const auto all = a + b;
+    for (const auto offset : {0u, 65530u, 65536u, 130000u}) {
+        const auto part = replica.read_range("log", offset, 1234);
+        check(part.length == all.size() && part.offset == offset && part.data == all.substr(offset, 1234), "cached range crossed frame/anchor incorrectly");
+    }
+    replica.write("log", 0, a); unit::expect<fha::Conflict>([&] { replica.write("log", 0, a.substr(1)); });
+    replica.write("log", all.size(), {}, true);
+    for (unsigned i = 0; i < 140; ++i) { const auto id = "evict-" + std::to_string(i); replica.create(id, 16); replica.write(id, 0, "x"); }
+    check(replica.head("log").sealed && replica.read_range("log", 65530, 25).data == all.substr(65530, 25), "cache eviction lost durable state");
+    fs::remove(root.path / "log.meta");
+    unit::expect<fha::NotFound>([&] { (void)replica.head("log"); });
+    replica.create("log", 16); replica.write("log", 0, "new");
+    check(replica.read_range("log", 0, 16).data == "new", "cache retained an unlinked/replaced inode");
+}
 void head_length_and_default_compatibility() {
     struct ReadOnly final : fha::Replica {
         unsigned reads = 0;
@@ -382,7 +399,7 @@ void metaspace_pg_migration_and_restart() {
 
 }
 int main() {
-    return unit::run({{"metaspace PG migration and restart", metaspace_pg_migration_and_restart}, {"conditional_append_and_retry", conditional_append_and_retry},
+    return unit::run({{"cached range, eviction and replaced inode", cached_ranges_retry_eviction_and_replacement},{"metaspace PG migration and restart", metaspace_pg_migration_and_restart}, {"conditional_append_and_retry", conditional_append_and_retry},
         {"head_length_and_default_compatibility", head_length_and_default_compatibility}, {"concurrent_cas", concurrent_cas},
         {"seal_and_restart", seal_and_restart}, {"incomplete_tail_recovery", incomplete_tail_recovery},
         {"corruption_fails_closed", corruption_fails_closed}, {"directory_lock_and_symlinks", directory_lock_and_symlinks},

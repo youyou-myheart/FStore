@@ -4,8 +4,8 @@ option cc_generic_services = true;
 
 import "fha_storage.proto";
 
-// Bootstrap membership is static in this version. Every peer of a shard must
-// use the same five voters, root ID, capacity and bucket map.
+// Bootstrap peers use the same seed root and five voters. Durable terminal
+// root records discover subsequent configurations.
 message BucketRange { uint32 begin = 1; uint32 end = 2; }
 message ShardConfig {
   uint32 id = 1;
@@ -28,9 +28,12 @@ message Config {
   optional bool kv_fsm = 10; // Default true. False is the legacy opaque journal mode.
   optional bool replicate_configuration = 11; // Default kv_fsm; false is legacy/foundation-test mode.
   uint32 routing_version = 13;
+  optional uint32 checkpoint_interval_ms = 14; // Default 60000; 0 disables automatic snapshots.
+  optional uint64 dedup_retention_ms = 15; // Default 24 hours; 0 preserves request IDs indefinitely.
   optional uint32 configuration_shard_id = 12; // Default smallest shard ID; identical on all peers.
 }
 
+message DrainPGRequest { uint32 pg_id = 1; uint64 recovery_token = 2; repeated string failed_endpoints = 3; }
 message ShardRequest { uint32 shard_id = 1; }
 message ShardStatus {
   uint32 shard_id = 1;
@@ -58,6 +61,18 @@ message ShardStatus {
   uint64 automatic_campaign_successes = 21;
   uint64 last_applied = 22;
   bool fsm_enabled = 23;
+  string root_chunk_id = 24;
+  uint64 config_epoch = 25;
+  repeated string members = 26;
+  uint64 observed_config_epoch = 27;
+}
+// Immutable request; retain the exact request for ambiguous retries. Root IDs
+// are allocated by the caller, never invented by FHA. Bit i excludes old_members[i].
+message ChangeMemberRequest {
+  uint32 shard_id = 1; string change_id = 2; uint64 epoch = 3;
+  string old_root = 4; string new_root = 5; string manifest_id = 6;
+  repeated string old_members = 7; repeated string new_members = 8;
+  uint32 excluded = 9;
 }
 message StatusResponse { fstore.fha.v1.Status status = 1; ShardStatus shard = 2; }
 message LogEntry { uint64 lsn = 1; bytes data = 2; }
@@ -67,6 +82,8 @@ message Recovery {
   bytes checkpoint_data = 3;
   repeated LogEntry entries = 4;
   uint64 last_lsn = 5;
+  bool payload_omitted = 6; // Large KV recovery is already applied; bounded diagnostic response.
+  uint64 checkpoint_bytes = 7;
 }
 message CampaignResponse {
   fstore.fha.v1.Status status = 1;
@@ -96,12 +113,14 @@ message RouteBlobResponse {
 // Explicit FHA foundation controls. Existing FMaster business APIs do not
 // silently acquire replicated semantics by enabling this service.
 service FhaService {
+  rpc DrainPG(DrainPGRequest) returns (StatusResponse);
   // Explicit empty-cluster initialization; never used to repair a lost voter.
   rpc Bootstrap(ShardRequest) returns (StatusResponse);
   rpc Campaign(ShardRequest) returns (CampaignResponse);
   // Ends the current writer generation; success means the control record is
   // quorum durable. Failure still stops local writes. Automatic election may
   // elect this node again after its normal failure-detection timeout.
+  rpc ChangeMember(ChangeMemberRequest) returns (StatusResponse);
   rpc StepDown(ShardRequest) returns (StatusResponse);
   rpc Status(ShardRequest) returns (StatusResponse);
   rpc Propose(ProposeRequest) returns (DataResponse);

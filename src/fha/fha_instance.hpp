@@ -3,6 +3,8 @@
 #include "fha/fha_manifest.hpp"
 #include "fha/fha_paxos.hpp"
 #include "fha/fha_fsm.hpp"
+#include "fha/fha_lease.hpp"
+#include <functional>
 
 namespace chunkstore::fha {
 
@@ -14,6 +16,9 @@ struct InstanceStatus {
     std::string manifest_id;
     std::uint64_t last_applied = 0;
     bool fsm_enabled = false;
+    std::string root_id;
+    std::uint64_t config_epoch = 0;
+    std::array<std::string, 5> members;
 };
 
 struct CampaignResult {
@@ -21,8 +26,8 @@ struct CampaignResult {
     Recovery recovery;
 };
 
-// Monotonic progress within one root/manifest generation. Length alone is not
-// comparable across rolled LogChunks; log_sequence identifies their ordering.
+// Compare config_epoch before slot, then log_sequence and length. Length alone
+// is not comparable across rolled LogChunks or transferred roots.
 struct Progress {
     std::uint64_t slot = 0;
     std::string manifest_id;
@@ -30,6 +35,7 @@ struct Progress {
     std::string log_id;
     std::uint64_t length = 0;
     bool sealed = false;
+    std::uint64_t config_epoch = 0;
 };
 
 // FHA consistency instance below KV; owns LOG/manifest and FSM. It is not
@@ -41,22 +47,35 @@ class Instance {
 public:
     Instance(std::vector<std::shared_ptr<Replica>> replicas, std::string root_id,
           std::string node_id, std::uint64_t capacity = max_chunk_bytes,
-          std::unique_ptr<Fsm> fsm = nullptr);
+          std::unique_ptr<Fsm> fsm = nullptr, LeaseClock* clock = nullptr);
     ~Instance();
     Instance(const Instance&) = delete;
     Instance& operator=(const Instance&) = delete;
 
     // Explicit initial provisioning; never call this to replace a lost voter.
+    using ReplicaFactory = std::function<std::shared_ptr<Replica>(const std::string&)>;
+    void configure_journals(std::vector<std::shared_ptr<Replica>> replicas);
+    void configure_membership(std::array<std::string, 5> members, ReplicaFactory factory);
+    // The same immutable descriptor is used for retries. Success confirms the
+    // transfer and initialized new root; role is reported separately by status.
+    // A follower helping/retrying a transfer never campaigns as a side effect.
+    void change_member(const MembershipChange& change);
     void bootstrap();
     CampaignResult campaign();
     Progress heartbeat();
+    Progress renew_lease_if_due(std::chrono::milliseconds interval);
+    // Local-only checks: Blob reads use check_read_lease once; KV checks the
+    // returned term again after reading. Neither method performs storage IO.
+    ReadTerm check_read_lease() const;
+    void validate_read_lease(ReadTerm term) const;
     // Stop serving writes, then persist a terminal FHA control record. Even
     // failure leaves this instance a follower. A new election is required to
     // write again; the record is not delivered to the application FSM.
     void step_down();
     // Non-mutating quorum observation for failure detection, not a read lease.
     std::optional<Progress> observe();
-    // Read-only quorum tail and ordered apply on this shard's owner thread.
+    // Ordinary quorum tail is read-only. A durable membership intent/redirect
+    // can trigger helper completion of that transfer before ordered FSM apply.
     std::optional<Progress> catch_up();
     // Acknowledges only after quorum-durable append AND successful FSM apply.
     std::uint64_t propose(std::string_view command);
@@ -66,6 +85,8 @@ public:
                                std::size_t limit, std::size_t max_bytes = SIZE_MAX, bool* has_more = nullptr) const;
     // Persists the current FSM snapshot and its exact applied LSN.
     void snapshot();
+    unsigned collect_garbage(unsigned budget = 1);
+    bool checkpoint_due() const;
     // Legacy opaque operations are rejected when an FSM is attached.
     std::uint64_t append(std::string_view data);
     void checkpoint(std::string_view data);
@@ -73,6 +94,9 @@ public:
     bool has_kv_fsm() const;
 
 private:
+    void rotate_if_needed();
+    std::unique_ptr<PaxosRoot> prepare_destination(const MembershipChange& change);
+    void finish_change(const MembershipChange& change, std::unique_ptr<PaxosRoot> next = nullptr);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

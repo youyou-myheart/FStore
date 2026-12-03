@@ -131,4 +131,9 @@ data::LocateChunkResponse DistributedClient::locate_chunk(std::string_view chunk
     const auto id = ChunkId::parse(chunk); data::LocateChunkRequest r; r.set_pool(impl_->pool); r.set_chunk_id(std::string(chunk));
     return impl_->invoke([&](const auto&) { return sequence_shard(id.seq_id); }, false, [&](const auto& c) { return c.locate_chunk(r); });
 }
+data::FinalizeChunkResponse DistributedClient::finalize_chunk(std::string_view chunk, std::uint64_t length, bool pending) const {
+    const auto id = ChunkId::parse(chunk); data::FinalizeChunkRequest r;
+    r.set_pool(impl_->pool); r.set_chunk_id(std::string(chunk)); r.set_length(length); r.set_freeze_pending(pending);
+    return impl_->invoke([&](const auto&) { return sequence_shard(id.seq_id); }, true, [&](const auto& c) { return c.finalize_chunk(r); });
+}
 }

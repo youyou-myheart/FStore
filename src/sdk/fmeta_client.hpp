@@ -20,6 +20,7 @@ public:
     data::AllocateChunksResponse allocate_chunks(const data::AllocateChunksRequest&) const;
     data::GetBlobResponse get_blob(const data::GetBlobRequest&) const;
     data::ListBlobChunksResponse list_blob_chunks(const data::ListBlobChunksRequest&) const;
+    data::FinalizeChunkResponse finalize_chunk(const data::FinalizeChunkRequest&) const;
     data::LocateChunkResponse locate_chunk(const data::LocateChunkRequest&) const;
 private:
     struct Impl; std::unique_ptr<Impl> impl_;

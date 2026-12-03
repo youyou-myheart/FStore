@@ -43,6 +43,7 @@ public:
     DATA_RPC(AllocateChunks, allocate_chunks)
     DATA_RPC(GetBlob, get_blob)
     DATA_RPC(ListBlobChunks, list_blob_chunks)
+    DATA_RPC(FinalizeChunk, finalize_chunk)
     DATA_RPC(LocateChunk, locate_chunk)
 #define KV_RPC(Method, method, Request, Response) \
     void Method(google::protobuf::RpcController*, const meta::wire::Request* request, meta::wire::Response* response, google::protobuf::Closure* done) override { \
@@ -68,6 +69,8 @@ public:
     }
     FHA_RPC(Bootstrap, ShardRequest, StatusResponse)
     FHA_RPC(Campaign, ShardRequest, CampaignResponse)
+    FHA_RPC(ChangeMember, ChangeMemberRequest, StatusResponse)
+    FHA_RPC(DrainPG, DrainPGRequest, StatusResponse)
     FHA_RPC(StepDown, ShardRequest, StatusResponse)
     FHA_RPC(Status, ShardRequest, StatusResponse)
     FHA_RPC(Propose, ProposeRequest, DataResponse)

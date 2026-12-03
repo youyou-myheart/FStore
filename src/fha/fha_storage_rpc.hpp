@@ -2,11 +2,20 @@
 
 #include "fha/fha_storage.hpp"
 #include "fha_storage.pb.h"
+#include <thread>
 
 namespace chunkstore::fha {
 class MetaService final : public ::fstore::fha::v1::MetaChunkService {
 public:
-    explicit MetaService(const std::filesystem::path& directory);
+    explicit MetaService(const std::filesystem::path& directory,
+                         std::function<bool(std::uint64_t, std::stop_token)> trash_admission = {});
+    ~MetaService() override;
+    void RetireJournal(google::protobuf::RpcController*, const ::fstore::fha::v1::RetireRequest*, ::fstore::fha::v1::WriteResponse*, google::protobuf::Closure*) override;
+    FileReplica& store() { return store_; }
+    void Fence(google::protobuf::RpcController*, const ::fstore::fha::v1::FenceRequest*, ::fstore::fha::v1::FenceResponse*, google::protobuf::Closure*) override;
+    void Inventory(google::protobuf::RpcController*, const ::fstore::fha::v1::InventoryRequest*, ::fstore::fha::v1::InventoryResponse*, google::protobuf::Closure*) override;
+    void CloseJournal(google::protobuf::RpcController*, const ::fstore::fha::v1::CloseRequest*, ::fstore::fha::v1::WriteResponse*, google::protobuf::Closure*) override;
+    void InstallRoot(google::protobuf::RpcController*, const ::fstore::fha::v1::InstallRootRequest*, ::fstore::fha::v1::WriteResponse*, google::protobuf::Closure*) override;
     void Create(google::protobuf::RpcController*, const ::fstore::fha::v1::CreateRequest*,
                 ::fstore::fha::v1::CreateResponse*, google::protobuf::Closure*) override;
     void Read(google::protobuf::RpcController*, const ::fstore::fha::v1::ReadRequest*,
@@ -15,18 +24,25 @@ public:
                ::fstore::fha::v1::WriteResponse*, google::protobuf::Closure*) override;
 private:
     FileReplica store_;
+    std::function<bool(std::uint64_t, std::stop_token)> trash_admission_;
+    std::jthread collector_;
 };
 
 class RpcReplica final : public Replica {
 public:
-    explicit RpcReplica(const std::string& endpoint, int timeout_ms = 1000);
+    explicit RpcReplica(const std::string& endpoint, int timeout_ms = 1000, std::uint64_t epoch = 0);
     ~RpcReplica() override;
     RpcReplica(const RpcReplica&) = delete;
     RpcReplica& operator=(const RpcReplica&) = delete;
     void create(const std::string& id, std::uint64_t capacity) override;
+    void create_journal(const std::string& id, std::uint64_t capacity) override;
+    void create_paxos(const std::string& id, std::uint64_t capacity) override;
     View read(const std::string& id) override;
+    void retire_journal(const std::string&) override;
     Head head(const std::string& id) override;
+    RangeView read_range(const std::string&, std::uint64_t offset, std::uint64_t length) override;
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal = false) override;
+    std::unique_ptr<PendingWrite> begin_write(const std::string&, std::uint64_t, std::string_view, bool, CompletionSignal&) override;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

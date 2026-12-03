@@ -1,6 +1,7 @@
 #include "fha/fha_paxos.hpp"
 #include "support/unit.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <bit>
@@ -18,8 +19,14 @@ class MemoryReplica final : public Replica {
 public:
     std::atomic<bool> down{false}, reject_accept{false}, reject_chosen{false}, pause_accept{false}, reject_create{false};
     std::atomic<unsigned> drop_accept_acks{0};
+    std::atomic<unsigned> drop_prepare_acks{0};
     std::atomic<unsigned> create_calls{0}, write_calls{0};
     std::atomic<int> reject_chosen_slot{-1};
+    struct Attempt { unsigned type; std::uint64_t offset; std::string bytes; };
+    bool trace_writes = false, forbid_reads_between_prepare_and_accept = false;
+    // Simulates a delayed, valid Chosen broadcast racing the Prepare reply.
+    std::string chosen_after_next_prepare;
+    std::vector<Attempt> attempts() { std::lock_guard lock(mutex_); return attempts_; }
     void create(const std::string& id, std::uint64_t capacity) override {
         ++create_calls;
         if (reject_create.load()) throw Unavailable("create partition");
@@ -29,6 +36,7 @@ public:
     }
     View read(const std::string& id) override {
         available(); std::lock_guard lock(mutex_);
+        if (forbid_reads_between_prepare_and_accept && prepared_) throw Unavailable("unexpected read between Prepare and Accept");
         const auto found = chunks_.find(id);
         if (found == chunks_.end()) throw NotFound("missing");
         return found->second;
@@ -37,6 +45,11 @@ public:
         ++write_calls;
         available();
         const bool accept = data.size() > 8 && static_cast<unsigned char>(data[8]) == 2;
+        const bool prepare = data.size() > 8 && (data[8] == 1 || data[8] == 4);
+        if (trace_writes) {
+            std::lock_guard lock(mutex_);
+            attempts_.push_back({static_cast<unsigned char>(data[8]), offset, std::string(data)});
+        }
         if (accept && reject_accept.load()) throw Unavailable("accept partition");
         if (data.size() >= 17 && static_cast<unsigned char>(data[8]) == 3) {
             std::uint64_t slot = 0;
@@ -51,6 +64,7 @@ public:
             if (!pause_cv_.wait_for(lock, std::chrono::seconds(10), [&] { return released_; })) throw Unavailable("pause expired");
         }
         std::this_thread::yield();
+        std::string delayed_chosen;
         {
             std::lock_guard lock(mutex_);
             auto& chunk = chunks_.at(id);
@@ -60,6 +74,18 @@ public:
             }
             if (chunk.sealed || offset != chunk.data.size() || data.size() > chunk.capacity - offset) throw Conflict("offset conflict");
             chunk.data += data; chunk.sealed = seal;
+            if (prepare) {
+                prepared_ = true;
+                delayed_chosen = std::move(chosen_after_next_prepare);
+                chosen_after_next_prepare.clear();
+            }
+            if (accept) prepared_ = false;
+        }
+        if (!delayed_chosen.empty()) write(id, offset + data.size(), delayed_chosen, false);
+        if (prepare) {
+            auto remaining = drop_prepare_acks.load();
+            while (remaining && !drop_prepare_acks.compare_exchange_weak(remaining, remaining - 1)) {}
+            if (remaining) throw Unavailable("Prepare durable but reply lost");
         }
         if (accept) {
             auto remaining = drop_accept_acks.load();
@@ -82,6 +108,8 @@ private:
     std::mutex mutex_, pause_mutex_;
     std::condition_variable pause_cv_;
     bool paused_ = false, released_ = false;
+    bool prepared_ = false;
+    std::vector<Attempt> attempts_;
     std::map<std::string, View> chunks_;
 };
 struct Cluster {
@@ -431,9 +459,230 @@ void malformed_chosen_acknowledgements_fail_closed() {
         check(mutations(c) == before, "invalid chosen certificate triggered writes instead of failing closed");
     }
 }
+MembershipChange transfer() {
+    return {"replace-e", 1, "root", "root-v2", "manifest",
+        {"A", "B", "C", "D", "E"}, {"A", "B", "C", "D", "F"}, 16};
+}
+void transfer_writes_excluded_voter_but_does_not_count_it() {
+    Cluster c; PaxosRoot root(c.replicas, "root", "primary"); root.configure_membership(transfer().old_members); root.bootstrap(); root.propose(0, "manifest");
+    c.nodes[2]->reject_accept = true; c.nodes[3]->reject_accept = true;
+    const auto change = transfer();
+    unit::expect<Unavailable>([&] { root.change_member(1, change); });
+    check(c.nodes[4]->read("root").data.find(encode_membership(change)) != std::string::npos, "excluded voter did not persist change");
+    unit::expect<Conflict>([&] { root.observe(); });
+    // A+B+E already accepted the value. A new process must retain it and may
+    // not complete using the ordinary majority or overwrite it with a manifest.
+    PaxosRoot restarted(c.replicas, "root", "restart");
+    restarted.configure_membership(transfer().old_members);
+    unit::expect<Unavailable>([&] { restarted.recover(); });
+    unit::expect<Unavailable>([&] { restarted.propose(1, "overwrite"); });
+    c.nodes[2]->reject_accept = false;
+    const auto result = restarted.change_member(1, change);
+    check(result.transfer == change && result.manifest_id == "manifest", "transfer did not finish with retained quorum");
+    check(root.observe() == result, "old process did not discover transfer");
+    unit::expect<Conflict>([&] { root.propose(2, "stale-leader"); });
+    check(root.change_member(1, change) == result, "transfer retry was not idempotent");
+    auto other = change; other.new_root = "other-root";
+    unit::expect<Conflict>([&] { root.change_member(1, other); });
+}
+void transfer_quorum_masks_and_read_intersections() {
+    for (const auto mask : quorums()) {
+        Cluster c; PaxosRoot root(c.replicas, "root", "primary"); root.configure_membership(transfer().old_members); root.bootstrap(); root.propose(0, "manifest");
+        for (unsigned i = 0; i < 5; ++i) c.nodes[i]->reject_accept = !(mask & (1u << i));
+        const auto change = transfer();
+        if (mask & 16u) {
+            unit::expect<Unavailable>([&] { root.change_member(1, change); });
+            continue;
+        }
+        const auto result = root.change_member(1, change);
+        check(result.transfer == change, "retained quorum rejected");
+        for (const auto read_mask : quorums()) {
+            c.reachable(read_mask);
+            check(root.observe() == result, "read quorum lost terminal redirect");
+            unit::expect<Conflict>([&] { root.propose(2, "forbidden"); });
+        }
+    }
+}
+void transfer_certificate_cannot_count_removed_member() {
+    Cluster c; PaxosRoot root(c.replicas, "root", "primary"); root.configure_membership(transfer().old_members); root.bootstrap(); root.propose(0, "manifest");
+    root.change_member(1, transfer());
+    const auto length = c.nodes[0]->read("root").data.size();
+    c.nodes[0]->replace_byte("root", length - 1, 1u | 2u | 16u);
+    unit::expect<Corrupt>([&] { root.recover(); });
+    unit::expect<Corrupt>([&] { root.observe(); });
+}
+void transfer_fences_inflight_election() {
+    Cluster c; PaxosRoot stale(c.replicas, "root", "stale"), mover(c.replicas, "root", "mover");
+    stale.configure_membership(transfer().old_members); mover.configure_membership(transfer().old_members);
+    stale.bootstrap(); stale.propose(0, "manifest");
+    c.nodes[0]->pause_accept = true;
+    auto pending = std::async(std::launch::async, [&] { return stale.propose(1, "stale-manifest"); });
+    c.nodes[0]->wait_paused();
+    try { check(mover.change_member(1, transfer()).transfer.has_value(), "transfer lost election"); }
+    catch (...) { c.nodes[0]->release(); throw; }
+    c.nodes[0]->release();
+    check(pending.get().transfer == transfer(), "inflight election ignored terminal value");
+    unit::expect<Conflict>([&] { stale.propose(2, "stale-successor"); });
+}
+
+void transfer_certificates_use_stable_identities() {
+    std::array<unsigned, 5> order{0, 1, 2, 3, 4};
+    const auto change = transfer();
+    do {
+        Cluster c; PaxosRoot first(c.replicas, "root", "primary");
+        first.configure_membership(change.old_members); first.bootstrap(); first.propose(0, "manifest");
+        c.nodes[2]->reject_accept = true; c.nodes[3]->reject_accept = true;
+        unit::expect<Unavailable>([&] { first.change_member(1, change); });
+        std::vector<std::shared_ptr<Replica>> replicas;
+        std::array<std::string, 5> members;
+        for (unsigned i = 0; i < 5; ++i) { replicas.push_back(c.nodes[order[i]]); members[i] = change.old_members[order[i]]; }
+        PaxosRoot restarted(replicas, "root", "restart"); restarted.configure_membership(members);
+        unit::expect<Unavailable>([&] { restarted.recover(); });
+        unit::expect<Conflict>([&] { first.observe(); });
+        c.nodes[2]->reject_accept = false;
+        check(restarted.recover()->transfer == change, "reordered recovery lost transfer");
+        check(first.observe()->transfer == change, "original ordering rejected valid transfer");
+        // A/B/C/E replied, but the certificate must encode descriptor positions
+        // even when the local process traversed those peers in another order.
+        check(static_cast<unsigned char>(c.nodes[0]->read("root").data.back()) == 23,
+              "transfer certificate used local replica indices");
+    } while (std::next_permutation(order.begin(), order.end()));
+}
+
+void transfer_prepare_quorum_uses_identities() {
+    Cluster c; PaxosRoot first(c.replicas, "root", "primary");
+    const auto change = transfer(); first.configure_membership(change.old_members);
+    first.bootstrap(); first.propose(0, "manifest");
+    c.reachable(19); // A/B/E, only two retained voters can promise.
+    PaxosRoot reordered({c.nodes[4], c.nodes[0], c.nodes[1], c.nodes[2], c.nodes[3]}, "root", "restart");
+    reordered.configure_membership({"E", "A", "B", "C", "D"});
+    unit::expect<Unavailable>([&] { reordered.change_member(1, change); });
+    check(first.observe()->manifest_id == "manifest", "excluded promise permitted transfer Accept");
+}
+
+void transfer_rejects_unknown_identities_before_mutation() {
+    Cluster c; PaxosRoot root(c.replicas, "root", "primary");
+    const auto change = transfer(); root.configure_membership(change.old_members);
+    root.bootstrap(); root.propose(0, "manifest");
+    auto wrong = change; wrong.old_members[4] = "X";
+    auto before = mutations(c);
+    unit::expect<Conflict>([&] { root.change_member(1, wrong); });
+    check(mutations(c) == before, "invalid member set wrote a promise");
+    c.nodes[2]->reject_accept = true; c.nodes[3]->reject_accept = true;
+    unit::expect<Unavailable>([&] { root.change_member(1, change); });
+    PaxosRoot restarted(c.replicas, "root", "wrong-config"); restarted.configure_membership(wrong.old_members);
+    PaxosRoot unidentified(c.replicas, "root", "missing-config");
+    before = mutations(c);
+    unit::expect<Conflict>([&] { restarted.recover(); });
+    unit::expect<Conflict>([&] { unidentified.recover(); });
+    check(mutations(c) == before, "recovery mutated root before validating identities");
+}
+void prepare_summarizes_chosen_and_unresolved_acceptance() {
+    Cluster c; PaxosRoot first(c.replicas, "root", "primary"); first.bootstrap(); first.propose(0, "previous-manifest");
+    for (const auto& node : c.nodes) node->reject_chosen = true;
+    first.propose(1, "unresolved-manifest");
+    for (const auto& node : c.nodes) node->reject_accept = true;
+    PaxosRoot next(c.replicas, "root", "next");
+    unit::expect<Unavailable>([&] { next.recover(); });
+    for (const auto& node : c.nodes) {
+        const auto bytes = node->read("root").data;
+        std::size_t offset = 0, last = 0;
+        while (offset < bytes.size()) {
+            last = offset; unsigned size = 0;
+            for (unsigned j = 4; j < 8; ++j) size = (size << 8) | static_cast<unsigned char>(bytes[offset + j]);
+            offset += size;
+        }
+        const auto summary = bytes.substr(last);
+        check(static_cast<unsigned char>(summary[8]) == 4 && summary.find("previous-manifest") != std::string::npos &&
+            summary.find("unresolved-manifest") != std::string::npos, "prepare omitted chosen or pending acceptance");
+        node->reject_accept = false; node->reject_chosen = false;
+    }
+    check(next.recover() == RootEntry{1, "unresolved-manifest"}, "prepare summary changed pending value");
+}
+
+void accept_uses_each_prepares_end_without_another_read() {
+    Cluster c; PaxosRoot root(c.replicas, "root", "primary"); root.bootstrap();
+    c.reachable(7); root.propose(0, "previous"); c.reachable(31);
+    std::vector<std::size_t> old_lengths;
+    for (const auto& node : c.nodes) {
+        old_lengths.push_back(node->read("root").data.size());
+        node->trace_writes = true;
+        node->forbid_reads_between_prepare_and_accept = true;
+    }
+    check(old_lengths[0] != old_lengths[4], "fixture did not have different replica histories");
+    check(root.propose(1, "next") == RootEntry{1, "next"}, "Accept required another read after Prepare");
+    std::vector<std::uint64_t> offsets;
+    for (unsigned i = 0; i < c.nodes.size(); ++i) {
+        const auto writes = c.nodes[i]->attempts();
+        check(writes.size() == 3 && writes[0].type == 4 && writes[1].type == 2 && writes[2].type == 3,
+              "uncontended proposal repeated Prepare or Accept");
+        check(writes[0].offset == old_lengths[i] && writes[1].offset == old_lengths[i] + writes[0].bytes.size(),
+              "Accept did not use this replica's Prepare boundary");
+        offsets.push_back(writes[1].offset);
+    }
+    check(offsets[0] != offsets[4], "proposal shared a global Accept offset across replicas");
+}
+
+std::uint64_t frame_number(std::string_view bytes, std::size_t position, unsigned size) {
+    std::uint64_t result = 0;
+    for (unsigned i = 0; i < size; ++i) result = (result << 8) | static_cast<unsigned char>(bytes.at(position + i));
+    return result;
+}
+void intervening_chosen_record_requires_a_new_prepare() {
+    Cluster c; PaxosRoot root(c.replicas, "root", "primary"); root.bootstrap();
+    // Three voters have accepted slot 0 but have not received its Chosen
+    // marker. A delayed learn can legitimately append it AFTER slot 1 Prepare.
+    for (unsigned i = 0; i < 3; ++i) c.nodes[i]->reject_chosen = true;
+    root.propose(0, "previous");
+    const auto bytes = c.nodes[4]->read("root").data;
+    std::size_t offset = 0, last = 0;
+    while (offset < bytes.size()) { last = offset; offset += frame_number(bytes, offset + 4, 4); }
+    check(bytes[last + 8] == 3, "fixture did not capture a real Chosen frame");
+    for (unsigned i = 0; i < c.nodes.size(); ++i) {
+        auto& node = c.nodes[i];
+        node->reject_chosen = false;
+        if (i < 3) node->chosen_after_next_prepare = bytes.substr(last);
+        node->trace_writes = true;
+    }
+    check(root.propose(1, "next") == RootEntry{1, "next"}, "proposal did not recover an offset conflict");
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto writes = c.nodes[i]->attempts();
+        check(writes.size() == 6 && writes[0].type == 4 && writes[1].type == 3 && writes[2].type == 2 &&
+              writes[3].type == 4 && writes[4].type == 2 && writes[5].type == 3,
+              "Accept slid past an intervening Chosen instead of preparing again");
+        check(writes[2].offset == writes[0].offset + writes[0].bytes.size(), "first Accept refreshed its offset");
+        check(writes[3].offset == writes[1].offset + writes[1].bytes.size(), "new Prepare did not reread the changed tail");
+        check(writes[4].offset == writes[3].offset + writes[3].bytes.size(), "retried Accept used the previous round's offset");
+        check(frame_number(writes[3].bytes, 17, 8) > frame_number(writes[0].bytes, 17, 8), "failed Accept reused the old ballot");
+    }
+}
+
+void missing_prepare_reply_cannot_supply_an_accept_offset() {
+    Cluster c; PaxosRoot root(c.replicas, "root", "primary"); root.bootstrap();
+    for (auto& node : c.nodes) node->trace_writes = true;
+    c.nodes[0]->drop_prepare_acks = 1; c.nodes[1]->drop_prepare_acks = 1;
+    check(root.propose(0, "chosen") == RootEntry{0, "chosen"}, "remaining three prepared replicas did not commit");
+    for (unsigned i = 0; i < c.nodes.size(); ++i) {
+        unsigned accepts = 0;
+        for (const auto& attempt : c.nodes[i]->attempts()) accepts += attempt.type == 2;
+        check(accepts == (i < 2 ? 0u : 1u), "Accept used an unacknowledged Prepare offset");
+    }
+    check(root.observe() == RootEntry{0, "chosen"}, "learning to a replica with a lost Prepare reply failed");
+}
+
 }
 int main() {
-    return unit::run({{"root_history_and_prefix", root_history_and_prefix},
+    return unit::run({{"accept_uses_each_prepares_end_without_another_read", accept_uses_each_prepares_end_without_another_read},
+        {"intervening_chosen_record_requires_a_new_prepare", intervening_chosen_record_requires_a_new_prepare},
+        {"missing_prepare_reply_cannot_supply_an_accept_offset", missing_prepare_reply_cannot_supply_an_accept_offset},
+        {"transfer_writes_excluded_voter_but_does_not_count_it", transfer_writes_excluded_voter_but_does_not_count_it},
+        {"transfer_quorum_masks_and_read_intersections", transfer_quorum_masks_and_read_intersections},
+        {"transfer_certificate_cannot_count_removed_member", transfer_certificate_cannot_count_removed_member},
+        {"transfer_fences_inflight_election", transfer_fences_inflight_election},
+        {"transfer_certificates_use_stable_identities (120 orders)", transfer_certificates_use_stable_identities},
+        {"transfer_prepare_quorum_uses_identities", transfer_prepare_quorum_uses_identities},
+        {"transfer_rejects_unknown_identities_before_mutation", transfer_rejects_unknown_identities_before_mutation},
+        {"prepare_summarizes_chosen_and_unresolved_acceptance", prepare_summarizes_chosen_and_unresolved_acceptance},{"root_history_and_prefix", root_history_and_prefix},
         {"quorum_intersection_and_restart", quorum_intersection_and_restart}, {"lost_accept_replies", lost_accept_replies},
         {"prepare_only_is_not_a_manifest", prepare_only_is_not_a_manifest}, {"concurrent_proposers", concurrent_proposers},
         {"stale_accept_is_fenced_by_cas", stale_accept_is_fenced_by_cas}, {"malformed_and_membership", malformed_and_membership},

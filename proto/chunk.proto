@@ -127,6 +127,9 @@ message RepairRequest {
   CopyPriority priority = 3;
   uint64 pg_epoch = 15;
   uint64 recovery_token = 16;
+  bool metadata = 17; // FHA journals only; never Paxos acceptor history.
+  bool terminal_root = 19; // Only immutable, certified Paxos transfers under a PG recovery fence.
+  bool extend_only = 18; // Automatic repair: reject open/divergent/longer targets.
 }
 
 message RepairResponse {
@@ -148,6 +151,9 @@ message RepairBlock {
   optional CloseReason close_reason = 10;
   uint64 pg_epoch = 15;
   uint64 recovery_token = 16;
+  bool metadata = 17;
+  bool terminal_root = 19; // Only immutable, certified Paxos transfers under a PG recovery fence.
+  bool extend_only = 18;
 }
 
 message TrafficStatsRequest {}
@@ -188,16 +194,27 @@ service ChunkService {
 // Durable recovery fences and paginated PG inventory. A Source fence blocks
 // namespace mutations and appends. Recovery seals chunks before copying.
 enum PGFenceMode { PG_ACTIVE = 0; PG_SOURCE = 1; PG_TARGET = 2; PG_RETIRED = 3; }
-message PGInventoryRequest { uint32 pg_id = 1; string after_chunk = 2; uint32 limit = 3; }
+message PGInventoryRequest {
+  uint32 pg_id = 1; string after_chunk = 2; uint32 limit = 3;
+  bool include_lengths = 4;
+  bool metadata = 5;
+  string only_chunk = 6; // Exact lookup for a pending repair; missing returns no entry.
+  optional uint64 digest_length = 7; // Closed prefix only, charged to background copy.
+}
 message PGChunkEntry {
   string chunk_id = 1; bool frozen = 2;
   uint64 length = 3; uint64 capacity = 4; uint32 crc32c = 5; // SealPG inspection only.
   optional CloseReason close_reason = 6;
+  bool has_lengths = 7;
+  bool retired = 8; // FHA checkpoint GC tombstone, never an ordinary user Chunk.
 }
 // Internal repair operation: requires a matching SOURCE PG fence and nonzero token.
 message SealChunkRequest {
   string chunk_id = 1; optional uint64 expected_length = 2;
+  bool online_repair = 3; // Close this replica's current tail; does not pad/truncate.
+  bool metadata = 4; // Typed FHA journals only; Paxos roots are excluded.
   uint64 recovery_token = 16;
+  uint64 pg_epoch = 17;
 }
 message SealPGRequest {
   uint32 pg_id = 1; uint64 recovery_token = 2; string after_chunk = 3;

@@ -1,10 +1,15 @@
 #include "fha/fha_storage_rpc.hpp"
+#include <condition_variable>
+#include <mutex>
+#include "fha/fha_paxos.hpp"
 
 #include <brpc/channel.h>
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
 
 #include <utility>
+#include <chrono>
+#include <atomic>
 #include "common/metaspace.hpp"
 
 namespace chunkstore::fha {
@@ -94,14 +99,44 @@ void check_response(const brpc::Controller& controller, const Response& response
 }
 } // namespace
 
-MetaService::MetaService(const std::filesystem::path& directory) : store_(directory, true) {}
+MetaService::MetaService(const std::filesystem::path& directory,
+                         std::function<bool(std::uint64_t, std::stop_token)> admission) : store_(directory, true), trash_admission_(std::move(admission)) {
+    collector_ = std::jthread([this](std::stop_token stop) {
+        std::mutex mutex; std::condition_variable_any wake; std::unique_lock lock(mutex);
+        while (!stop.stop_requested()) {
+            try {
+                const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+                store_.collect_trash(now, 256, [&](auto bytes) { return !stop.stop_requested() && (!trash_admission_ || trash_admission_(bytes, stop)); });
+            } catch (const std::exception& e) { LOG(ERROR) << "FHA trash collection: " << e.what(); }
+            wake.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
+        }
+    });
+}
+MetaService::~MetaService() = default;
+void MetaService::RetireJournal(google::protobuf::RpcController* c, const wire::RetireRequest* q, wire::WriteResponse* r, google::protobuf::Closure* done) {
+    complete(c, r, done, [&] {
+        valid_request(*q);
+        const auto retire = [&] { store_.retire_journal(q->chunk_id()); };
+        if (q->recovery_token()) store_.recovery_access(q->chunk_id(), q->recovery_token(), retire);
+        else store_.access(q->chunk_id(), q->pg_epoch(), true, [&] {
+            if (store_.pg_state(metaspace::pg(q->chunk_id())).mode != 0) throw Conflict("GC waits for PG recovery");
+            retire();
+        });
+    });
+}
 
 void MetaService::Create(google::protobuf::RpcController* controller, const wire::CreateRequest* request,
                          wire::CreateResponse* response, google::protobuf::Closure* done) {
     complete(controller, response, done, [&] {
         valid_request(*request);
         valid_capacity(request->capacity());
-        store_.create(request->chunk_id(), request->capacity());
+        if (request->journal() && request->paxos()) throw std::invalid_argument("conflicting chunk types");
+        store_.access(request->chunk_id(), request->pg_epoch(), true, [&] {
+        if (request->paxos()) store_.create_paxos(request->chunk_id(), request->capacity());
+        else if (request->journal()) store_.create_journal(request->chunk_id(), request->capacity());
+        else store_.create(request->chunk_id(), request->capacity());
+        response->set_paxos_guarded(request->paxos());
+        }, true);
     });
 }
 
@@ -109,6 +144,15 @@ void MetaService::Read(google::protobuf::RpcController* controller, const wire::
                        wire::ReadResponse* response, google::protobuf::Closure* done) {
     complete(controller, response, done, [&] {
         valid_request(*request);
+        store_.access(request->chunk_id(), request->pg_epoch(), false, [&] {
+        if (request->head_only() && request->has_offset()) throw std::invalid_argument("head cannot specify range");
+        if (request->has_offset()) {
+            if (request->length() > max_chunk_bytes) throw std::invalid_argument("metadata range too large");
+            auto range = store_.read_range(request->chunk_id(), request->offset(), request->length());
+            response->set_capacity(range.capacity); response->set_sealed(range.sealed);
+            response->set_logical_length(range.length); response->set_offset(range.offset);
+            response->mutable_data()->swap(range.data); return;
+        }
         if (request->head_only()) {
             const auto head = store_.head(request->chunk_id());
             if (!head.capacity || head.capacity > max_chunk_bytes || head.length > head.capacity) {
@@ -128,6 +172,7 @@ void MetaService::Read(google::protobuf::RpcController* controller, const wire::
         response->set_sealed(view.sealed);
         response->set_logical_length(view.data.size());
         response->mutable_data()->swap(view.data);
+        });
     });
 }
 
@@ -136,15 +181,77 @@ void MetaService::Write(google::protobuf::RpcController* controller, const wire:
     complete(controller, response, done, [&] {
         valid_request(*request);
         valid_write(request->offset(), request->length(), request->data());
-        store_.write(request->chunk_id(), request->offset(), request->data(), request->seal());
+        store_.access(request->chunk_id(), request->pg_epoch(), true, [&] {
+            store_.write(request->chunk_id(), request->offset(), request->data(), request->seal());
+        });
+    });
+}
+
+void MetaService::Fence(google::protobuf::RpcController* c, const wire::FenceRequest* q, wire::FenceResponse* r, google::protobuf::Closure* done) {
+    complete(c, r, done, [&] {
+        std::map<std::string, std::string> moved; for (const auto& alias : q->aliases()) if (!moved.emplace(alias.from(), alias.to()).second) throw std::invalid_argument("duplicate PG forwarding alias");
+        store_.fence_pg(q->pg_id(), q->expected_epoch(), q->token(), q->mode(), {q->endpoints().begin(), q->endpoints().end()}, moved);
+        auto state = store_.pg_state(q->pg_id()); r->mutable_state()->set_epoch(state.epoch); r->mutable_state()->set_token(state.token); r->mutable_state()->set_mode(state.mode);
+        for (const auto& endpoint : state.endpoints) r->mutable_state()->add_endpoints(endpoint);
+        for (const auto& [from, to] : state.moved) { auto* a = r->mutable_state()->add_aliases(); a->set_from(from); a->set_to(to); }
+    });
+}
+void MetaService::Inventory(google::protobuf::RpcController* c, const wire::InventoryRequest* q, wire::InventoryResponse* r, google::protobuf::Closure* done) {
+    complete(c, r, done, [&] {
+        if (!q->limit() || q->limit() > 1000) throw std::invalid_argument("invalid inventory page size");
+        auto state = store_.pg_state(q->pg_id()); r->mutable_state()->set_epoch(state.epoch); r->mutable_state()->set_token(state.token); r->mutable_state()->set_mode(state.mode);
+        for (const auto& endpoint : state.endpoints) r->mutable_state()->add_endpoints(endpoint);
+        for (const auto& [from, to] : state.moved) { auto* a = r->mutable_state()->add_aliases(); a->set_from(from); a->set_to(to); }
+        auto page = store_.inventory(q->pg_id(), q->after(), q->limit() + 1);
+        r->set_more(page.size() > q->limit());
+        for (std::size_t i = 0; i < page.size() && i < q->limit(); ++i) {
+            const auto& item = page[i]; auto* v = r->add_entries(); v->set_id(item.id); v->set_capacity(item.capacity); v->set_length(item.length); v->set_sealed(item.sealed); v->set_paxos(item.paxos); v->set_retired(item.retired);
+        }
+    });
+}
+void MetaService::CloseJournal(google::protobuf::RpcController* c, const wire::CloseRequest* q, wire::WriteResponse* r, google::protobuf::Closure* done) {
+    complete(c, r, done, [&] { store_.recovery_access(q->id(), q->token(), [&] { store_.seal_journal(q->id()); }); });
+}
+void MetaService::InstallRoot(google::protobuf::RpcController* c, const wire::InstallRootRequest* q, wire::WriteResponse* r, google::protobuf::Closure* done) {
+    complete(c, r, done, [&] {
+        View archive{q->capacity(), true, q->data()}; validate_terminal_root(q->id(), archive);
+        store_.recovery_access(q->id(), q->token(), [&] {
+            try { (void)terminal_root_archive(q->id(), {archive, store_.read(q->id())}); } catch (const NotFound&) {}
+            store_.install_terminal(q->id(), q->capacity(), q->data());
+        });
     });
 }
 
 struct RpcReplica::Impl {
+    const std::uint64_t epoch;
     brpc::Channel channel;
     wire::MetaChunkService_Stub stub{&channel};
+    std::atomic<std::int64_t> retry_after_ns{0};
+    static std::int64_t now_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void before() const {
+        if (now_ns() < retry_after_ns.load(std::memory_order_relaxed)) throw Unavailable("metadata endpoint is cooling down after an RPC transport failure");
+    }
+    void after(const brpc::Controller& call) {
+        // One failed endpoint must not cost a timeout at every prepare, accept,
+        // copied entry and seal during rollover. This removes no quorum votes:
+        // every skipped request is still a failed request, never an ACK.
+        if (call.Failed()) retry_after_ns.store(now_ns() + 1000000000, std::memory_order_relaxed);
+    }
 
-    Impl(const std::string& endpoint, int timeout_ms) {
+    struct WriteCall final : PendingWrite, google::protobuf::Closure {
+        Impl& owner; CompletionSignal& signal;
+        wire::WriteRequest request; wire::WriteResponse response; brpc::Controller call;
+        std::atomic<bool> done{false}; bool started = false;
+        WriteCall(Impl& transport, CompletionSignal& completion) : owner(transport), signal(completion) {}
+        ~WriteCall() override { if (started) brpc::Join(call.call_id()); }
+        void Run() override { done.store(true, std::memory_order_release); signal.notify(); }
+        bool ready() const override { return done.load(std::memory_order_acquire); }
+        void finish() override { brpc::Join(call.call_id()); owner.after(call); check_response(call, response); }
+    };
+
+    Impl(const std::string& endpoint, int timeout_ms, std::uint64_t e) : epoch(e) {
         if (endpoint.empty() || endpoint.size() > 1024 || endpoint.find('\0') != std::string::npos || timeout_ms <= 0) {
             throw std::invalid_argument("invalid metadata endpoint or timeout");
         }
@@ -161,27 +268,38 @@ struct RpcReplica::Impl {
     }
 };
 
-RpcReplica::RpcReplica(const std::string& endpoint, int timeout_ms) : impl_(std::make_unique<Impl>(endpoint, timeout_ms)) {}
+RpcReplica::RpcReplica(const std::string& endpoint, int timeout_ms, std::uint64_t epoch) : impl_(std::make_unique<Impl>(endpoint, timeout_ms, epoch)) {}
 RpcReplica::~RpcReplica() = default;
 
 void RpcReplica::create(const std::string& id, std::uint64_t capacity) {
     valid_id(id);
     valid_capacity(capacity);
-    wire::CreateRequest request;
+    wire::CreateRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_capacity(capacity);
     wire::CreateResponse response;
     brpc::Controller controller;
-    impl_->stub.Create(&controller, &request, &response, nullptr);
+    impl_->before(); impl_->stub.Create(&controller, &request, &response, nullptr); impl_->after(controller);
     check_response(controller, response);
+}
+
+void RpcReplica::create_paxos(const std::string& id, std::uint64_t capacity) {
+    valid_id(id); valid_capacity(capacity);
+    wire::CreateRequest request; request.set_pg_epoch(impl_->epoch);
+    request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id));
+    request.set_chunk_id(id); request.set_capacity(capacity); request.set_paxos(true);
+    wire::CreateResponse response; brpc::Controller call;
+    impl_->before(); impl_->stub.Create(&call, &request, &response, nullptr); impl_->after(call);
+    check_response(call, response);
+    if (!response.paxos_guarded()) throw Conflict("FServer lacks guarded Paxos creation support");
 }
 
 View RpcReplica::read(const std::string& id) {
     valid_id(id);
-    wire::ReadRequest request;
+    wire::ReadRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id);
     wire::ReadResponse response;
     brpc::Controller controller;
-    impl_->stub.Read(&controller, &request, &response, nullptr);
+    impl_->before(); impl_->stub.Read(&controller, &request, &response, nullptr); impl_->after(controller);
     check_response(controller, response);
     if (!response.capacity() || response.capacity() > max_chunk_bytes || response.data().size() > response.capacity() ||
         (response.has_logical_length() && response.logical_length() != response.data().size())) {
@@ -190,13 +308,42 @@ View RpcReplica::read(const std::string& id) {
     return {response.capacity(), response.sealed(), std::move(*response.mutable_data())};
 }
 
+RangeView RpcReplica::read_range(const std::string& id, std::uint64_t offset, std::uint64_t length) {
+    valid_id(id);
+    if (length > max_chunk_bytes || offset > max_chunk_bytes) throw std::invalid_argument("invalid metadata range");
+    wire::ReadRequest request; request.set_pg_epoch(impl_->epoch); request.set_space(std::string(metaspace::name));
+    request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_offset(offset); request.set_length(length);
+    wire::ReadResponse response; brpc::Controller controller;
+    impl_->before(); impl_->stub.Read(&controller, &request, &response, nullptr); impl_->after(controller); check_response(controller, response);
+    if (!response.has_offset()) {
+        // Older servers return the complete snapshot. Validate before slicing.
+        if (!response.capacity() || response.capacity() > max_chunk_bytes || response.data().size() > response.capacity() ||
+            (response.has_logical_length() && response.logical_length() != response.data().size()))
+            throw Corrupt("invalid legacy range response");
+        return {response.capacity(), response.data().size(), offset, response.sealed(), offset < response.data().size() ? response.data().substr(offset, length) : std::string{}};
+    }
+    if (response.offset() != offset || !response.has_logical_length() || !response.capacity() || response.capacity() > max_chunk_bytes ||
+        response.logical_length() > response.capacity() ||
+        response.data().size() != (offset < response.logical_length() ? std::min(length, response.logical_length() - offset) : 0)) throw Corrupt("invalid metadata range response");
+    return {response.capacity(), response.logical_length(), offset, response.sealed(), std::move(*response.mutable_data())};
+}
+
+void RpcReplica::create_journal(const std::string& id, std::uint64_t capacity) {
+    valid_id(id); valid_capacity(capacity);
+    wire::CreateRequest request; request.set_pg_epoch(impl_->epoch);
+    request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id);
+    request.set_capacity(capacity); request.set_journal(true);
+    wire::CreateResponse response; brpc::Controller controller;
+    impl_->before(); impl_->stub.Create(&controller, &request, &response, nullptr); impl_->after(controller); check_response(controller, response);
+}
+
 Head RpcReplica::head(const std::string& id) {
     valid_id(id);
-    wire::ReadRequest request;
+    wire::ReadRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_head_only(true);
     wire::ReadResponse response;
     brpc::Controller controller;
-    impl_->stub.Read(&controller, &request, &response, nullptr);
+    impl_->before(); impl_->stub.Read(&controller, &request, &response, nullptr); impl_->after(controller);
     check_response(controller, response);
     // An older peer can ignore head_only and return a full snapshot. Requiring
     // length presence avoids mistaking that reply (including empty data) for a head.
@@ -207,16 +354,37 @@ Head RpcReplica::head(const std::string& id) {
     return {response.capacity(), response.sealed(), response.logical_length()};
 }
 
+std::unique_ptr<PendingWrite> RpcReplica::begin_write(const std::string& id, std::uint64_t offset,
+                                                      std::string_view data, bool seal, CompletionSignal& signal) {
+    valid_id(id); valid_write(offset, data.size(), data); impl_->before();
+    auto pending = std::make_unique<Impl::WriteCall>(*impl_, signal);
+    auto& request = pending->request; request.set_pg_epoch(impl_->epoch);
+    request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id);
+    request.set_offset(offset); request.set_length(data.size()); request.set_seal(seal);
+    if (!data.empty()) request.set_data(data.data(), data.size());
+    pending->started = true;
+    impl_->stub.Write(&pending->call, &request, &pending->response, pending.get());
+    return pending;
+}
+
 void RpcReplica::write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) {
     valid_id(id);
     valid_write(offset, data.size(), data);
-    wire::WriteRequest request;
+    wire::WriteRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_offset(offset);
     request.set_length(data.size()); request.set_seal(seal);
     if (!data.empty()) request.set_data(data.data(), data.size());
     wire::WriteResponse response;
     brpc::Controller controller;
-    impl_->stub.Write(&controller, &request, &response, nullptr);
+    impl_->before(); impl_->stub.Write(&controller, &request, &response, nullptr); impl_->after(controller);
     check_response(controller, response);
 }
 } // namespace chunkstore::fha
+
+namespace chunkstore::fha {
+void RpcReplica::retire_journal(const std::string& id) {
+    impl_->before(); wire::RetireRequest request; wire::WriteResponse response; brpc::Controller call;
+    request.set_space(std::string(metaspace::name)); request.set_chunk_id(id); request.set_pg_id(metaspace::pg(id)); request.set_pg_epoch(impl_->epoch);
+    impl_->stub.RetireJournal(&call, &request, &response, nullptr); impl_->after(call); check_response(call, response);
+}
+}

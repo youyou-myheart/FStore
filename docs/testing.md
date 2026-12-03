@@ -1,5 +1,7 @@
 # 测试与本地联调
 
+在线缺副本巡检见 [Chunk scrub](chunk-scrub.md)。`chunk_scrub` 使用真实 bRPC 服务测试分页修复、内存登记重建、在线 Seal、quorum 保护及 FHA 元数据复制；`fha_rollover` 测试部分副本失败和丢回复后的固定 quorum 提交、当前 Chunk 排除失败位置、4 MiB 日志轮换、500 次离线心跳保持 Root 不变，以及封存修复和数据保留；`chunk_scrub` 验证活动 FHA 日志不被提前 Seal，`fha_control_rpc` 验证真实端点停机后心跳不重新选主。
+
 在 Linux 环境中安装 C++20 编译器、CMake、Protobuf、Apache bRPC 和 Python 3。bRPC 使用自定义安装目录时，将 `brpc.pc` 加入 `PKG_CONFIG_PATH`，并配置动态库搜索路径。
 
 ```sh
@@ -140,3 +142,13 @@ python3 -B benchmarks/pg_distribution_onebox.py --build-dir build \
 ```
 
 独立 onebox 默认使用 6 个 FServer、2 个 FMeta、200 个 PG、两个共享 Space 的 Pool、6 个 Shard，8 并发分配和写入 25,600 个 64 KiB Chunk（三副本）。覆盖 CreateBlob、续分配和单 Chunk Blob；按 Blob/PG 缓存目录、拓扑和内存清单校验，仍逐副本完整读回，然后独立扫描文件核对路由。每个逻辑 Chunk 只计数一次；输出每 PG 数量、最大偏离平均值百分比、变异系数和数量直方图。保存各 FServer 打开文件数和上限；`--servers=5` 在当前 16,384 文件描述符硬上限的环境中可能无法完成全部数据创建。各阶段最多允许 600 秒，运行需数分钟；测试结束清理自己的数据，保留结果和日志，不自动加入默认 CTest。
+
+`blob_writer` 通过真实 FServer RPC 验证部分副本写失败后的切 Chunk、3/5 和 2/3 Freeze、元数据写入失败/丢回复时停止分配、分配丢回复幂等重试、容量切换以及逻辑长度读边界。`fmaster_blob_catalog` 验证长度标记的幂等性、不可变边界、Checkpoint 与主备切换保留；`named_space_onebox` 把 BlobWriter 接入真实 Pool/FMeta/FHA，跨 FMeta 和 FMaster 故障验证旧前缀与新 Chunk 内容。
+
+`fha_membership` 覆盖 ChangeMember 的排除成员计票、旧日志意图后退出、旧 Root 终止后退出、新 Root Prepare 后退出、原请求重试、缺失根文件、重启发现和连续变更；`fha_paxos` 验证所有三成员确认集合及在途竞选，`fha_control_rpc` 验证真实 bRPC 变更与主备接管。协议和 CLI 见 [成员变更](fha-membership.md)。
+
+`fha_pg_routing` 校验 metadata PG fence、路由 quorum、写入 epoch 和旧 Root 迁移后的重启发现；`metadata_pg_recovery` 运行 6 FServer + 2 FMaster + 2 FMeta，验证全部 200 个 metaspace PG、恢复中断续跑和过期启动备份的接管。详情见 [FHA PG 恢复](fha-pg-recovery.md)。
+
+`fmeta_configuration` 同时运行四套 Runtime，反复分配、撤销 Shard，覆盖工作线程启动和路由状态的生命周期；工作线程必须在所有成员完成初始化后才启动。
+
+FHA 的尾部缓存、并行 quorum、增量追尾、心跳合并与分段快照/回收测试见 [fha-performance.md](fha-performance.md)。新增 `fha_checkpoint_gc`，去重默认 24 小时；`metadata_pg_recovery` 同时验证回收标记不会在 PG 迁移后丢失。

@@ -467,6 +467,21 @@ TrafficLimiter& ChunkStore::traffic() { return impl_->traffic; }
 PGInventory& ChunkStore::inventory() { return *impl_->inventory; }
 ChunkStore::~ChunkStore() = default;
 
+ReplicaInfo ChunkStore::inspect_chunk(std::string_view id, std::uint64_t epoch) {
+    auto guard = impl_->inventory->guard(id, epoch, PGAccess::Read);
+    const auto base = impl_->root / id.substr(0, 2) / std::string(id);
+    // Inventory probes must not populate the permanently open Chunk cache.
+    int fd = ::open((base.string() + ".frozen").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    bool closed = fd >= 0;
+    if (fd < 0 && errno == ENOENT) fd = ::open((base.string() + ".open").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) system_failure("inspect Chunk");
+    File inspected(fd);
+    struct stat info{};
+    if (::fstat(fd, &info) < 0) system_failure("stat Chunk");
+    if (!S_ISREG(info.st_mode)) throw RepairConflict("inventory path is not a regular file");
+    return {static_cast<std::uint64_t>(info.st_size), load_capacity(fd), closed ? load_closed_state(fd) : State::Open};
+}
+
 int ChunkStore::open_snapshot(std::string_view id, ReplicaInfo& info, std::uint64_t epoch, std::uint64_t recovery_token, bool require_closed) {
     if (!require_closed && !recovery_token) throw RepairConflict("open snapshot requires a PG recovery fence");
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Snapshot, recovery_token);
@@ -508,7 +523,7 @@ int ChunkStore::open_repair_file(std::string_view id, std::uint64_t epoch, std::
     return fd;
 }
 
-void ChunkStore::install_replica(std::string_view id, int fd, const ReplicaInfo& info, std::uint64_t epoch, std::uint64_t recovery_token) {
+void ChunkStore::install_replica(std::string_view id, int fd, const ReplicaInfo& info, std::uint64_t epoch, std::uint64_t recovery_token, bool extend_only) {
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Repair, recovery_token);
     if (!is_closed(info.state)) {
         throw RepairConflict("only frozen or sealed replicas can be installed");
@@ -529,6 +544,35 @@ void ChunkStore::install_replica(std::string_view id, int fd, const ReplicaInfo&
     std::lock_guard lock(chunk.writer);
     // CreateChunk may have published an OPEN file while blocks were in flight.
     chunk.check_repair_target();
+
+    if (extend_only) {
+        if (chunk.version) {
+            const auto length = chunk.version->length.load();
+            if (chunk.capacity != info.capacity || length > info.length) throw RepairConflict("automatic repair would truncate a replica or change its capacity");
+            std::array<char, 65536> before{}, after{};
+            for (std::uint64_t offset = 0; offset < length;) {
+                const auto size = std::min<std::uint64_t>(before.size(), length - offset);
+                auto read_exact = [&](int source, char* out) {
+                    std::size_t done = 0;
+                    while (done < size) {
+                        const auto n = ::pread(source, out + done, size - done, offset + done);
+                        if (n < 0 && errno == EINTR) continue;
+                        if (n <= 0) system_failure("compare repair prefix", n == 0 ? EIO : errno);
+                        done += n;
+                    }
+                };
+                read_exact(chunk.version->file.get(), before.data()); read_exact(fd, after.data());
+                if (!std::equal(before.begin(), before.begin() + size, after.begin())) throw RepairConflict("automatic repair found divergent prefixes");
+                offset += size;
+            }
+        } else {
+            const auto trash = chunk.directory / ".trash";
+            if (fs::exists(trash)) for (const auto& entry : fs::directory_iterator(trash)) {
+                if (entry.path().filename().string().starts_with(std::string(id) + "."))
+                    throw RepairConflict("automatic repair must not resurrect a deleted Chunk");
+            }
+        }
+    }
 
     auto next = std::make_shared<ReadVersion>();
     File replacement(::fcntl(fd, F_DUPFD_CLOEXEC, 0));
@@ -885,9 +929,14 @@ std::uint64_t ChunkStore::seal_chunk(std::string_view id, std::uint64_t recovery
     return close_chunk(id, expected_length, 0, recovery_token, State::Sealed);
 }
 
+std::uint64_t ChunkStore::seal_for_repair(std::string_view id, std::uint64_t epoch) {
+    return close_chunk(id, std::nullopt, epoch, 0, State::Sealed, true);
+}
+
 std::uint64_t ChunkStore::close_chunk(std::string_view id, std::optional<std::uint64_t> expected_length,
-                                     std::uint64_t epoch, std::uint64_t recovery_token, State state) {
-    auto pg_guard = impl_->inventory->guard(id, epoch, state == State::Frozen ? PGAccess::Freeze : PGAccess::Seal, recovery_token);
+                                     std::uint64_t epoch, std::uint64_t recovery_token, State state, bool online_repair) {
+    auto pg_guard = impl_->inventory->guard(id, epoch, online_repair ? PGAccess::ScrubSeal :
+        (state == State::Frozen ? PGAccess::Freeze : PGAccess::Seal), recovery_token);
     const auto handle = impl_->find(id);
     auto& chunk = *handle;
     std::lock_guard lock(chunk.writer);

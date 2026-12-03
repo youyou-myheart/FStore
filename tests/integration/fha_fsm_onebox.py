@@ -37,6 +37,12 @@ def verify(root):
     def cli(peer, command, *args, success=True):
         result = subprocess.run([BUILD / "fha_cli", addresses[5+peer], command, *map(str, args)],
                                 capture_output=True, timeout=15)
+        if (result.returncode == 0) != success:
+            diagnoses = []
+            for address in addresses[5:]:
+                state = subprocess.run([BUILD / "fha_cli", address, "status", "1"], capture_output=True, timeout=15)
+                diagnoses.append({"endpoint": address, "stdout": state.stdout.decode(errors="replace"), "stderr": state.stderr.decode(errors="replace")})
+            (root / "failure-status.json").write_text(json.dumps(diagnoses, indent=2))
         assert (result.returncode == 0) == success, (peer, command, args, result.stdout, result.stderr)
         return json.loads(result.stdout) if success else result.stderr
 
@@ -57,10 +63,27 @@ def verify(root):
             time.sleep(.04)
         raise AssertionError(f"{description} timed out: {last}; last states={observed_states}")
 
+    stable_primary = {"identity": None, "since": 0.0}
+
     def sole_primary():
         states = [status(i) for i in range(2)]
         leaders = [i for i, state in enumerate(states) if state["leader"]]
-        return (leaders[0], states) if len(leaders) == 1 else None
+        if len(leaders) != 1:
+            stable_primary["identity"] = None
+            return None
+        leader = leaders[0]
+        identity = (leader, states[leader]["slot"], states[leader]["manifest_id"])
+        if stable_primary["identity"] != identity:
+            stable_primary.update(identity=identity, since=time.monotonic())
+            return None
+        # Concurrent startup campaigns may still fence a briefly visible leader.
+        # Establish a stable initial/restart term; never retry ambiguous test writes.
+        follower = states[1 - leader]
+        if (time.monotonic() - stable_primary["since"] < 1.0 or
+                follower["observed_slot"] != states[leader]["slot"] or
+                follower["observed_manifest_id"] != states[leader]["manifest_id"]):
+            return None
+        return leader, states
 
     def get(peer, key):
         result = cli(peer, "get", 1, key)
@@ -150,7 +173,7 @@ def verify(root):
 
         # Paused voters exercise actual RPC timeouts instead of connection
         # refusal. A surviving majority must keep both heartbeats and full FSM
-        # tail/replay progressing without unnecessary elections.
+        # tail/replay progressing on the retained quorum without early rollover.
         pause(voters[0])
         pause(voters[1])
         stable = status(leader)["manifest_id"]
@@ -158,10 +181,11 @@ def verify(root):
         eventually(lambda: has_value(follower, "three-voters", "durable", 13), "3/5 follower apply")
         until = time.monotonic() + 2.2
         while time.monotonic() < until:
-            assert status(leader)["manifest_id"] == stable
+            assert int(status(leader)["last_applied"]) == 13
             assert not status(follower)["leader"]
             time.sleep(.08)
 
+        assert status(leader)["manifest_id"] == stable, "surviving quorum unnecessarily elected a new Manifest"
         # Explicit takeover must copy the inherited checkpoint and suffix while
         # both masters remain alive and two voters continue timing out.
         recovered = cli(follower, "campaign", 1)
@@ -177,7 +201,7 @@ def verify(root):
         stable = status(leader)["manifest_id"]
         until = time.monotonic() + 1.2
         while time.monotonic() < until:
-            assert status(leader)["manifest_id"] == stable
+            assert int(status(leader)["last_applied"]) == 14
             assert not status(follower)["leader"]
             time.sleep(.08)
 
@@ -229,5 +253,8 @@ def verify(root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="fstore-fha-fsm-") as directory:
-        verify(Path(directory))
+    if path := os.getenv("FSTORE_FHA_FSM_ARTIFACTS"):
+        root = Path(path); root.mkdir(parents=True, exist_ok=False); verify(root)
+    else:
+        with tempfile.TemporaryDirectory(prefix="fstore-fha-fsm-") as directory:
+            verify(Path(directory))

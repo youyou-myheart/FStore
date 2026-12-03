@@ -8,6 +8,7 @@
 #include <brpc/server.h>
 #include <butil/endpoint.h>
 #include <atomic>
+#include <algorithm>
 #include <filesystem>
 #include <unistd.h>
 
@@ -33,13 +34,24 @@ void real_head_has_no_payload() {
     check(server.Start("127.0.0.1:0", nullptr) == 0, "start metadata service failed");
     const std::string endpoint = butil::endpoint2str(server.listen_address()).c_str();
     fha::RpcReplica peer(endpoint);
+    peer.create_paxos("root", 8192);
+    const auto root_dir = directory.path / ("pg-" + std::to_string(chunkstore::metaspace::pg("root")));
+    check(std::filesystem::exists(root_dir / "root.paxos"), "RPC did not persist root guard");
+    std::filesystem::remove(root_dir / "root.meta");
+    unit::expect<fha::Conflict>([&] { peer.create_paxos("root", 8192); });
+    unit::expect<fha::Conflict>([&] { peer.create("root", 8192); });
     peer.create("chunk", 256 * 1024);
     check(peer.head("chunk").length == 0, "empty head length is missing or invalid");
     const std::string payload(128 * 1024 + 11, '\0');
-    peer.write("chunk", 0, payload);
+    fha::CompletionSignal completion;
+    auto pending = peer.begin_write("chunk", 0, payload, false, completion);
+    while (!pending->ready()) { const auto generation = completion.generation(); if (!pending->ready()) completion.wait(generation); }
+    pending->finish(); pending.reset();
     const auto head = peer.head("chunk");
     check(head.length == payload.size() && head.capacity == 256 * 1024 && !head.sealed, "wrong head metadata");
     check(peer.read("chunk").data == payload, "head broke full read");
+    const auto range = peer.read_range("chunk", 65530, 100);
+    check(range.offset == 65530 && range.length == payload.size() && range.data == payload.substr(65530, 100), "range RPC lost logical bounds");
 
     brpc::Channel channel;
     brpc::ChannelOptions options;
@@ -81,12 +93,32 @@ void real_head_has_no_payload() {
     check(response.status().code() == wire::INVALID_ARGUMENT, "new metaspace client omitted PG");
     const auto path = directory.path / ("pg-" + std::to_string(chunkstore::metaspace::pg("chunk"))) / "chunk.meta";
     check(std::filesystem::exists(path) && !std::filesystem::exists(directory.path / "chunk.meta"), "RPC bypassed system PG storage");
+    peer.create_journal("retired", 8192); peer.write("retired", 0, "FJM1log");
+    const auto retired_pg = chunkstore::metaspace::pg("retired");
+    service.store().fence_pg(retired_pg, 0, 42, 1);
+    unit::expect<fha::Conflict>([&] { peer.retire_journal("retired"); });
+    wire::RetireRequest retire; retire.set_space("metaspace"); retire.set_chunk_id("retired"); retire.set_pg_id(retired_pg); retire.set_recovery_token(42);
+    wire::WriteResponse retired_response; controller.Reset();
+    stub.RetireJournal(&controller, &retire, &retired_response, nullptr);
+    check(!controller.Failed() && retired_response.status().code() == wire::OK, "PG repair did not propagate GC tombstone");
+    const auto inventory = service.store().inventory(retired_pg, "", 100);
+    check(std::any_of(inventory.begin(), inventory.end(), [](const auto& e) { return e.id == "retired" && e.retired; }), "retired RPC omitted inventory tombstone");
+    service.store().fence_pg(retired_pg, 0, 42, 0);
+    fha::RpcReplica current(endpoint, 1000, 42);
+    current.retire_journal("retired");
+    unit::expect<fha::NotFound>([&] { current.read("retired"); });
+    unit::expect<fha::Conflict>([&] { current.create_journal("retired", 8192); });
     server.Stop(0); server.Join();
 }
 
 class ReplyFixture final : public wire::MetaChunkService {
 public:
     std::atomic<unsigned> mode{0};
+    void Create(google::protobuf::RpcController*, const wire::CreateRequest*, wire::CreateResponse* response,
+                google::protobuf::Closure* done) override {
+        brpc::ClosureGuard guard(done); response->mutable_status();
+        response->set_paxos_guarded(mode.load() == 10);
+    }
     void Read(google::protobuf::RpcController* controller, const wire::ReadRequest* request,
               wire::ReadResponse* response, google::protobuf::Closure* done) override {
         brpc::ClosureGuard guard(done);
@@ -113,6 +145,8 @@ void legacy_and_malformed_responses() {
     check(server.AddService(&fixture, brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add response fixture failed");
     check(server.Start("127.0.0.1:0", nullptr) == 0, "start response fixture failed");
     fha::RpcReplica peer(butil::endpoint2str(server.listen_address()).c_str());
+    unit::expect<fha::Conflict>([&] { peer.create_paxos("root", 8192); });
+    fixture.mode.store(10); peer.create_paxos("root", 8192); fixture.mode.store(0);
     check(peer.head("chunk").length == 3, "valid head response rejected");
     for (const unsigned mode : {1, 2, 3, 4, 5, 7, 8, 9}) {
         fixture.mode.store(mode);

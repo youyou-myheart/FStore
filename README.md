@@ -144,13 +144,13 @@ FMaster 默认每 2 秒探测一次，单次 RPC 超时 1 秒，10 秒未成功�
 
 ## FHA 分片一致性基础模块
 
-FMaster 通过 `src/kv/replicated_kv.hpp` 的 `kv::DB` 调用 `Put/Get/Delete/Write/Scan/Checkpoint`，由该层封装 FHA。`WriteBatch` 支持原子 Put/Delete 和同 key 最后操作生效；写入取得 3/5 持久化确认并 apply 后返回 LSN。默认 Get/Scan 建立强读屏障，显式 `Local` 才允许备节点陈旧读。DB 和批次在 shard 固定 owner 线程创建、使用和释放；接口用法、错误和格式兼容边界见 [复制 KV 说明](docs/fha.md#复制-kv-接口)。
+FMaster 通过 `src/kv/replicated_kv.hpp` 的 `kv::DB` 调用 `Put/Get/Delete/Write/Scan/Checkpoint`，由该层封装 FHA。`WriteBatch` 支持原子 Put/Delete 和同 key 最后操作生效；写入取得 3/5 持久化确认并 apply 后返回 LSN。默认 Get/Scan 在读前、读后检查 leader、有效 Lease 和 term，显式 `Local` 才允许备节点陈旧读。DB 和批次在 shard 固定 owner 线程创建、使用和释放；接口用法、错误和格式兼容边界见 [复制 KV 说明](docs/fha.md#复制-kv-接口)。
 
 FHA 通过系统 metaspace 的五副本 PaxosChunk 选定 Manifest ID，Manifest 可追加引用日志和 checkpoint。分离模式由 FMeta 从 FConfigSync 接收 Blob 分桶和 shard 配置；legacy FMaster 用 `--fha-config=PATH` 启用相同目录能力：leader 的 `Propose` 先取得日志 3/5 持久化确认，再 apply 到 FSM 后回复；follower 只读追尾日志并顺序 apply。`CreateBlob`、`AllocateBlobs`、`AllocateChunks` 已通过原子 Batch Set 保存序号游标、Blob 元数据和准确 Chunk ID，支持 follower 追尾、checkpoint、重启与主备切换恢复。
 
 主节点默认每 100 ms 追加日志心跳，连续 1 s 无进度后 follower 触发自动选主。Prepare/Accept 由普通条件写实现；接管通过多数派封存旧 Manifest 和日志隔离旧主，完成恢复与 FSM apply 后才能提交。旧的任意字节日志模式须显式设置 `kv_fsm: false`，同一 shard 的所有节点配置一致，没有自动数据迁移。配置、C++ FSM 接口及故障语义见 [FHA 说明](docs/fha.md)。
 
-`fmeta_cli` 提供 `blob-get` 和 `blob-chunks`（legacy 部署使用 `fmaster_cli`），默认在 leader 上建立多数派心跳读取屏障；`--stale` 可查看 follower 已应用的数据。分配支持稳定 `--request-id` 去重，创建可指定 `--shard`。`fha_cli set/get/snapshot` 在 FMeta/legacy 仍提供通用 KV 控制，分离模式 FMaster 拒绝通用 set，其中 `get` 始终是允许陈旧结果的本地读取。CLI/SDK 没有自动主节点发现、重定向或重试。
+`fmeta_cli` 提供 `blob-get` 和 `blob-chunks`（legacy 部署使用 `fmaster_cli`），默认在读 FSM 前检查 leader 和有效读 Lease；`--stale` 可查看 follower 已应用的数据。分配支持稳定 `--request-id` 去重，创建可指定 `--shard`。`fha_cli set/get/snapshot` 在 FMeta/legacy 仍提供通用 KV 控制，分离模式 FMaster 拒绝通用 set，其中 `get` 始终是允许陈旧结果的本地读取。CLI/SDK 没有自动主节点发现、重定向或重试。
 
 FMaster 可通过 `scheduler-set` 开启 FMeta Shard 自动调度：副本补齐/故障迁出、Shard 数量均衡、Leader 数量均衡，支持 draining、持久化迁移任务和超时保护。默认保留手工放置；详见 [Shard 自动调度](docs/fmeta.md#shard-自动调度)。
 
@@ -237,7 +237,7 @@ client.freeze_chunk(id);
 
 ### 多副本提交
 
-用逗号指定同一 Chunk 的副本地址。客户端并发发出请求，每个地址复用一个 bRPC 通道，所有副本都确认后才返回成功。可将每台 server 部署在不同主机上。
+用逗号指定同一 Chunk 的副本地址。客户端并发发出请求，每个地址复用一个 bRPC 通道。创建、追加和 Sync 要求全部副本确认；指定长度的 Freeze 要求 quorum 确认。可将每台 server 部署在不同主机上。Pool/Blob 自动切 Chunk 写入接口见 [BlobWriter](docs/blob-writer.md)。
 
 ```sh
 replicas=10.0.0.1:8080,10.0.0.2:8080,10.0.0.3:8080
@@ -260,7 +260,7 @@ client.freeze_chunk(id, offset + length);
 - **创建**会检查每个副本的容量和返回状态。容量相同、状态一致的重复创建可成功。客户端拒绝解析到同一地址和端口的重复副本。调用方负责把地址映射到独立的存储节点。
 - **追加**向所有副本发送相同的偏移、数据和乱序等待时间。正常写入每个节点只需一次 RPC，多个 attachment 共享客户端的 `IOBuf` 数据块。多个线程可共用一个客户端，由调用方统一分配各 Chunk 的字节范围。
 - **部分失败**时，已写入的字节继续保留且可读，持久性取决于节点的追加同步策略。CLI 返回非零并列出每台节点的结果，SDK 抛出 `ReplicaCommitError`，其 `replies()` 按地址输入顺序记录确认值或异常。传输错误表示结果未知。重试时使用相同的 Chunk ID、副本列表、偏移和原始数据。遇到已占用的偏移或已封存的副本，客户端会读回该范围，逐字节一致才计为确认。整个重试期间应保留同一代 Chunk，并保证每个偏移只分配给一份数据。
-- **封存**时传入已提交的最终长度。每个节点在写锁内核对自己的长度，相符才封存。落后的副本可补写后重试，已按该长度封存的副本会重复确认。此操作使用新增的 `FreezeChunkAtLength` RPC，多副本封存前须升级对应节点。
+- **封存**时传入已提交的最终长度。每个节点在写锁内核对自己的长度，相符才封存；quorum 个副本确认即成功。已按该长度封存的副本会重复确认。BlobWriter 写失败后放弃旧 ID，并记录逻辑长度、申请新 Chunk；后台巡检关闭并拉齐旧 Chunk。此操作使用 `FreezeChunkAtLength` RPC，多副本封存前须升级对应节点。
 
 多副本 SDK 提供两种读取语义，都按 `offset` 和 `length` 指定范围。
 
@@ -288,7 +288,7 @@ const auto replicas = client.read_replicas(id, offset, length);
 | `ReadChunk` | Chunk ID、偏移、长度 | 响应 attachment 中的原始字节 |
 | `FreezeChunk` | Chunk ID | 最终字节长度，重复封存返回相同长度 |
 | `FreezeChunkAtLength` | Chunk ID、预期最终字节长度 | 长度匹配时封存并返回长度，长度有差异时返回 `LENGTH_MISMATCH` |
-| `SealChunk` | Chunk ID、恢复 token、可选预期长度 | 后台封存并返回长度，要求匹配的 SOURCE PG fence |
+| `SealChunk` | Chunk ID、恢复 token 或在线巡检标志/PG epoch | 后台封存；整 PG 恢复检查 SOURCE fence，在线巡检检查 ACTIVE epoch |
 | `DeleteChunk` | Chunk ID | 本次删除的 Unix 纳秒时间戳，用于恢复 |
 | `RestoreChunk` | Chunk ID、删除时间戳 | 恢复后的 Open、Frozen 或 Sealed 状态 |
 

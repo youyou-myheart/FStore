@@ -188,6 +188,15 @@ public:
         });
     }
 
+    void FinalizeChunk(google::protobuf::RpcController*, const wire::FinalizeChunkRequest* request,
+                       wire::FinalizeChunkResponse* response, google::protobuf::Closure* done) override {
+        complete(done, response, [&] {
+            require_legacy();
+            if (!fha_) throw master::Error(wire::CONFLICT, "FinalizeChunk requires the FHA Blob catalog");
+            fha_->finalize_chunk(*request, *response);
+        });
+    }
+
     void GetBlob(google::protobuf::RpcController*, const wire::GetBlobRequest* request,
                  wire::GetBlobResponse* response, google::protobuf::Closure* done) override {
         complete(done, response, [&] {
@@ -224,6 +233,8 @@ struct Options {
     std::chrono::milliseconds interval{2000};
     std::chrono::milliseconds probe_timeout{1000};
     std::chrono::milliseconds recovery_grace{600000}, recovery_interval{1000}, recovery_timeout{300000};
+    std::chrono::milliseconds scrub_interval{1000};
+    unsigned scrub_pages = 8;
 };
 
 std::chrono::milliseconds duration(std::string_view value) {
@@ -260,6 +271,11 @@ Options parse(int argc, char** argv) {
         else if (name == "--recovery-grace-ms") options.recovery_grace = duration(value);
         else if (name == "--recovery-interval-ms") options.recovery_interval = duration(value);
         else if (name == "--recovery-rpc-timeout-ms") options.recovery_timeout = duration(value);
+        else if (name == "--scrub-interval-ms") options.scrub_interval = duration(value);
+        else if (name == "--scrub-pages-per-round") {
+            options.scrub_pages = static_cast<unsigned>(duration(value).count());
+            if (options.scrub_pages > 1024) throw std::invalid_argument("scrub pages must be in 1..1024");
+        }
         else if (name == "--probe-timeout-ms") options.probe_timeout = duration(value);
         else throw std::invalid_argument("unknown option " + std::string(name));
     }
@@ -280,7 +296,8 @@ int main(int argc, char** argv) {
         if (!config.fha_config.empty()) fha = std::make_unique<chunkstore::ShardService>(config.fha_config, &store,
             config.legacy ? chunkstore::ServiceRole::LegacyCombined : chunkstore::ServiceRole::Topology);
         master::Monitor monitor(store, config.interval, config.probe_timeout);
-        master::RecoveryMonitor recovery(store, config.recovery_grace, config.recovery_interval, config.recovery_timeout);
+        master::RecoveryMonitor recovery(store, config.recovery_grace, config.recovery_interval, config.recovery_timeout,
+                                        config.scrub_interval, config.scrub_pages, config.legacy ? nullptr : fha.get());
         std::unique_ptr<chunkstore::FConfigSync> sync;
         if (!config.legacy) sync = std::make_unique<chunkstore::FConfigSync>(store, *fha);
         Service service(store, monitor, fha.get(), config.legacy);
@@ -296,7 +313,7 @@ int main(int argc, char** argv) {
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n'
                   << "usage: fmaster --data-dir=DIR [--listen=HOST:PORT] [--config=FILE] [--fha-config=FILE] [--role=topology|legacy]"
-                     " [--heartbeat-timeout-ms=10000] [--heartbeat-interval-ms=2000] [--probe-timeout-ms=1000] [--recovery-grace-ms=600000] [--recovery-interval-ms=1000] [--recovery-rpc-timeout-ms=300000]\n";
+                     " [--heartbeat-timeout-ms=10000] [--heartbeat-interval-ms=2000] [--probe-timeout-ms=1000] [--recovery-grace-ms=600000] [--recovery-interval-ms=1000] [--recovery-rpc-timeout-ms=300000] [--scrub-interval-ms=1000] [--scrub-pages-per-round=8]\n";
         return EXIT_FAILURE;
     }
 }
