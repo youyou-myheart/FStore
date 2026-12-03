@@ -1,0 +1,229 @@
+#include "fha/fha_storage_rpc.hpp"
+#include "common/metaspace.hpp"
+#include "support/unit.hpp"
+
+#include <brpc/channel.h>
+#include <brpc/controller.h>
+#include <brpc/server.h>
+#include <bthread/bthread.h>
+#include <butil/endpoint.h>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <filesystem>
+#include <future>
+#include <mutex>
+#include <unistd.h>
+
+namespace fha = chunkstore::fha;
+namespace wire = fstore::fha::v1;
+using namespace std::chrono_literals;
+using unit::check;
+namespace {
+struct Directory {
+    std::filesystem::path path;
+    Directory() {
+        char name[] = "/tmp/fha-rpc-io-XXXXXX";
+        if (!mkdtemp(name)) throw std::runtime_error("mkdtemp failed");
+        path = name;
+    }
+    ~Directory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+};
+
+// Only this test executable wraps fsync. The gate pauses an actual durability
+// boundary, testing scheduling/lifetime invariants, not simulated performance.
+struct SyncGate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic<bool> armed{false};
+    unsigned entered = 0;
+    bool released = true;
+    void arm() {
+        std::lock_guard lock(mutex); entered = 0; released = false; armed.store(true);
+    }
+    bool enter() {
+        std::unique_lock lock(mutex); ++entered; changed.notify_all();
+        return changed.wait_for(lock, 10s, [&] { return released; });
+    }
+    void wait(unsigned count) {
+        std::unique_lock lock(mutex);
+        check(changed.wait_for(lock, 3s, [&] { return entered >= count; }), "disk workers never reached fsync");
+    }
+    void release() {
+        std::lock_guard lock(mutex); armed.store(false); released = true; changed.notify_all();
+    }
+} gate;
+struct GateScope {
+    GateScope() { gate.arm(); }
+    ~GateScope() { gate.release(); }
+};
+
+struct Node {
+    Directory directory;
+    fha::MetaService service;
+    brpc::Server server;
+    std::string endpoint;
+    brpc::Channel channel;
+    wire::MetaChunkService_Stub stub{&channel};
+    explicit Node(fha::MetaIoOptions io = {}, const std::filesystem::path& storage = {})
+        : service(storage.empty() ? directory.path : storage, {}, io) {
+        check(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add service failed");
+        brpc::ServerOptions options; options.num_threads = 8;
+        check(server.Start("127.0.0.1:0", &options) == 0, "start server failed");
+        endpoint = butil::endpoint2str(server.listen_address()).c_str();
+        brpc::ChannelOptions transport; transport.protocol = brpc::PROTOCOL_BAIDU_STD;
+        transport.timeout_ms = 2000; transport.max_retry = 0;
+        check(channel.Init(endpoint.c_str(), &transport) == 0, "init channel failed");
+    }
+    ~Node() { server.Stop(0); server.Join(); }
+};
+struct WriteCall final : google::protobuf::Closure {
+    wire::WriteRequest request;
+    wire::WriteResponse response;
+    brpc::Controller controller;
+    std::promise<void> completion;
+    std::future<void> future = completion.get_future();
+    bool started = false;
+    ~WriteCall() override { if (started) brpc::Join(controller.call_id()); }
+    void Run() override { completion.set_value(); }
+    void start(Node& node, const std::string& id, std::uint64_t offset, std::string_view data, int timeout = 3000) {
+        request.set_space("metaspace"); request.set_pg_id(chunkstore::metaspace::pg(id)); request.set_chunk_id(id);
+        request.set_offset(offset); request.set_length(data.size()); request.set_data(data.data(), data.size());
+        controller.set_timeout_ms(timeout); started = true;
+        node.stub.Write(&controller, &request, &response, this);
+    }
+    void wait() { check(future.wait_for(2s) == std::future_status::ready, "RPC callback did not progress"); brpc::Join(controller.call_id()); }
+    void status(wire::Code code) {
+        wait(); check(!controller.Failed() && response.has_status() && response.status().code() == code,
+            ("unexpected RPC result: " + controller.ErrorText() + " " + response.status().message()).c_str());
+    }
+};
+void pending(Node& node, unsigned count) {
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    while (node.service.io_stats().pending_requests != count && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(1ms);
+    check(node.service.io_stats().pending_requests == count, "I/O admission count did not converge");
+}
+std::string lane_id(unsigned lane, unsigned workers) {
+    for (unsigned i = 0; ; ++i) {
+        auto id = "blocked-" + std::to_string(i);
+        if (fha::FileReplica::metadata_bucket(id) % workers == lane) return id;
+    }
+}
+
+void disk_saturation_leaves_dispatch_and_timeouts_live() {
+    constexpr unsigned workers = 12;
+    check(bthread_getconcurrency() < static_cast<int>(workers), "fixture must exceed all network workers");
+    Node slow({workers, 16, 32 * 1024 * 1024}), fast;
+    fha::RpcReplica peer(slow.endpoint), healthy(fast.endpoint, 500);
+    healthy.create_journal("healthy", 8192);
+    std::array<std::string, workers> ids;
+    std::array<WriteCall, workers> writes;
+    for (unsigned i = 0; i < workers; ++i) { ids[i] = lane_id(i, workers); peer.create_journal(ids[i], 8192); }
+    GateScope hold;
+    for (unsigned i = 0; i < workers; ++i) writes[i].start(slow, ids[i], 0, "FJM1-durable", 50);
+    gate.wait(workers);
+    // All disk workers remain stopped: success here requires the same-process
+    // dispatcher and client completion workers to run independently of fsync.
+    check(healthy.head("healthy").length == 0, "unrelated server could not respond during disk saturation");
+    for (auto& write : writes) {
+        write.wait(); check(write.controller.ErrorCode() == brpc::ERPCTIMEDOUT, "write was ACKed before fsync or missed its timeout");
+    }
+    check(slow.service.io_stats().pending_requests == workers, "timed-out RPC destroyed a live storage request");
+    gate.release(); pending(slow, 0);
+    for (const auto& id : ids) {
+        check(peer.read(id).data == "FJM1-durable", "late completion lost its durable data");
+        peer.write(id, 0, "FJM1-durable"); // Exact retry after an uncertain reply.
+        check(peer.head(id).length == 12, "retry duplicated a late append");
+    }
+}
+
+void bounded_fifo_preserves_cas_and_reclaims_credits() {
+    Node node({1, 3, 64 * 1024}); fha::RpcReplica peer(node.endpoint);
+    peer.create_journal("blocked-fifo", 8192);
+    WriteCall first, second, conflicting, overload;
+    GateScope hold;
+    first.start(node, "blocked-fifo", 0, "FJM1a"); gate.wait(1);
+    second.start(node, "blocked-fifo", 5, "tail"); pending(node, 2);
+    conflicting.start(node, "blocked-fifo", 5, "oops"); pending(node, 3);
+    overload.start(node, "blocked-fifo", 9, "must-not-write"); overload.status(wire::UNAVAILABLE);
+    check(node.service.io_stats().rejected_requests == 1, "full queue was not accounted");
+    gate.release(); first.status(wire::OK); second.status(wire::OK); conflicting.status(wire::CONFLICT);
+    pending(node, 0);
+    check(node.service.io_stats().pending_bytes == 0, "failed CAS leaked byte admission credits");
+    // Range read reserves its bounded output; a full 8 MiB read intentionally
+    // exceeds this fixture's 64 KiB budget.
+    check(peer.read_range("blocked-fifo", 0, 64).data == "FJM1atail", "FIFO, CAS or overload changed data");
+    peer.write("blocked-fifo", 9, "end");
+    check(peer.head("blocked-fifo").length == 12, "queue did not recover after draining");
+}
+
+void byte_limit_counts_executing_and_queued_requests() {
+    Node node({1, 10, 12 * 1024}); fha::RpcReplica peer(node.endpoint);
+    peer.create_journal("blocked-budget", 8192);
+    WriteCall first, second, third, huge;
+    GateScope hold;
+    first.start(node, "blocked-budget", 0, "FJM1a"); gate.wait(1);
+    second.start(node, "blocked-budget", 5, "tail"); pending(node, 2);
+    third.start(node, "blocked-budget", 9, "overflow"); third.status(wire::UNAVAILABLE);
+    huge.start(node, "blocked-budget", 9, std::string(16 * 1024, 'x')); huge.status(wire::UNAVAILABLE);
+    const auto stats = node.service.io_stats();
+    check(stats.pending_requests == 2 && stats.pending_bytes <= 12 * 1024 && stats.rejected_requests == 2,
+          "byte admission did not bound outstanding requests");
+    gate.release(); first.status(wire::OK); second.status(wire::OK); pending(node, 0);
+    check(node.service.io_stats().pending_bytes == 0, "byte credits were not reclaimed");
+    check(peer.head("blocked-budget").length == 9, "rejected requests mutated data");
+}
+
+void shutdown_drains_accepted_requests() {
+    Directory directory;
+    {
+        Node node({1, 4, 64 * 1024}, directory.path); fha::RpcReplica peer(node.endpoint);
+        peer.create_journal("blocked-stop", 8192);
+        WriteCall first, second;
+        GateScope hold;
+        first.start(node, "blocked-stop", 0, "FJM1a"); gate.wait(1);
+        second.start(node, "blocked-stop", 5, "tail"); pending(node, 2);
+        node.server.Stop(0);
+        auto joined = std::async(std::launch::async, [&] { node.server.Join(); });
+        const bool waiting = joined.wait_for(30ms) == std::future_status::timeout;
+        gate.release(); joined.get(); first.wait(); second.wait(); pending(node, 0);
+        check(waiting, "server shutdown released requests still borrowed by disk workers");
+    }
+    fha::FileReplica reopened(directory.path, true);
+    check(reopened.read("blocked-stop").data == "FJM1atail", "shutdown dropped an accepted queued append");
+}
+
+void invalid_executor_configuration() {
+    Directory directory;
+    for (const auto options : {fha::MetaIoOptions{0, 1, 1}, fha::MetaIoOptions{65, 1, 1},
+                               fha::MetaIoOptions{1, 0, 1}, fha::MetaIoOptions{1, 1, 0}})
+        unit::expect<std::invalid_argument>([&] { fha::MetaService service(directory.path, {}, options); });
+}
+} // namespace
+
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd) {
+    if (gate.armed.load()) {
+        char link[64], path[4096];
+        const int size = std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        const auto count = size > 0 ? ::readlink(link, path, sizeof(path)) : -1;
+        if (count > 0 && std::string_view(path, count).find("/blocked-") != std::string_view::npos && !gate.enter()) {
+            errno = ETIMEDOUT; return -1;
+        }
+    }
+    return __real_fsync(fd);
+}
+int main() {
+    if (bthread_setconcurrency(8) != 0) return 1;
+    return unit::run({
+        {"disk saturation leaves dispatch and timeouts live", disk_saturation_leaves_dispatch_and_timeouts_live},
+        {"bounded FIFO preserves CAS and reclaims credits", bounded_fifo_preserves_cas_and_reclaims_credits},
+        {"byte limit counts executing and queued requests", byte_limit_counts_executing_and_queued_requests},
+        {"shutdown drains accepted requests", shutdown_drains_accepted_requests},
+        {"invalid executor configuration", invalid_executor_configuration},
+    });
+}

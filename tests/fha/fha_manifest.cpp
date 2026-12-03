@@ -141,6 +141,32 @@ void parallel_quorum_orders_slow_lanes_and_bounds_backlog() {
     for (const auto& node : c.nodes) check(node->started_async == node->released_async, "late requests leaked owner memory");
 }
 
+void journal_quorum_error_retains_failed_positions() {
+    Cluster c;
+    ShardJournal writer(c.replicas, "diagnostics"); writer.prepare(); writer.activate();
+    writer.append(1, "committed");
+    c.nodes[0]->offline = true;
+    writer.append(2, "four-positions");
+    c.nodes[1]->reject_writes = "diagnostics-l0";
+    writer.append(3, "three-positions");
+    c.nodes[2]->offline = true;
+    const auto error = unit::expect<Unavailable>([&] { writer.append(4, "unconfirmed"); });
+    const std::string message = error.what();
+    check(message.find("chunk=diagnostics-l0 offset=") != std::string::npos &&
+          message.find("replica[0]=offline") != std::string::npos &&
+          message.find("replica[1]=write failure") != std::string::npos &&
+          message.find("replica[2]=offline") != std::string::npos,
+          "quorum failure lost the Chunk, offset, or earlier retired-position reasons");
+    check(writer.last_lsn() == 3, "diagnostics changed quorum acknowledgement semantics");
+
+    Cluster unavailable;
+    for (unsigned i = 0; i < 3; ++i) unavailable.nodes[i]->offline = true;
+    ShardJournal candidate(unavailable.replicas, "create-diagnostics");
+    const auto create = unit::expect<Unavailable>([&] { candidate.prepare(); });
+    check(std::string_view(create.what()).find("replica[2]=offline") != std::string_view::npos,
+          "create quorum error omitted the failing positions");
+}
+
 void lease_generation_header_and_legacy_takeover() {
     Cluster c; ShardJournal old(c.replicas, "legacy"); old.prepare();
     // Manufacture the exact older V2 empty header, including its valid CRC.
@@ -475,7 +501,8 @@ void activation_probes_dead_voters_once_and_restores_membership() {
 }
 
 int main() {
-    return unit::run({{"parallel quorum and bounded ordered slow lanes", parallel_quorum_orders_slow_lanes_and_bounds_backlog},{"lease protocol header and V2 takeover", lease_generation_header_and_legacy_takeover},{"internal_control_rollover_and_terminal_validation", internal_control_rollover_and_terminal_validation},
+    return unit::run({{"journal quorum failure diagnostics", journal_quorum_error_retains_failed_positions},
+        {"parallel quorum and bounded ordered slow lanes", parallel_quorum_orders_slow_lanes_and_bounds_backlog},{"lease protocol header and V2 takeover", lease_generation_header_and_legacy_takeover},{"internal_control_rollover_and_terminal_validation", internal_control_rollover_and_terminal_validation},
         {"malformed_internal_operations_fail_closed", malformed_internal_operations_fail_closed},
         {"checkpoint_and_takeover", checkpoint_and_takeover},
         {"quorum_intersection", quorum_intersection_keeps_committed_prefix},

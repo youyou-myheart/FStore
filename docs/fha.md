@@ -28,11 +28,17 @@ Blob 分桶采用 `hash_chunk_index(seq_id) % bucket_count`。它与数据 Chunk
 
 ## 条件写与共识
 
-FServer 的 `MetaChunkService` 只有 `Create`、`Read`、`Write`。Prepare/Accept 是 FHA 内部的算法阶段，编码为普通条件写的内容，不是独立 RPC。
+FServer 的 `MetaChunkService` 数据接口是 `Create`、`Read`、`Write`，另有恢复与回收接口 `Fence`、`Inventory`、`CloseJournal`、`InstallRoot`、`RetireJournal`。Prepare/Accept 是 FHA 内部的算法阶段，编码为普通条件写的内容，不是独立 RPC。
 
 `Write(space="metaspace", pg_id, chunk_id, offset, length, data, seal)` 的 offset 是逻辑字节尾部，length 必须与 data 相同。尾部匹配才追加完整记录；精确重复的记录可重试，内容不同则冲突。`seal` 通过同一写接口持久化封存，使后续新追加失败。FServer 不解析 Paxos 协议记录的内容，只由 FHA 解释。
 
 每个文件使用带长度、offset、CRC32C 和完成标记的记录。写入完整记录并 fsync 后才发布内存结果和确认；不完整物理尾部在恢复时截断，完整记录校验错误则拒绝服务。文件和目录创建也完成持久化。普通 `--append-sync=none` **不会**降低 metaspace 的确认强度。
+
+`MetaChunkService` 的文件操作在独立的固定 OS 线程执行，RPC handler 通过 bthread 可让出的等待交接结果，避免 `fsync` 阻塞共享的网络工作线程和超时回调。Chunk 请求按完整 ID 的元数据桶映射到工作线程，同一队列按入队顺序执行；不是按客户端发送时间排序。PG 范围的 fence/inventory 也进入 I/O 队列，跨队列的访问顺序仍由 FileReplica 的 PG gate 和桶锁保证。慢盘仍可能让同一工作线程或需要同一 PG gate/桶锁的请求排队；这不是磁盘延迟保证，也没有修改 bRPC 的内部调度器。
+
+FServer 提供三个启动参数：`--meta-io-workers=4`（1～64）、`--meta-io-requests=256`、`--meta-io-mib=64`。后两项是**每个工作线程**的在途请求数和字节预算，包含正在执行的请求以及尚未消费的结果，不只是等待队列。预算按请求编码长度、固定描述符开销和预计响应数据计费，读取预留结果及网络副本的空间；它不是整个进程 RSS 上限，bRPC 解析/发送内存和 FileReplica 缓存另计。满额立即返回 `UNAVAILABLE`，不会调用底层写入，也不会自动重试。`MetaService::io_stats()` 提供在途请求、在途预算和拒绝次数的汇总快照。
+
+RPC 超时不取消已经接收的条件写，结果可能稍后持久化；仍由 FHA 的 quorum/CAS 语义处理不确定结果。关闭时必须先 `Server::Stop/Join`，在网络调度器仍可运行时完成已接收请求和结果交接，再析构服务、join I/O 线程。操作的临时缓冲区和临时响应由 I/O 线程创建并在原线程销毁，handler 只借用并复制到框架响应；不会将存储线程申请的字符串直接移交网络线程释放。共享 FileReplica 缓存、回收线程以及普通 Chunk 数据面的既有内存归属差距仍见 `thread-memory.md`。
 
 PaxosRoot 使用递增轮次和带随机启动身份的 proposer 构成 ballot，以单副本读状态、条件追加实现 promise/accept。普通 slot 选定 Manifest ID；最后一个 slot 也可以选定指向新 Root 的终止转移记录。阶段推进要求三个不同固定副本的有效确认；Prepare 恢复最高 accepted 值，不能用新的 Manifest 覆盖已选定的值。成功后追加 chosen 协议标记，稳定状态的恢复不反复写入所有历史 slot；丢失标记时仍按 Paxos 恢复。
 

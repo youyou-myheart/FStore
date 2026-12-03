@@ -2,6 +2,32 @@
 
 测试分为不需要网络的 C++ 单元测试、真实 bRPC 接口测试和进程级 onebox。具名用例中的矩阵会遍历多个故障位置或副本组合；矩阵组合数不等同于 CTest 测试目标数。
 
+## RPC 超时与失败诊断
+
+`fha_control_rpc` 的手动选主集群使用生产配置的默认 `rpc_timeout_ms=1000`，不再按 Chunk 容量给小 Chunk 设置 50 ms 超时。这个测试包含真实 fsync；曾在原始二进制 KV／快照接管场景连续运行的第 5 轮观察到五个副本同时返回 `E1008: Reached timeout=50ms`，导致 Journal 正确拒绝 quorum 提交。功能测试不应把 50 ms 磁盘延迟当作正确性前提。
+
+进一步的阶段计时确认：这五个 MetaService 是同一进程内的服务对象，共用 bRPC 调度器和 `/tmp` 文件系统，并非五台独立机器。恢复原来的 50 ms 参数、未注入 I/O 延迟时，一批 21 字节心跳写入中，首副本的 `pwrite` 阶段为 0.019 ms、`fsync` 为 84.907 ms；其他四个请求进入 handler 前分别等待约 50.2、50.5、50.5、83.3 ms。该批 Chunk 锁等待均小于 0.001 ms，采样期间 CPU cgroup 没有限流。
+
+另一批后台心跳中，前三个副本分别在 0.727、0.976、1.340 ms 内完成服务端回复 closure，客户端却在 67.975～68.998 ms 才执行超时回调；同批第四个副本的 `fsync` 为 64.786 ms。内核采样观察到 `fsync` 的 `submit_bio_wait` 等块 I/O 等待。当前 bRPC 1.14.1 默认单个 event dispatcher，通过 urgent bthread 分发、可在处理链路内直接调用服务方法；修复前 MetaService 在该方法中同步执行文件 I/O，会将 I/O 长尾传递到同进程网络事件与回调的调度。不能将五个超时解释成五块独立物理盘同时变慢，也不能将增大测试超时视为性能修复。当前证据只定位到虚拟机内文件系统/块 I/O 等待和网络处理延迟，尚不能解释宿主机或物理介质的具体抖动原因。
+
+调度级诊断进一步记录了同一 event-dispatcher bthread 的入队和重新运行：`EventDispatcher → Socket::OnInputEvent → TaskGroup::start_foreground` 切到服务处理任务时，原 dispatcher 通过 `priority_to_run` 回到高优先级队列。此版本的 `TaskControl::push_priority_queue` 只入队，没有 `signal_task` 通知。实测 dispatcher 入队后等待 22.155 ms，期间同一 OS 线程在服务请求的 `fsync` 中等待 22.017 ms，直到该 I/O 返回才恢复 dispatcher。
+
+仅在独立诊断程序中给这条入队路径补 `signal_task(1, tag)`，dispatcher 排队 P99 从 1.188 ms 降到 0.083 ms；但一次真实存储长尾仍使五个副本的 `fsync` 同时达到 178.954～180.721 ms。另一个 shard 的并发写加入后，至少八个 bRPC 工作线程同时阻塞在 `fsync`，dispatcher 又等待 148.657 ms，异步超时回调也延迟到 150～180 ms。这说明唤醒通知和隔离阻塞 I/O 是两个不同问题。该对照不是等负载性能承诺：基线完成 15 轮，补通知版本在第 7 轮因真实超时失败，且后者遇到了更长的底层 I/O 等待。没有把诊断补丁安装到生产 bRPC。
+
+把五个服务对象替换为五个独立的真实 FServer 进程、仍使用 50 ms RPC 超时且不补调度唤醒后，一次失败的客户端超时回调能在 50.113～50.183 ms 执行。该次子进程结束时未导出服务端计时，不能据其断定具体 `fsync` 时长。改为正常退出并导出全部进程计时的下一轮完成 10 个场景、4200 次异步写：客户端 dispatcher 排队 P99 为 0.068 ms，服务端完成到客户端回调 P99 为 0.273 ms，最长 `fsync` 为 16.977 ms，无超时。这些进程仍共用宿主存储，且本轮未再覆盖超过 50 ms 的同步长尾，因此不能宣称进程隔离已消除存储超时。
+
+修复将 MetaChunkService 的全部八种存储 RPC 接入有界固定 OS 线程队列，handler 让出 bRPC 工作线程等待结果，没有安装上述调度器诊断补丁。新增 `fha_storage_rpc_io` 在同一进程启动真实 bRPC 服务，在实际 `fsync` 边界用测试专用链接包装暂停 12 个存储线程，超过该测试设置的 8 个 bRPC 工作线程。保持 I/O 暂停期间必须收到另一服务的正常回复和全部 50 ms 写请求的超时回调；不依赖精确的毫秒级调度断言。解除暂停后核对迟到写入及相同 offset 重试不会重复追加。
+
+该用例另行验证每线程请求数/字节预算包含执行中和排队的任务，超额请求没有写盘副作用；同 Chunk FIFO、CAS 冲突、异常后额度回收；以及带在途和排队写入的 Stop/Join 排空和重新打开文件校验。暂停仅用于并发关系回归，不把注入时长当成真实设备性能或原始故障复现。存储本身超过 50 ms 时写请求仍然应该超时，不能通过提前 ACK 或减少 fsync 消除这种超时。
+
+Journal 的 create/append quorum 错误会携带 Chunk ID、当前逻辑 offset，以及各副本首次退出写集合的原因（每项最多 128 字节）。这些原因在 owner 线程记录和释放，正常成功路径不构造错误字符串。`fha_manifest` 验证逐次失去副本时保留先前原因，且不足三个 ACK 不推进已提交 LSN。
+
+生产 RPC 默认值、3/5 quorum、失败副本退出当前 Chunk 写集合及失去 quorum 后隔离当前代的语义不变。`fha_lease_onebox` 继续使用原来的 100 ms 自动选主 RPC 预算，通过 SIGSTOP 触发真实超时，检查两个超时副本下继续提交、三个超时副本下拒绝提交以及恢复接管。
+
+```sh
+ctest --test-dir build -R '^(fha_control_rpc|fha_lease_onebox)$' --output-on-failure -j2 --repeat until-fail:10
+```
+
 ## 正常路径与故障路径
 
 | 层次 | 测试文件 | 主要验证 |

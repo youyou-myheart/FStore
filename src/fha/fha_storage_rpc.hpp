@@ -5,11 +5,23 @@
 #include <thread>
 
 namespace chunkstore::fha {
+struct MetaIoOptions {
+    unsigned workers = 4;
+    // Per worker, including executing requests and results awaiting consumption.
+    unsigned max_requests = 256;
+    std::uint64_t max_bytes = 64 * 1024 * 1024;
+};
+struct MetaIoStats {
+    std::uint64_t pending_requests = 0, pending_bytes = 0, rejected_requests = 0;
+};
 class MetaService final : public ::fstore::fha::v1::MetaChunkService {
 public:
     explicit MetaService(const std::filesystem::path& directory,
-                         std::function<bool(std::uint64_t, std::stop_token)> trash_admission = {});
+                         std::function<bool(std::uint64_t, std::stop_token)> trash_admission = {},
+                         MetaIoOptions io = {});
+    // The RPC server must Stop/Join before destroying this service.
     ~MetaService() override;
+    MetaIoStats io_stats() const;
     void RetireJournal(google::protobuf::RpcController*, const ::fstore::fha::v1::RetireRequest*, ::fstore::fha::v1::WriteResponse*, google::protobuf::Closure*) override;
     FileReplica& store() { return store_; }
     void Fence(google::protobuf::RpcController*, const ::fstore::fha::v1::FenceRequest*, ::fstore::fha::v1::FenceResponse*, google::protobuf::Closure*) override;
@@ -23,7 +35,9 @@ public:
     void Write(google::protobuf::RpcController*, const ::fstore::fha::v1::WriteRequest*,
                ::fstore::fha::v1::WriteResponse*, google::protobuf::Closure*) override;
 private:
+    struct IoExecutor;
     FileReplica store_;
+    std::unique_ptr<IoExecutor> io_;
     std::function<bool(std::uint64_t, std::stop_token)> trash_admission_;
     std::jthread collector_;
 };

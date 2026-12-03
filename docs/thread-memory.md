@@ -70,6 +70,8 @@ bRPC/Protobuf 的内存由框架管理。FStore 创建的自定义 attachment �
 
 ## 当前代码的已知差距
 
+FHA `MetaChunkService` 的 I/O 队列使用 handler 栈上的借用描述符，不跨线程传递拥有堆内存的闭包。固定 I/O 线程构造临时存储结果和 protobuf 响应，handler 等待后只复制结果；消费确认后由原 I/O 线程销毁临时对象，最终释放确认后 handler 才退出。异常和客户端超时也必须完成该交接。这里的保证覆盖新增的操作临时对象，不覆盖框架内存、共享 FileReplica 缓存与 PG 容器；后者仍有启动扫描、GC 和其他服务直接访问等线程，尚未实现完整 owner 生命周期。
+
 | 代码路径 | 当前行为 |
 |---|---|
 | `Service::ReadChunk` | worker 分配 `char[]`，attachment 回调直接 `delete[]`，回调线程不保证相同 |

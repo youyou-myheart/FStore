@@ -124,13 +124,13 @@ public:
     void create() {
         unsigned successes = 0;
         for (std::size_t i = 0; i < replicas_.size(); ++i) {
-            if (available_ && !(*available_)[i]) { writable_[i] = false; continue; }
+            if (available_ && !(*available_)[i]) { retire(i, "generation position unavailable"); continue; }
             try { replicas_[i]->create_journal(id_, capacity_); ++successes; }
-            catch (const Unavailable&) { writable_[i] = false; }
-            catch (const NotFound&) { writable_[i] = false; }
-            catch (const Conflict&) { writable_[i] = false; }
+            catch (const Unavailable& error) { retire(i, error.what()); }
+            catch (const NotFound& error) { retire(i, error.what()); }
+            catch (const Conflict& error) { retire(i, error.what()); }
         }
-        if (successes < quorum) throw Unavailable("metadata create did not reach quorum");
+        if (successes < quorum) throw Unavailable(failure("metadata create did not reach quorum"));
     }
 
     void append(std::string_view bytes) {
@@ -138,11 +138,11 @@ public:
         poll();
         auto batch = std::make_shared<Batch>(Batch{size_, std::string(bytes), 0});
         for (std::size_t i = 0; i < replicas_.size(); ++i) {
-            if (available_ && !(*available_)[i]) retire(i);
+            if (available_ && !(*available_)[i]) retire(i, "generation position unavailable");
             if (!writable_[i]) continue;
             // A slow position cannot consume unbounded owner memory or stall
             // the three healthy lanes. Its incomplete Chunk is repaired later.
-            if (queues_[i].size() >= 64) { retire(i); continue; }
+            if (queues_[i].size() >= 64) { retire(i, "pending write queue exhausted"); continue; }
             queues_[i].push_back({batch, {}});
         }
         for (;;) {
@@ -150,7 +150,7 @@ public:
             poll();
             if (batch->acks >= quorum) { size_ += bytes.size(); return; }
             if (std::count(writable_.begin(), writable_.end(), true) < quorum)
-                throw Unavailable("journal append did not reach quorum; generation must be recovered");
+                throw Unavailable(failure("journal append did not reach quorum; generation must be recovered"));
             completion_.wait(observed);
         }
     }
@@ -163,13 +163,25 @@ private:
     std::uint64_t capacity_;
     std::size_t size_ = 0;
     std::array<bool, 5> writable_{true, true, true, true, true};
+    // Owner-thread diagnostics: allocate only on failure and bound each reason.
+    // Keep the first failure, which otherwise disappears when a lane is retired.
+    std::array<std::string, 5> failures_;
     struct Batch { std::uint64_t offset; std::string bytes; unsigned acks; };
     struct Queued { std::shared_ptr<Batch> batch; std::unique_ptr<PendingWrite> request; };
     // Declared before requests: callbacks finish before the signal is destroyed.
     CompletionSignal completion_;
     std::array<std::deque<Queued>, 5> queues_;
     std::array<std::unique_ptr<PendingWrite>, 5> retired_;
-    void retire(std::size_t i) {
+    std::string failure(std::string_view message) const {
+        std::string result(message);
+        result += "; chunk=" + id_ + " offset=" + std::to_string(size_);
+        for (std::size_t i = 0; i < failures_.size(); ++i) {
+            if (!failures_[i].empty()) result += "; replica[" + std::to_string(i) + "]=" + failures_[i];
+        }
+        return result;
+    }
+    void retire(std::size_t i, std::string_view reason) {
+        if (failures_[i].empty()) failures_[i].assign(reason.substr(0, 128));
         writable_[i] = false;
         if (!queues_[i].empty() && queues_[i].front().request)
             retired_[i] = std::move(queues_[i].front().request);
@@ -188,9 +200,9 @@ private:
                         front.request->finish();
                     }
                     ++front.batch->acks; queue.pop_front();
-                } catch (const Unavailable&) { retire(i); break; }
-                catch (const NotFound&) { retire(i); break; }
-                catch (const Conflict&) { retire(i); break; }
+                } catch (const Unavailable& error) { retire(i, error.what()); break; }
+                catch (const NotFound& error) { retire(i, error.what()); break; }
+                catch (const Conflict& error) { retire(i, error.what()); break; }
                 // RouteChanged/Corrupt abort the operation, never mixing epochs.
             }
         }

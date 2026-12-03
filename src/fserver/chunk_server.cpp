@@ -20,6 +20,7 @@
 #include <atomic>
 #include <deque>
 #include <charconv>
+#include <climits>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -964,6 +965,7 @@ int main(int argc, char** argv) {
         std::cerr << "usage: chunk_server DATA_DIR [ADDRESS:PORT [MAX_CONCURRENCY [RATE_MIB_S]]]"
                      " [--worker-poll=sleep|<N>us|busy] [--poll-workers=N]"
                      " [--append-sync=always|none]"
+                     " [--meta-io-workers=N] [--meta-io-requests=N] [--meta-io-mib=N]"
                      " [--server-id=ID [--advertise=HOST:PORT]]\n";
         return EXIT_FAILURE;
     }
@@ -992,12 +994,25 @@ int main(int argc, char** argv) {
         std::optional<std::string> server_id;
         std::optional<std::string> advertised_endpoint;
         std::optional<chunkstore::AppendSync> append_sync;
+        chunkstore::fha::MetaIoOptions meta_io;
+        unsigned meta_flags = 0;
         std::vector<char*> polling_arguments;
         for (int i = options_begin; i < argc; ++i) {
             const std::string_view argument = argv[i];
             constexpr std::string_view id_flag = "--server-id=";
             constexpr std::string_view advertise_flag = "--advertise=";
             constexpr std::string_view sync_flag = "--append-sync=";
+            const auto meta_option = [&](std::string_view prefix, unsigned bit, std::uint64_t limit, auto& output) {
+                if (!argument.starts_with(prefix)) return false;
+                const auto value = argument.substr(prefix.size());
+                std::uint64_t parsed = 0;
+                const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+                if ((meta_flags & bit) || ec != std::errc{} || end != value.end() || !parsed || parsed > limit)
+                    throw std::invalid_argument("invalid or duplicate " + std::string(prefix));
+                meta_flags |= bit; output = parsed;
+                return true;
+            };
+            std::uint64_t meta_mib = 0;
             if (argument.starts_with(id_flag) && !server_id) {
                 server_id = argument.substr(id_flag.size());
             } else if (argument.starts_with(advertise_flag) && !advertised_endpoint) {
@@ -1008,6 +1023,10 @@ int main(int argc, char** argv) {
                 if (value == "always") append_sync = chunkstore::AppendSync::Always;
                 else if (value == "none") append_sync = chunkstore::AppendSync::None;
                 else throw std::invalid_argument("--append-sync expects always or none");
+            } else if (meta_option("--meta-io-workers=", 1, 64, meta_io.workers)) {
+            } else if (meta_option("--meta-io-requests=", 2, UINT_MAX, meta_io.max_requests)) {
+            } else if (meta_option("--meta-io-mib=", 4, UINT64_MAX >> 20, meta_mib)) {
+                meta_io.max_bytes = meta_mib << 20;
             } else {
                 polling_arguments.push_back(argv[i]);
             }
@@ -1031,7 +1050,9 @@ int main(int argc, char** argv) {
         // Meta-space writes always persist their CAS records before replying,
         // independently of ordinary Chunk append-sync and PG recovery.
         chunkstore::fha::MetaService meta_service(std::filesystem::path(argv[1]) / ".meta_space",
-            [&](std::uint64_t bytes, std::stop_token stop) { return store.traffic().acquire(chunkstore::TrafficLane::Trash, bytes, stop); });
+            [&](std::uint64_t bytes, std::stop_token stop) { return store.traffic().acquire(chunkstore::TrafficLane::Trash, bytes, stop); }, meta_io);
+        std::cerr << "meta-io-workers=" << meta_io.workers << " max-requests/worker=" << meta_io.max_requests
+                  << " max-bytes/worker=" << meta_io.max_bytes << '\n';
         Service service(store, workers, static_cast<unsigned>(concurrency), polling, &meta_service.store());
         std::unique_ptr<chunkstore::FServerStatusService> heartbeat;
         if (server_id) {

@@ -39,6 +39,8 @@ mkdir -p data
 
 服务端按 Chunk 调度写请求。每次最多合并 32 个偏移连续的追加请求，合计最多 8 MiB，默认共用一次落盘同步。创建、显式同步、封存、删除和恢复作为批次边界。每个请求独立检查剩余容量并返回各自的偏移。
 
+FHA 元数据始终同步持久化，并使用独立 I/O 线程，避免慢 `fsync` 占住 bRPC 网络线程。可通过 `--meta-io-workers=4 --meta-io-requests=256 --meta-io-mib=64` 调整线程数、每线程在途请求上限和每线程字节预算；满额返回 `UNAVAILABLE`。参数与超时语义见 [FHA 文档](docs/fha.md)。
+
 追加同步策略由节点启动参数 `--append-sync=always|none` 控制，默认 `always`：
 
 ```sh

@@ -109,10 +109,10 @@ struct Master {
         brpc::Controller controller;
         Response response;
         (stub.*method)(&controller, &request, &response, nullptr);
-        if (controller.Failed()) throw std::runtime_error("control RPC transport failed: " + controller.ErrorText());
+        if (controller.Failed()) throw std::runtime_error(request.GetTypeName() + " transport failed: " + controller.ErrorText());
         check(response.has_status(), "control RPC omitted status");
         if (response.status().code() != expected) {
-            throw std::runtime_error("expected " + wire::Code_Name(expected) + ", got " +
+            throw std::runtime_error(request.GetTypeName() + ": expected " + wire::Code_Name(expected) + ", got " +
                 wire::Code_Name(response.status().code()) + ": " + response.status().message());
         }
         if (expected != wire::OK) check(!response.status().message().empty(), "error response omitted explanation");
@@ -167,7 +167,10 @@ struct Cluster {
     std::unique_ptr<Master> master(const std::string& node, bool kv = true, master::Store* store = nullptr, std::uint64_t capacity = 16384) {
         control::Config config;
         config.set_node_id(node); config.set_bucket_count(16); config.set_capacity(capacity);
-        config.set_rpc_timeout_ms(capacity > 16384 ? 1000 : 50); config.set_automatic_election(false); config.set_kv_fsm(kv); config.set_replicate_configuration(false);
+        // Use the normal 1000 ms manual-election RPC budget. These cases run
+        // real fsyncs and verify protocol semantics, not sub-50 ms disk latency.
+        // Timeout/failure detection is exercised separately by the lease onebox.
+        config.set_automatic_election(false); config.set_kv_fsm(kv); config.set_replicate_configuration(false);
         config.set_heartbeat_interval_ms(100); config.set_election_timeout_ms(1000);
         for (const auto& voter : nodes) config.add_meta_endpoints(voter->endpoint);
         for (unsigned i = 0; i < 2; ++i) {
