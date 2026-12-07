@@ -1,5 +1,6 @@
 #include "sdk/fmaster_client.hpp"
 
+#include "common/rpc/async_rpc.hpp"
 #include <brpc/channel.h>
 #include <brpc/controller.h>
 
@@ -62,15 +63,16 @@ std::uint64_t Client::set_metadata_layout(const wire::SetMetadataLayoutRequest& 
     impl_->stub.SetMetadataLayout(&controller, &request, &response, nullptr); check_response(controller, response); return response.revision();
 }
 
-wire::ListResponse Client::list(const std::string& server_id) const {
+wire::ListResponse Client::list(const std::string& server_id) const { return list_async(server_id).get(); }
+async::Task<wire::ListResponse> Client::list_async(std::string server_id) const {
     wire::ListRequest request;
     request.set_server_id(server_id);
     wire::ListResponse response;
     brpc::Controller controller;
-    impl_->stub.List(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.List(&controller, &request, &response, done); });
     check_response(controller, response);
     if (!response.has_topology()) throw RpcError(EPROTO, "missing topology in FMaster list response");
-    return response;
+    co_return response;
 }
 
 std::uint64_t Client::set_server(const wire::SetServerRequest& request) const {
@@ -192,77 +194,87 @@ wire::PoolResponse Client::create_pool(const wire::CreatePoolRequest& request) c
     wire::PoolResponse response; brpc::Controller controller;
     impl_->stub.CreatePool(&controller, &request, &response, nullptr); check_response(controller, response); return response;
 }
-wire::ListPoolsResponse Client::list_pools(const wire::ListPoolsRequest& request) const {
+wire::ListPoolsResponse Client::list_pools(const wire::ListPoolsRequest& request) const { return list_pools_async(request).get(); }
+async::Task<wire::ListPoolsResponse> Client::list_pools_async(wire::ListPoolsRequest request) const {
     wire::ListPoolsResponse response; brpc::Controller controller;
-    impl_->stub.ListPools(&controller, &request, &response, nullptr); check_response(controller, response); return response;
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.ListPools(&controller, &request, &response, done); }); check_response(controller, response); co_return response;
 }
-wire::ListSpacesResponse Client::list_spaces(const wire::ListSpacesRequest& request) const {
+wire::ListSpacesResponse Client::list_spaces(const wire::ListSpacesRequest& request) const { return list_spaces_async(request).get(); }
+async::Task<wire::ListSpacesResponse> Client::list_spaces_async(wire::ListSpacesRequest request) const {
     wire::ListSpacesResponse response;
     brpc::Controller controller;
-    impl_->stub.ListSpaces(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.ListSpaces(&controller, &request, &response, done); });
     check_response(controller, response);
-    return response;
+    co_return response;
 }
 
-wire::ListPGsResponse Client::list_pgs(const wire::ListPGsRequest& request) const {
+wire::ListPGsResponse Client::list_pgs(const wire::ListPGsRequest& request) const { return list_pgs_async(request).get(); }
+async::Task<wire::ListPGsResponse> Client::list_pgs_async(wire::ListPGsRequest request) const {
     wire::ListPGsResponse response;
     brpc::Controller controller;
-    impl_->stub.ListPGs(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.ListPGs(&controller, &request, &response, done); });
     check_response(controller, response);
-    return response;
+    co_return response;
 }
 
-wire::AllocateBlobsResponse Client::allocate_blobs(const wire::AllocateBlobsRequest& request) const {
+wire::AllocateBlobsResponse Client::allocate_blobs(const wire::AllocateBlobsRequest& request) const { return allocate_blobs_async(request).get(); }
+async::Task<wire::AllocateBlobsResponse> Client::allocate_blobs_async(wire::AllocateBlobsRequest request) const {
     wire::AllocateBlobsResponse response;
     brpc::Controller controller;
-    impl_->stub.AllocateBlobs(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.AllocateBlobs(&controller, &request, &response, done); });
     check_response(controller, response);
-    return response;
+    co_return response;
 }
 
-wire::CreateBlobResponse Client::create_blob(const wire::CreateBlobRequest& request) const {
+wire::CreateBlobResponse Client::create_blob(const wire::CreateBlobRequest& request) const { return create_blob_async(request).get(); }
+async::Task<wire::CreateBlobResponse> Client::create_blob_async(wire::CreateBlobRequest request) const {
     wire::CreateBlobResponse response;
     brpc::Controller controller;
-    impl_->stub.CreateBlob(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.CreateBlob(&controller, &request, &response, done); });
     check_response(controller, response);
-    return response;
+    co_return response;
 }
 
-wire::GetBlobResponse Client::get_blob(const wire::GetBlobRequest& request) const {
+wire::GetBlobResponse Client::get_blob(const wire::GetBlobRequest& request) const { return get_blob_async(request).get(); }
+async::Task<wire::GetBlobResponse> Client::get_blob_async(wire::GetBlobRequest request) const {
     wire::GetBlobResponse response;
     brpc::Controller controller;
-    impl_->stub.GetBlob(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.GetBlob(&controller, &request, &response, done); });
     check_response(controller, response);
-    return response;
+    co_return response;
 }
 
-wire::ListBlobChunksResponse Client::list_blob_chunks(const wire::ListBlobChunksRequest& request) const {
+wire::ListBlobChunksResponse Client::list_blob_chunks(const wire::ListBlobChunksRequest& request) const { return list_blob_chunks_async(request).get(); }
+async::Task<wire::ListBlobChunksResponse> Client::list_blob_chunks_async(wire::ListBlobChunksRequest request) const {
     wire::ListBlobChunksResponse response;
     brpc::Controller controller;
-    impl_->stub.ListBlobChunks(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.ListBlobChunks(&controller, &request, &response, done); });
     check_response(controller, response);
-    return response;
+    co_return response;
 }
 
-wire::AllocateChunksResponse Client::allocate_chunks(const wire::AllocateChunksRequest& request) const {
+wire::AllocateChunksResponse Client::allocate_chunks(const wire::AllocateChunksRequest& request) const { return allocate_chunks_async(request).get(); }
+async::Task<wire::AllocateChunksResponse> Client::allocate_chunks_async(wire::AllocateChunksRequest request) const {
     wire::AllocateChunksResponse response;
     brpc::Controller controller;
-    impl_->stub.AllocateChunks(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.AllocateChunks(&controller, &request, &response, done); });
     check_response(controller, response);
-    return response;
+    co_return response;
 }
 
-wire::LocateChunkResponse Client::locate_chunk(const wire::LocateChunkRequest& request) const {
+wire::LocateChunkResponse Client::locate_chunk(const wire::LocateChunkRequest& request) const { return locate_chunk_async(request).get(); }
+async::Task<wire::LocateChunkResponse> Client::locate_chunk_async(wire::LocateChunkRequest request) const {
     wire::LocateChunkResponse response;
     brpc::Controller controller;
-    impl_->stub.LocateChunk(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.LocateChunk(&controller, &request, &response, done); });
     check_response(controller, response);
-    return response;
+    co_return response;
 }
 
-wire::FinalizeChunkResponse Client::finalize_chunk(const wire::FinalizeChunkRequest& request) const {
+wire::FinalizeChunkResponse Client::finalize_chunk(const wire::FinalizeChunkRequest& request) const { return finalize_chunk_async(request).get(); }
+async::Task<wire::FinalizeChunkResponse> Client::finalize_chunk_async(wire::FinalizeChunkRequest request) const {
     wire::FinalizeChunkResponse response; brpc::Controller call;
-    impl_->stub.FinalizeChunk(&call, &request, &response, nullptr); check_response(call, response); return response;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.FinalizeChunk(&call, &request, &response, done); }); check_response(call, response); co_return response;
 }
 
 } // namespace chunkstore::master

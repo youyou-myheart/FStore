@@ -20,10 +20,14 @@ TrafficLane copy_lane(rpc::v1::CopyPriority priority);
 // Independent receiver slots keep other priorities available during a transfer.
 class RepairReceiver {
 public:
-    explicit RepairReceiver(ChunkStore& store, fha::FileReplica* metadata = nullptr);
+    explicit RepairReceiver(ChunkStore& store, fha::FileReplica* metadata = nullptr,
+                            std::chrono::milliseconds idle_timeout = std::chrono::seconds(60));
+    ~RepairReceiver();
+    void stop(); // drain cleanup/partial transfers while owners are still alive
     void discard(std::string_view id);
     std::uint64_t receive(const rpc::v1::RepairBlock& block, butil::IOBuf data);
 private:
+    OwnerBound& owner(bool metadata);
     struct Transfer {
         explicit Transfer(const rpc::v1::RepairBlock& block)
             : id(block.chunk_id()), token(block.transfer_id()),
@@ -40,6 +44,7 @@ private:
         std::uint64_t next = 0;
         std::chrono::steady_clock::time_point deadline;
     };
+    const std::chrono::milliseconds idle_timeout_;
     ChunkStore& store_;
     fha::FileReplica* metadata_;
     std::mutex mutex_;

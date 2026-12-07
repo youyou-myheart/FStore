@@ -1,4 +1,5 @@
 #include "fha/fha_routing.hpp"
+#include "common/rpc/async_rpc.hpp"
 #include <algorithm>
 #include <set>
 #include <brpc/channel.h>
@@ -12,8 +13,12 @@ class RoutedStorage::Position final : public Replica {
     std::array<std::string, 5> group_{};
     struct Pin { std::uint64_t epoch; std::string endpoint; };
     std::map<std::string, Pin> writes_;
-    std::shared_ptr<RpcReplica> resolve(const std::string& id, bool mutation) {
+    std::shared_ptr<RpcReplica> resolve(const std::string& id, bool mutation) { return resolve_async(id, mutation).get(); }
+    async::Task<std::shared_ptr<RpcReplica>> resolve_async(std::string id, bool mutation) {
         const auto& route = owner_.route(id);
+        // An owner can install new routes while this coroutine is suspended.
+        // Keep the endpoint and epoch from the same resolution throughout.
+        const auto epoch = route.epoch;
         std::string endpoint;
         if (voter_.empty()) endpoint = route.endpoints.at(position_);
         else {
@@ -31,41 +36,60 @@ class RoutedStorage::Position final : public Replica {
                 if (missing.size() != spare.size() || found == missing.end()) throw Conflict("Paxos routing requires bound membership identities");
                 endpoint = spare.at(found - missing.begin());
                 if (!mutation) {
-                    const auto head = owner_.transport(endpoint, route.epoch)->head(id);
+                    const auto head = co_await owner_.transport(endpoint, epoch)->head_async(id);
                     if (!head.sealed) throw Conflict("only terminal Paxos archives may follow PG replacement positions");
                 }
             }
             if (mutation && endpoint != voter_) throw Conflict("relocated Root is read-only; voting requires ChangeMember");
         }
         if (mutation) {
-            const auto [it, added] = writes_.emplace(id, Pin{route.epoch, endpoint});
-            if (!added && (it->second.epoch != route.epoch || it->second.endpoint != endpoint))
+            const auto [it, added] = writes_.emplace(id, Pin{epoch, endpoint});
+            if (!added && (it->second.epoch != epoch || it->second.endpoint != endpoint))
                 throw Conflict("Chunk writer pinned an older PG route");
         }
-        return owner_.transport(endpoint, route.epoch);
+        co_return owner_.transport(endpoint, epoch);
     }
 public:
     Position(RoutedStorage& o, unsigned p, std::string v = {}) : owner_(o), position_(p), voter_(std::move(v)) {}
     void bind_root(const std::string&, const std::array<std::string, 5>& group) override { group_ = group; }
     bool uniform_placement() const override { return false; }
     bool allocation_allowed(const std::string& id) const override { return !owner_.route(id).recovering; }
-    void create(const std::string& id, std::uint64_t n) override { create_journal(id, n); }
-    void create_journal(const std::string& id, std::uint64_t n) override {
+    void create(const std::string& id, std::uint64_t n) override { create_async(id, n).get(); }
+    void create_journal(const std::string& id, std::uint64_t n) override { create_journal_async(id, n).get(); }
+    void create_paxos(const std::string& id, std::uint64_t n) override { create_paxos_async(id, n).get(); }
+    View read(const std::string& id) override { return read_async(id).get(); }
+    Head head(const std::string& id) override { return head_async(id).get(); }
+    RangeView read_range(const std::string& id, std::uint64_t offset, std::uint64_t length) override { return read_range_async(id, offset, length).get(); }
+    template<class Call>
+    auto invoke_async(std::string id, bool mutation, Call call, const char* read_error = nullptr)
+        -> decltype(call(std::declval<RpcReplica&>())) {
+        std::exception_ptr error;
+        try { auto transport = co_await resolve_async(id, mutation); co_return co_await call(*transport); }
+        catch (const Conflict&) { error = std::current_exception(); }
+        co_await owner_.refresh_async(id);
+        if (read_error) throw Unavailable(read_error);
+        std::rethrow_exception(error);
+    }
+    async::Task<void> create_async(std::string id, std::uint64_t n) override { return create_journal_async(std::move(id), n); }
+    async::Task<void> create_journal_async(std::string id, std::uint64_t n) override {
         if (!allocation_allowed(id)) throw Conflict("metadata PG is draining");
-        try { resolve(id, true)->create_journal(id, n); } catch (const Conflict&) { owner_.refresh(id); throw; }
+        co_await invoke_async(id, true, [&](auto& transport) { return transport.create_journal_async(id, n); });
     }
-    void create_paxos(const std::string& id, std::uint64_t n) override {
-        // A relocated terminal archive already carries the durable history guard.
-        const auto view = [&]() -> std::optional<Head> { try { return head(id); } catch (const NotFound&) { return {}; } }();
-        if (view && view->sealed) { if (view->capacity != n) throw Conflict("Root capacity differs"); return; }
+    async::Task<void> create_paxos_async(std::string id, std::uint64_t n) override {
+        std::optional<Head> view;
+        try { view = co_await head_async(id); } catch (const NotFound&) {}
+        if (view && view->sealed) { if (view->capacity != n) throw Conflict("Root capacity differs"); co_return; }
         if (!view && !allocation_allowed(id)) throw Conflict("Paxos destination PG is draining");
-        try { resolve(id, true)->create_paxos(id, n); } catch (const Conflict&) { owner_.refresh(id); throw; }
+        co_await invoke_async(id, true, [&](auto& transport) { return transport.create_paxos_async(id, n); });
     }
-    View read(const std::string& id) override { try { return resolve(id, false)->read(id); } catch (const Conflict&) { owner_.refresh(id); throw Unavailable("metadata read position has a stale or fenced PG epoch"); } }
-    Head head(const std::string& id) override { try { return resolve(id, false)->head(id); } catch (const Conflict&) { owner_.refresh(id); throw Unavailable("metadata head position has a stale or fenced PG epoch"); } }
-    RangeView read_range(const std::string& id, std::uint64_t offset, std::uint64_t length) override {
-        try { return resolve(id, false)->read_range(id, offset, length); }
-        catch (const Conflict&) { owner_.refresh(id); throw Unavailable("metadata range position has a stale PG epoch"); }
+    async::Task<View> read_async(std::string id) override {
+        co_return co_await invoke_async(id, false, [&](auto& transport) { return transport.read_async(id); }, "metadata read position has a stale or fenced PG epoch");
+    }
+    async::Task<Head> head_async(std::string id) override {
+        co_return co_await invoke_async(id, false, [&](auto& transport) { return transport.head_async(id); }, "metadata head position has a stale or fenced PG epoch");
+    }
+    async::Task<RangeView> read_range_async(std::string id, std::uint64_t offset, std::uint64_t length) override {
+        co_return co_await invoke_async(id, false, [&](auto& transport) { return transport.read_range_async(id, offset, length); }, "metadata range position has a stale PG epoch");
     }
     class RoutedWrite final : public PendingWrite {
         Position& position_; std::string id_; std::shared_ptr<RpcReplica> transport_;
@@ -86,12 +110,15 @@ public:
         try { return std::make_unique<RoutedWrite>(*this, id, resolve(id, true), offset, data, seal, signal); }
         catch (const Conflict&) { owner_.refresh(id); throw; }
     }
-    void retire_journal(const std::string& id) override {
-        try { resolve(id, false)->retire_journal(id); } catch (const Conflict&) { owner_.refresh(id); throw; }
+    void retire_journal(const std::string& id) override { retire_journal_async(id).get(); }
+    void write(const std::string& id, std::uint64_t offset, std::string_view bytes, bool seal) override { write_async(id, offset, std::string(bytes), seal).get(); }
+    async::Task<void> retire_journal_async(std::string id) override {
+        co_await invoke_async(id, false, [&](auto& transport) { return transport.retire_journal_async(id); });
     }
-    void write(const std::string& id, std::uint64_t o, std::string_view b, bool seal) override {
-        try { resolve(id, true)->write(id, o, b, seal); } catch (const Conflict&) { owner_.refresh(id); throw; }
+    async::Task<void> write_async(std::string id, std::uint64_t offset, std::string bytes, bool seal) override {
+        co_await invoke_async(id, true, [&](auto& transport) { return transport.write_async(id, offset, bytes, seal); });
     }
+
 };
 RoutedStorage::RoutedStorage(std::array<std::string, 5> seeds, int timeout) : timeout_(timeout) {
     if (std::set<std::string>(seeds.begin(), seeds.end()).size() != 5) throw std::invalid_argument("duplicate storage seed");
@@ -131,21 +158,24 @@ std::string RoutedStorage::allocate_root(std::string prefix, std::uint32_t pg) c
     for (unsigned i = 0; i < 100000; ++i) { auto id = prefix + "-" + std::to_string(i); if (metaspace::pg(id) == pg) return id; }
     throw Unavailable("cannot allocate Root in requested PG");
 }
-void RoutedStorage::refresh(const std::string& id) {
+void RoutedStorage::refresh(const std::string& id) { refresh_async(id).get(); }
+async::Task<void> RoutedStorage::refresh_async(std::string id) {
     namespace wire = ::fstore::fha::v1;
     auto& current = routes_.at(metaspace::pg(id) - metaspace::pg_begin);
-    auto query = [&](const std::string& endpoint) -> std::optional<wire::PGState> {
+    const auto sources = current.endpoints;
+    auto query = [&](std::string endpoint) -> async::Task<std::optional<wire::PGState>> {
         brpc::Channel channel; brpc::ChannelOptions options; options.protocol = brpc::PROTOCOL_BAIDU_STD;
         options.connection_type = brpc::CONNECTION_TYPE_SINGLE; options.max_retry = 0;
         options.timeout_ms = timeout_; options.connect_timeout_ms = timeout_;
-        if (channel.Init(endpoint.c_str(), &options)) return {};
+        if (channel.Init(endpoint.c_str(), &options)) co_return std::nullopt;
         wire::MetaChunkService_Stub stub(&channel); brpc::Controller call; wire::InventoryRequest q; wire::InventoryResponse r;
-        q.set_pg_id(current.pg); q.set_limit(1); stub.Inventory(&call, &q, &r, nullptr);
-        if (call.Failed() || !r.has_status() || r.status().code() != wire::OK || !r.has_state()) return {};
-        return r.state();
+        q.set_pg_id(current.pg); q.set_limit(1);
+        co_await async::rpc(call, [&](google::protobuf::Closure* done) { stub.Inventory(&call, &q, &r, done); });
+        if (call.Failed() || !r.has_status() || r.status().code() != wire::OK || !r.has_state()) co_return std::nullopt;
+        co_return r.state();
     };
-    for (const auto& endpoint : current.endpoints) {
-        auto candidate = query(endpoint);
+    for (const auto& endpoint : sources) {
+        auto candidate = co_await query(endpoint);
         if (!candidate || candidate->token() <= current.epoch || candidate->endpoints_size() != 5 ||
             std::set<std::string>(candidate->endpoints().begin(), candidate->endpoints().end()).size() != 5) continue;
         // A retained/retired source can advertise the destination before or
@@ -153,10 +183,14 @@ void RoutedStorage::refresh(const std::string& id) {
         candidate->set_epoch(candidate->token()); candidate->set_mode(0);
         unsigned votes = 0;
         for (const auto& member : candidate->endpoints()) {
-            const auto confirmed = query(member);
+            const auto confirmed = co_await query(member);
             if (confirmed && confirmed->SerializeAsString() == candidate->SerializeAsString()) ++votes;
         }
         if (votes < 3) continue;
+        // The confirmations may have completed after configuration installed
+        // a newer epoch, or NORMAL on this epoch. Never roll either back.
+        if (candidate->epoch() <= current.epoch)
+            throw RouteChanged("metadata PG configuration advanced during discovery; retry the entire FHA operation");
         StorageRoute recovered; recovered.pg = current.pg; recovered.epoch = candidate->epoch();
         // Physical discovery does not authorize new allocations before the
         // replicated configuration image confirms NORMAL on this epoch.

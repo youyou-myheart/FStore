@@ -17,6 +17,8 @@ public:
     ~Runtime();
     void push(const wire::PushConfigurationRequest&, wire::MetaStatus&);
     void status(wire::MetaStatus&);
+    ShardService& acquire_call();
+    void release_call() noexcept;
     class Call {
     public:
         explicit Call(Runtime&);
@@ -31,6 +33,7 @@ private:
     bool authorized() const;
     void status_locked(wire::MetaStatus&);
     const std::string node_, cluster_, endpoint_;
+    const std::filesystem::path checkpoint_directory_;
     const std::chrono::milliseconds timeout_;
     bthread::Mutex mutex_;
     bthread::ConditionVariable idle_;

@@ -146,6 +146,15 @@ def verify(root):
         assert int(cli(leader, "snapshot", 1)["lsn"]) == 10
         set_value(leader, "after-checkpoint", "committed", 11)
         eventually(lambda: has_value(follower, "after-checkpoint", "committed", 11), "checkpoint suffix apply")
+        def checkpoint_matches():
+            a, b = status(leader), status(follower)
+            return (int(a["local_checkpoint_lsn"]) == 10 and int(b["local_checkpoint_lsn"]) == 10 and
+                    a["local_checkpoint_id"] == b["local_checkpoint_id"] and
+                    a["local_checkpoint_crc"] == b["local_checkpoint_crc"] and
+                    a["local_checkpoint_bytes"] == b["local_checkpoint_bytes"])
+        eventually(checkpoint_matches, "same-LSN local checkpoints")
+        for peer in range(2):
+            assert (root / f"master-{peer}.pbtxt.checkpoints/shard-1/checkpoint.current").is_file()
 
         # Restarting the follower discards all in-memory KV data. Its read-only
         # replay must recover both checkpoint state and the post-checkpoint Set.
@@ -155,6 +164,15 @@ def verify(root):
         eventually(lambda: has_value(follower, "after-checkpoint", "committed", 11), "restarted follower restore")
         check_value(follower, key, value, 11)
         assert status(leader)["manifest_id"] == manifest
+
+        # The source writes a Manifest intent; the follower discovers it itself.
+        # No direct Campaign RPC is sent to the destination.
+        source, target = leader, follower
+        cli(source, "transfer-leader", 1, f"fsm-master-{target}", manifest, "onebox-transfer")
+        eventually(lambda: status(target)["leader"], "targeted Manifest leadership transfer")
+        cli(source, "transfer-leader", 1, f"fsm-master-{target}", manifest, "onebox-transfer")
+        leader, follower = target, source
+        eventually(lambda: has_value(follower, "after-checkpoint", "committed", 11), "source follows transfer")
 
         # A stopped process cannot send heartbeats. Its follower must restore
         # before becoming writable and the resumed process must be fenced.

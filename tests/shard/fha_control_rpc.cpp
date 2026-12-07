@@ -12,10 +12,12 @@
 #include <google/protobuf/text_format.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include <unistd.h>
@@ -37,16 +39,56 @@ struct Directory {
     ~Directory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
 };
 
+// Gate only the RPC dispatch, retaining the real persistent storage path.
+// This makes owner progress observable without relying on disk timing.
+class WriteGate final : public wire::MetaChunkService {
+    fha::MetaService& service_;
+    struct Call { google::protobuf::RpcController* controller; const wire::WriteRequest* request;
+                  wire::WriteResponse* response; google::protobuf::Closure* done; };
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool held_ = false;
+    std::vector<Call> waiting_;
+public:
+    explicit WriteGate(fha::MetaService& service) : service_(service) {}
+    void hold() { std::lock_guard lock(mutex_); held_ = true; }
+    bool wait() {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(2), [&] { return !waiting_.empty(); });
+    }
+    void release() {
+        std::vector<Call> calls;
+        { std::lock_guard lock(mutex_); held_ = false; calls.swap(waiting_); }
+        for (const auto& call : calls) service_.Write(call.controller, call.request, call.response, call.done);
+    }
+    void Write(google::protobuf::RpcController* c, const wire::WriteRequest* q,
+               wire::WriteResponse* r, google::protobuf::Closure* d) override {
+        { std::lock_guard lock(mutex_); if (held_) { waiting_.push_back({c,q,r,d}); changed_.notify_all(); return; } }
+        service_.Write(c,q,r,d);
+    }
+#define FORWARD(name, request, response) \
+    void name(google::protobuf::RpcController* c, const wire::request* q, wire::response* r, google::protobuf::Closure* d) override { service_.name(c,q,r,d); }
+    FORWARD(Create, CreateRequest, CreateResponse)
+    FORWARD(Read, ReadRequest, ReadResponse)
+    FORWARD(Fence, FenceRequest, FenceResponse)
+    FORWARD(Inventory, InventoryRequest, InventoryResponse)
+    FORWARD(CloseJournal, CloseRequest, WriteResponse)
+    FORWARD(RetireJournal, RetireRequest, WriteResponse)
+    FORWARD(InstallRoot, InstallRootRequest, WriteResponse)
+#undef FORWARD
+};
+
 struct MetaNode {
     fha::MetaService service;
+    WriteGate gate{service};
     brpc::Server server;
     std::string endpoint;
     explicit MetaNode(const std::filesystem::path& path) : service(path) {
-        check(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add metadata service failed");
+        check(server.AddService(&gate, brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add metadata service failed");
         check(server.Start("127.0.0.1:0", nullptr) == 0, "start metadata service failed");
         endpoint = butil::endpoint2str(server.listen_address()).c_str();
     }
-    void stop() { server.Stop(0); server.Join(); }
+    void stop() { gate.release(); server.Stop(0); server.Join(); }
     ~MetaNode() { stop(); }
 };
 
@@ -57,20 +99,7 @@ public:
     explicit BlobRpc(fha::ControlService& control) : control_(control) {}
     void CreateBlob(google::protobuf::RpcController*, const master_wire::CreateBlobRequest* request,
                     master_wire::CreateBlobResponse* response, google::protobuf::Closure* done) override {
-        brpc::ClosureGuard guard(done);
-        try {
-            control_.create_blob(*request, *response);
-            response->mutable_status()->set_code(master_wire::OK);
-        } catch (const master::Error& error) {
-            response->mutable_status()->set_code(error.code());
-            response->mutable_status()->set_message(error.what());
-        } catch (const std::invalid_argument& error) {
-            response->mutable_status()->set_code(master_wire::INVALID_ARGUMENT);
-            response->mutable_status()->set_message(error.what());
-        } catch (const std::exception& error) {
-            response->mutable_status()->set_code(master_wire::STORAGE_ERROR);
-            response->mutable_status()->set_message(error.what());
-        }
+        control_.create_blob_async(*request, *response, {done});
     }
 private:
     fha::ControlService& control_;
@@ -164,14 +193,15 @@ struct Cluster {
     Cluster() {
         for (unsigned i = 0; i < 5; ++i) nodes.push_back(std::make_unique<MetaNode>(directory.path / std::to_string(i)));
     }
-    std::unique_ptr<Master> master(const std::string& node, bool kv = true, master::Store* store = nullptr, std::uint64_t capacity = 16384) {
+    std::unique_ptr<Master> master(const std::string& node, bool kv = true, master::Store* store = nullptr, std::uint64_t capacity = 16384,
+                                   unsigned heartbeat_ms = 100) {
         control::Config config;
         config.set_node_id(node); config.set_bucket_count(16); config.set_capacity(capacity);
         // Use the normal 1000 ms manual-election RPC budget. These cases run
         // real fsyncs and verify protocol semantics, not sub-50 ms disk latency.
         // Timeout/failure detection is exercised separately by the lease onebox.
         config.set_automatic_election(false); config.set_kv_fsm(kv); config.set_replicate_configuration(false);
-        config.set_heartbeat_interval_ms(100); config.set_election_timeout_ms(1000);
+        config.set_heartbeat_interval_ms(heartbeat_ms); config.set_election_timeout_ms(std::max(1000u, 3 * heartbeat_ms));
         for (const auto& voter : nodes) config.add_meta_endpoints(voter->endpoint);
         for (unsigned i = 0; i < 2; ++i) {
             auto* shard = config.add_shards(); shard->set_id(i + 1); shard->set_root_chunk_id("root-" + std::to_string(i + 1));
@@ -180,6 +210,31 @@ struct Cluster {
         return std::make_unique<Master>(directory.path / (node + ".pbtxt"), config, store);
     }
 };
+
+void queued_rpc_write_does_not_block_owner_read() {
+    Cluster cluster;
+    // Keep periodic maintenance out of this scheduling test. It deliberately
+    // drains outstanding writes before acting as a control barrier.
+    auto node = cluster.master("async-rows", true, nullptr, 16384, 60000);
+    node->bootstrap(); node->campaign(); node->set("key", "before");
+    for (auto& peer : cluster.nodes) peer->gate.hold();
+    auto first = std::async(std::launch::async, [&] { return node->set("key", "first"); });
+    bool arrived = true;
+    for (auto& peer : cluster.nodes) arrived = peer->gate.wait() && arrived;
+    auto second = std::async(std::launch::async, [&] { return node->set("key", "second"); });
+    auto read = std::async(std::launch::async, [&] { return node->get("key"); });
+    const bool progressed = read.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready;
+    const bool write_pending = first.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready;
+    // Always release before assertions/future destruction, including failures.
+    for (auto& peer : cluster.nodes) peer->gate.release();
+    const auto old = read.get(); const auto one = first.get(), two = second.get();
+    check(arrived && progressed && write_pending, "waiting quorum occupied the owner or blocked independent read");
+    check(old.value() == "before" && old.last_applied() == 1, "read exposed uncommitted row");
+    check(one.lsn() == 2 && two.lsn() == 3 && node->get("key").value() == "second", "queued RPC writes lost same-row order");
+    // Exercise descriptor reuse and queued control barrier after write drain.
+    check(node->snapshot().lsn() == 3, "checkpoint did not follow queued writes");
+    check(node->set("key", "after").lsn() == 4, "drained row could not accept another RPC");
+}
 
 void explicit_step_down_and_takeover() {
     Cluster cluster; auto a = cluster.master("step-primary"), b = cluster.master("step-standby");
@@ -566,7 +621,8 @@ void bthread_error_release_keeps_serving_requests() {
 } // namespace
 
 int main() {
-    return unit::run({{"membership_rpc_redirect_and_takeover", membership_rpc_redirect_and_takeover},{"explicit_step_down_and_takeover", explicit_step_down_and_takeover},
+    return unit::run({{"queued RPC writes allow owner reads", queued_rpc_write_does_not_block_owner_read},
+        {"membership_rpc_redirect_and_takeover", membership_rpc_redirect_and_takeover},{"explicit_step_down_and_takeover", explicit_step_down_and_takeover},
         {"membership_rpc_with_unavailable_retained_voter", membership_rpc_with_unavailable_retained_voter},
         {"offline_storage_heartbeats_keep_manifest", offline_storage_heartbeats_keep_manifest},
         {"startup_routing_and_error_contract", startup_routing_and_error_contract},

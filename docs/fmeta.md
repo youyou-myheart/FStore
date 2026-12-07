@@ -220,7 +220,7 @@ operator_timeout_ms: 120000
 
 1. 将 Operator 和“旧 hosts + 新目标”一起提交到 FMaster 的 KV/FHA。
 2. FConfigSync 下发承载配置，等待目标 ACK、worker 就绪；按同一 Paxos slot/Manifest 和 applied LSN 检查追平，忽略陈旧或失败观测。
-3. 如果源是 Leader，先持久化切主尝试，再向目标发起 `Campaign`；下一轮确认目标成为新 Leader。丢失 RPC 回复时等待观测，最短 3 秒后重试。
+3. 如果源是 Leader，先持久化切主尝试，再向当前 Leader 发 `TransferLeader`，由它写 Manifest 意图；目标 follower 追尾发现后执行 Campaign，下一轮确认目标成为新 Leader。丢失 RPC 回复时等待观测，最短 3 秒后重试。
 4. 目标追平并且不再移除当前 Leader 时，提交移除源节点和完成状态。
 
 FMaster 在修改前使用拓扑 revision CAS 和 FHA leader 读 Lease 检查，任务、重试意图和最近一次结果都随拓扑进入复制 KV。备用 FMaster 接管后，从持久化 Operator 和新收集的观测继续。失败或超时保留当前所有承载，不会因一次 RPC 失败移除旧副本；副本检查器随后可安全清理多余实例。人工修改同一 Shard 的 hosts 会使原任务取消，不会覆盖人工修改。无可用目标、未追平或缺少可靠 Leader 观测时等待。

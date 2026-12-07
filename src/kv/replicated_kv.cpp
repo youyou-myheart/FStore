@@ -40,18 +40,49 @@ DB::~DB() {
 void DB::CheckOwner() const {
     if (std::this_thread::get_id() != owner_) throw fha::Conflict("KV DB must execute on its owner OS thread");
 }
-std::uint64_t DB::Put(std::string_view key, std::string_view value) {
-    CheckOwner();
-    return instance_.propose(fha::encode_set(key, value));
+std::uint64_t DB::Put(std::string_view key, std::string_view value) { return PutAsync(std::string(key), std::string(value)).get(); }
+std::uint64_t DB::Delete(std::string_view key) { return DeleteAsync(std::string(key)).get(); }
+std::uint64_t DB::Write(const WriteBatch& batch) { return WriteAsync(batch).get(); }
+async::Task<std::uint64_t> DB::PutAsync(std::string key, std::string value) {
+    CheckOwner(); WriteBatch batch; batch.Put(key, value); co_return co_await WriteAsync(batch);
 }
-std::uint64_t DB::Delete(std::string_view key) {
-    CheckOwner();
-    WriteBatch batch; batch.Delete(key);
-    return Write(batch);
+async::Task<std::uint64_t> DB::DeleteAsync(std::string key) {
+    CheckOwner(); WriteBatch batch; batch.Delete(key); co_return co_await WriteAsync(batch);
 }
-std::uint64_t DB::Write(const WriteBatch& batch) {
+async::Task<std::uint64_t> DB::WriteAsync(const WriteBatch& batch) {
     CheckOwner(); batch.CheckOwner();
-    return instance_.propose(fha::encode_write_batch(batch.entries_));
+    return SubmitAsync(batch.entries_);
+}
+async::Task<std::uint64_t> DB::WriteStampedAsync(const WriteBatch& batch, std::string key,
+                                               std::function<std::string(std::uint64_t)> value) {
+    CheckOwner(); batch.CheckOwner();
+    if (!value) throw std::invalid_argument("missing commit value encoder");
+    return SubmitAsync(batch.entries_, std::move(key), std::move(value));
+}
+async::Task<std::uint64_t> DB::SubmitAsync(std::vector<fha::KvMutation> entries, std::string stamp_key,
+                                         std::function<std::string(std::uint64_t)> stamp) {
+    CheckOwner();
+    if (entries.empty()) throw std::invalid_argument("empty KV batch");
+    std::vector<std::string> keys; keys.reserve(entries.size());
+    for (const auto& entry : entries) keys.push_back(entry.key);
+    auto rows = co_await rows_.lock(std::move(keys));
+    auto turn = co_await proposals_.lock();
+    if (stamp) {
+        const auto applied = instance_.status().last_applied;
+        if (applied == UINT64_MAX) throw Conflict("KV LSN exhausted");
+        auto found = entries.end();
+        for (auto it = entries.begin(); it != entries.end(); ++it) if (it->key == stamp_key) {
+            if (found != entries.end() || it->operation != fha::KvOperation::Put)
+                throw std::invalid_argument("commit stamp requires one unique Put key");
+            found = it;
+        }
+        if (found == entries.end()) throw std::invalid_argument("commit stamp key is absent from batch");
+        found->value = stamp(applied + 1);
+    }
+    // Preserve the existing single-Put encoding as well as ordered batches.
+    auto command = entries.size() == 1 && entries[0].operation == fha::KvOperation::Put
+        ? fha::encode_set(entries[0].key, entries[0].value) : fha::encode_write_batch(entries);
+    co_return co_await instance_.propose_async(std::move(command));
 }
 fha::ReadTerm DB::CheckReadLease() { CheckOwner(); return instance_.check_read_lease(); }
 void DB::ValidateReadLease(fha::ReadTerm term) { CheckOwner(); instance_.validate_read_lease(term); }
@@ -64,22 +95,26 @@ std::optional<fha::ReadTerm> DB::PrepareRead(ReadOptions options) {
     default: throw std::invalid_argument("unknown KV read consistency");
     }
 }
-std::optional<std::string> DB::Get(std::string_view key, ReadOptions options) {
+std::optional<std::string> DB::Get(std::string_view key, ReadOptions options) { return GetAsync(std::string(key), options).get(); }
+async::Task<std::optional<std::string>> DB::GetAsync(std::string key, ReadOptions options) {
     const auto term = PrepareRead(options);
-    auto result = instance_.get(key);
+    auto result = co_await instance_.get_async(std::move(key));
     if (term) ValidateReadLease(*term);
-    return result;
+    co_return result;
 }
 std::vector<Entry> DB::Scan(std::string_view prefix, std::optional<std::string_view> start_after,
                             std::size_t limit, ReadOptions options, bool* has_more) {
+    auto result = ScanAsync(std::string(prefix), start_after ? std::optional<std::string>(*start_after) : std::nullopt, limit, options).get();
+    if (has_more) *has_more = result.has_more;
+    return std::move(result.entries);
+}
+async::Task<DB::ScanResult> DB::ScanAsync(std::string prefix, std::optional<std::string> start_after, std::size_t limit, ReadOptions options) {
     CheckOwner();
     if (limit > fha::max_set_batch_entries) throw std::invalid_argument("KV scan limit exceeds 4096");
     const auto term = PrepareRead(options);
-    bool more = false;
-    auto result = instance_.scan(prefix, start_after, limit, options.scan_max_bytes, &more);
+    auto result = co_await instance_.scan_async(std::move(prefix), std::move(start_after), limit, options.scan_max_bytes);
     if (term) ValidateReadLease(*term);
-    if (has_more) *has_more = more;
-    return result;
+    co_return ScanResult{std::move(result.entries), result.has_more};
 }
 void DB::Checkpoint() { CheckOwner(); instance_.snapshot(); }
 State DB::GetState() const {

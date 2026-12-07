@@ -1,4 +1,5 @@
 #pragma once
+#include "common/async.hpp"
 
 #include "fmaster.pb.h"
 
@@ -65,6 +66,19 @@ public:
     wire::AllocateChunksResponse allocate_chunks(const wire::AllocateChunksRequest& request) const;
     wire::LocateChunkResponse locate_chunk(const wire::LocateChunkRequest& request) const;
     wire::ProbeNowResponse probe_now(const std::string& server_id = {}) const;
+
+    // Async data calls; legacy methods above explicitly wait for these tasks.
+    async::Task<wire::ListResponse> list_async(std::string server_id) const;
+    async::Task<wire::ListPoolsResponse> list_pools_async(wire::ListPoolsRequest request) const;
+    async::Task<wire::ListSpacesResponse> list_spaces_async(wire::ListSpacesRequest request) const;
+    async::Task<wire::ListPGsResponse> list_pgs_async(wire::ListPGsRequest request) const;
+    async::Task<wire::AllocateBlobsResponse> allocate_blobs_async(wire::AllocateBlobsRequest request) const;
+    async::Task<wire::CreateBlobResponse> create_blob_async(wire::CreateBlobRequest request) const;
+    async::Task<wire::GetBlobResponse> get_blob_async(wire::GetBlobRequest request) const;
+    async::Task<wire::ListBlobChunksResponse> list_blob_chunks_async(wire::ListBlobChunksRequest request) const;
+    async::Task<wire::AllocateChunksResponse> allocate_chunks_async(wire::AllocateChunksRequest request) const;
+    async::Task<wire::LocateChunkResponse> locate_chunk_async(wire::LocateChunkRequest request) const;
+    async::Task<wire::FinalizeChunkResponse> finalize_chunk_async(wire::FinalizeChunkRequest request) const;
 
 private:
     struct Impl;

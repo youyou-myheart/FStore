@@ -1,5 +1,6 @@
 #include "fha/fha_paxos.hpp"
 #include "fserver/chunk_repair.hpp"
+#include "common/owner_fd.hpp"
 #include "common/rpc/chunk_rpc_limits.hpp"
 
 #include <brpc/channel.h>
@@ -45,13 +46,23 @@ TrafficLane copy_lane(wire::CopyPriority priority) {
     }
 }
 
-RepairReceiver::RepairReceiver(ChunkStore& store, fha::FileReplica* metadata)
-    : store_(store), metadata_(metadata), cleanup_([this](std::stop_token stop) {
+RepairReceiver::RepairReceiver(ChunkStore& store, fha::FileReplica* metadata, std::chrono::milliseconds idle_timeout)
+    : idle_timeout_(idle_timeout), store_(store), metadata_(metadata), cleanup_([this](std::stop_token stop) {
         std::unique_lock lock(mutex_);
         while (!stop.stop_requested()) {
             auto deadline = std::chrono::steady_clock::time_point::max();
             for (auto& slot : transfers_) {
-                if (slot && !slot->busy && slot->deadline <= std::chrono::steady_clock::now()) slot.reset();
+                if (slot && !slot->busy && slot->deadline <= std::chrono::steady_clock::now()) {
+                    const auto id = slot->id, token = slot->token;
+                    const bool metadata = slot->metadata;
+                    lock.unlock();
+                    owner(metadata).on_owner(id, [&] {
+                        std::lock_guard guard(mutex_);
+                        if (slot && slot->id == id && slot->token == token && slot->metadata == metadata &&
+                            !slot->busy && slot->deadline <= std::chrono::steady_clock::now()) slot.reset();
+                    });
+                    lock.lock();
+                }
                 if (slot && !slot->busy) deadline = std::min(deadline, slot->deadline);
             }
             // New sessions may have earlier deadlines. Wake and recalculate.
@@ -61,22 +72,46 @@ RepairReceiver::RepairReceiver(ChunkStore& store, fha::FileReplica* metadata)
                 });
             });
         }
-    }) {}
+    }) {
+    if (idle_timeout <= 0ms) throw std::invalid_argument("repair timeout must be positive");
+}
+
+OwnerBound& RepairReceiver::owner(bool metadata) {
+    if (metadata) {
+        if (!metadata_) throw RepairConflict("metadata repair store unavailable");
+        return *metadata_;
+    }
+    return store_;
+}
+RepairReceiver::~RepairReceiver() { stop(); }
+void RepairReceiver::stop() {
+    cleanup_.request_stop();
+    changed_.notify_all();
+    if (cleanup_.joinable()) cleanup_.join();
+    // Foreground receive/discard must already have drained.
+    for (auto& slot : transfers_) {
+        if (slot) owner(slot->metadata).on_owner(slot->id, [&] { slot.reset(); });
+    }
+}
 
 void RepairReceiver::discard(std::string_view id) {
+    if (store_.off_owner(id)) return store_.on_owner(id, [&] { discard(id); });
     std::unique_lock lock(mutex_);
     changed_.wait(lock, [&] {
         return std::none_of(transfers_.begin(), transfers_.end(), [&](const auto& slot) {
-            return slot && slot->id == id && slot->busy;
+            return slot && !slot->metadata && slot->id == id && slot->busy;
         });
     });
     for (auto& slot : transfers_) {
-        if (slot && slot->id == id) slot.reset();
+        if (slot && !slot->metadata && slot->id == id) slot.reset();
     }
     changed_.notify_all();
 }
 
 std::uint64_t RepairReceiver::receive(const wire::RepairBlock& block, butil::IOBuf data) {
+    auto& execution = owner(block.metadata());
+    if (execution.off_owner(block.chunk_id()))
+        return execution.on_owner(block.chunk_id(), [&] { return receive(block, std::move(data)); });
     const auto lane = copy_lane(block.priority());
     if (!block.abort()) {
         if (block.terminal_root() && (!block.metadata() || !block.recovery_token())) throw RepairConflict("terminal Root requires metadata PG recovery");
@@ -100,7 +135,7 @@ std::uint64_t RepairReceiver::receive(const wire::RepairBlock& block, butil::IOB
     auto& active = transfers_[lane_index(lane) - lane_index(TrafficLane::CopyNormal)];
     changed_.wait(lock, [&] { return !active || !active->busy; });
     const bool matches = active && active->id == block.chunk_id() &&
-                         active->token == block.transfer_id();
+                         active->token == block.transfer_id() && active->metadata == block.metadata();
     if (block.abort()) {
         if (matches) {
             active.reset();
@@ -174,7 +209,7 @@ std::uint64_t RepairReceiver::receive(const wire::RepairBlock& block, butil::IOB
             active.reset();
         } else {
             transfer.busy = false;
-            transfer.deadline = std::chrono::steady_clock::now() + 60s;
+            transfer.deadline = std::chrono::steady_clock::now() + idle_timeout_;
         }
         changed_.notify_all();
         return next;
@@ -197,7 +232,7 @@ void seal_pg(ChunkStore& store, const wire::SealPGRequest& request, wire::PGInve
     if (page.next) response.set_next_chunk(*page.next);
     for (const auto& chunk : page.chunks) {
         ReplicaInfo info;
-        butil::ScopedFD snapshot(store.open_snapshot(chunk.id, info, page.epoch, page.token, false));
+        OwnerFD snapshot(store, chunk.id, store.open_snapshot(chunk.id, info, page.epoch, page.token, false));
         auto* item = response.add_chunks(); item->set_chunk_id(chunk.id); detail::set_wire_state(*item, info.state);
         item->set_length(info.length); item->set_capacity(info.capacity);
         if (request.inspect_only()) {
@@ -206,15 +241,17 @@ void seal_pg(ChunkStore& store, const wire::SealPGRequest& request, wire::PGInve
             for (std::uint64_t offset = 0; offset < info.length;) {
                 const auto size = std::min<std::uint64_t>(block_size, info.length - offset);
                 store.traffic().acquire(TrafficLane::CopyNormal, size);
-                butil::IOPortal data;
-                while (data.size() < size) {
-                    const auto count = data.pappend_from_file_descriptor(snapshot.get(), offset + data.size(), size - data.size());
-                    if (count < 0 && errno == EINTR) continue;
-                    check_io(count, "inspect PG chunk");
-                }
-                for (std::size_t i = 0; i < data.backing_block_num(); ++i) {
-                    const auto part = data.backing_block(i); crc = butil::crc32c::Extend(crc, part.data(), part.size());
-                }
+                store.on_owner(chunk.id, [&] {
+                    butil::IOPortal data;
+                    while (data.size() < size) {
+                        const auto count = data.pappend_from_file_descriptor(snapshot.get(), offset + data.size(), size - data.size());
+                        if (count < 0 && errno == EINTR) continue;
+                        check_io(count, "inspect PG chunk");
+                    }
+                    for (std::size_t i = 0; i < data.backing_block_num(); ++i) {
+                        const auto part = data.backing_block(i); crc = butil::crc32c::Extend(crc, part.data(), part.size());
+                    }
+                });
                 offset += size;
             }
             item->set_crc32c(crc);
@@ -223,7 +260,7 @@ void seal_pg(ChunkStore& store, const wire::SealPGRequest& request, wire::PGInve
             store.seal_chunk(chunk.id, page.token, info.length);
             // A concurrent user Freeze may have won the first-close race.
             ReplicaInfo closed;
-            butil::ScopedFD checked(store.open_snapshot(chunk.id, closed, page.epoch, page.token));
+            OwnerFD checked(store, chunk.id, store.open_snapshot(chunk.id, closed, page.epoch, page.token));
             detail::set_wire_state(*item, closed.state);
         }
     }
@@ -256,23 +293,27 @@ void push_replica(ChunkStore& store, const wire::RepairRequest& request,
     const auto lane = copy_lane(request.priority());
     store.traffic().acquire(lane, 0);
     ReplicaInfo info;
-    butil::ScopedFD source;
-    if (request.metadata()) {
-        if (!metadata || !request.extend_only() || (request.terminal_root() && !request.recovery_token())) throw RepairConflict("invalid metadata repair request");
-        fha::View view;
-        const auto snapshot = [&] { view = metadata->repair_snapshot(request.chunk_id(), request.terminal_root()); };
-        if (request.recovery_token()) metadata->recovery_access(request.chunk_id(), request.recovery_token(), snapshot);
-        else metadata->access(request.chunk_id(), request.pg_epoch(), false, snapshot);
-        info = {view.data.size(), view.capacity, State::Sealed};
-        source.reset(::memfd_create("fha-snapshot", MFD_CLOEXEC));
-        if (!source.is_valid()) throw std::system_error(errno, std::generic_category(), "journal snapshot");
-        std::size_t offset = 0;
-        while (offset < view.data.size()) {
-            const auto n = ::pwrite(source.get(), view.data.data() + offset, view.data.size() - offset, offset);
-            if (n < 0 && errno == EINTR) continue;
-            check_io(n, "stage journal snapshot"); offset += n;
-        }
-    } else source.reset(store.open_snapshot(request.chunk_id(), info, request.pg_epoch(), request.recovery_token()));
+    if (request.metadata() && !metadata) throw RepairConflict("metadata store unavailable");
+    OwnerBound& execution = request.metadata() ? static_cast<OwnerBound&>(*metadata) : store;
+    OwnerFD source(execution, request.chunk_id());
+    execution.on_owner(request.chunk_id(), [&] {
+        if (request.metadata()) {
+            if (!metadata || !request.extend_only() || (request.terminal_root() && !request.recovery_token())) throw RepairConflict("invalid metadata repair request");
+            fha::View view;
+            const auto snapshot = [&] { view = metadata->repair_snapshot(request.chunk_id(), request.terminal_root()); };
+            if (request.recovery_token()) metadata->recovery_access(request.chunk_id(), request.recovery_token(), snapshot);
+            else metadata->access(request.chunk_id(), request.pg_epoch(), false, snapshot);
+            info = {view.data.size(), view.capacity, State::Sealed};
+            source.reset(::memfd_create("fha-snapshot", MFD_CLOEXEC));
+            if (!source.is_valid()) throw std::system_error(errno, std::generic_category(), "journal snapshot");
+            std::size_t offset = 0;
+            while (offset < view.data.size()) {
+                const auto n = ::pwrite(source.get(), view.data.data() + offset, view.data.size() - offset, offset);
+                if (n < 0 && errno == EINTR) continue;
+                check_io(n, "stage journal snapshot"); offset += n;
+            }
+        } else source.reset(store.open_snapshot(request.chunk_id(), info, request.pg_epoch(), request.recovery_token()));
+    });
     brpc::Channel channel;
     brpc::ChannelOptions options;
     options.protocol = brpc::PROTOCOL_BAIDU_STD;
@@ -303,16 +344,18 @@ void push_replica(ChunkStore& store, const wire::RepairRequest& request,
             const auto size = std::min<std::uint64_t>(block_size, info.length - offset);
             store.traffic().acquire(lane, size);
             butil::IOPortal data;
-            while (data.size() < size) {
-                const auto count = data.pappend_from_file_descriptor(source.get(),
-                    offset + data.size(), size - data.size());
-                if (count < 0 && errno == EINTR) {
-                    continue;
+            execution.on_owner(request.chunk_id(), [&] {
+                while (data.size() < size) {
+                    const auto count = data.pappend_from_file_descriptor(source.get(),
+                        offset + data.size(), size - data.size());
+                    if (count < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    check_io(count, "read repair snapshot");
                 }
-                check_io(count, "read repair snapshot");
-            }
-            block.set_offset(offset);
-            block.set_crc32c(checksum(data));
+                block.set_offset(offset);
+                block.set_crc32c(checksum(data));
+            });
             brpc::Controller call;
             call.request_attachment().swap(data);
             wire::RepairResponse ack;

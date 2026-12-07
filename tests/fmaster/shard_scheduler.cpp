@@ -88,6 +88,8 @@ void leader_transfer_is_durable_and_confirmed() {
     publish(r, *d); auto command = s::next(r, now);
     check(command && command->campaign_target == "m1" && command->topology.schedule_state().active().attempts() == 1,
           "leader intent not persisted before RPC");
+    check(command->transfer_source == "m0" && command->transfer_manifest == "manifest",
+          "scheduler did not address the observed leader and generation");
     publish(r, *command); check(!s::next(r, now + 1), "ambiguous campaign retried immediately");
     auto retry = s::next(r, now + 3000); check(retry && retry->campaign_target == "m1", "lost command not retried");
     // Simulate FMaster restart by round-tripping only persisted state.

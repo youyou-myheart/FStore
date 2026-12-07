@@ -91,8 +91,8 @@ std::string control_record(unsigned kind, std::uint64_t lsn, std::string_view su
     return bytes;
 }
 void internal_control_rollover_and_terminal_validation() {
-    Cluster c; ShardJournal writer(c.replicas, "control", 256); writer.prepare(); writer.activate();
-    writer.append(1, std::string(222, 'x')); // Leaves less than a control record.
+    Cluster c; ShardJournal writer(c.replicas, "control", 2048); writer.prepare(); writer.activate();
+    writer.append(1, std::string(2014, 'x')); // Leaves less than a control record.
     writer.checkpoint(1, "snapshot");
     check(writer.current_tail().log_sequence == 2 && writer.last_lsn() == 1, "checkpoint barrier did not roll LogChunk");
     writer.append(2, "tail"); writer.step_down();
@@ -102,7 +102,7 @@ void internal_control_rollover_and_terminal_validation() {
     const auto result = ShardJournal::tail(c.replicas, "control");
     check(result.has_checkpoint && result.last_lsn == 2 && result.entries.size() == 1 && result.entries.front().data == "tail",
           "internal controls escaped into replay after rollover");
-    ShardJournal successor(c.replicas, "next", 256); successor.prepare("control"); successor.activate(); successor.append(3, "resumed");
+    ShardJournal successor(c.replicas, "next", 2048); successor.prepare("control"); successor.activate(); successor.append(3, "resumed");
     check(ShardJournal::tail(c.replicas, "next").last_lsn == 3, "StepDown incorrectly terminated the successor generation");
 }
 void malformed_internal_operations_fail_closed() {
@@ -172,7 +172,7 @@ void lease_generation_header_and_legacy_takeover() {
     // Manufacture the exact older V2 empty header, including its valid CRC.
     for (auto& node : c.nodes) {
         auto& bytes = node->chunks.at("legacy").data;
-        check(bytes.size() == 13 && static_cast<unsigned char>(bytes[4]) == 14,
+        check(bytes.size() == 13 && static_cast<unsigned char>(bytes[4]) == static_cast<unsigned>(JournalOperation::HeaderV4),
               "new generation omitted the read-lease protocol version");
         bytes[4] = static_cast<char>(JournalOperation::HeaderV2);
         std::uint32_t crc = ~0U;
@@ -188,7 +188,7 @@ void lease_generation_header_and_legacy_takeover() {
     const auto restored = next.activate();
     check(restored.last_lsn == 1 && restored.entries.size() == 1 && restored.entries[0].data == "legacy-data",
           "V3 takeover lost V2 committed data");
-    for (const auto& node : c.nodes) check(static_cast<unsigned char>(node->chunks.at("lease-generation").data[4]) == 14,
+    for (const auto& node : c.nodes) check(static_cast<unsigned char>(node->chunks.at("lease-generation").data[4]) == static_cast<unsigned>(JournalOperation::HeaderV4),
                                          "takeover reused an unsafe old header");
     next.heartbeat(); next.append(2, "new-data");
     check(ShardJournal::tail(c.replicas, "lease-generation").last_lsn == 2, "V3 generation cannot be tailed");

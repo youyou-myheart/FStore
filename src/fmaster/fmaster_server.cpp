@@ -154,6 +154,7 @@ public:
 
     void AllocateBlobs(google::protobuf::RpcController*, const wire::AllocateBlobsRequest* request,
                        wire::AllocateBlobsResponse* response, google::protobuf::Closure* done) override {
+        if (fha_ && legacy_) { fha_->allocate_blobs_async(*request, *response, {done}); return; }
         complete(done, response, [&] {
             require_legacy();
             if (fha_) fha_->allocate_blobs(*request, *response);
@@ -163,6 +164,7 @@ public:
 
     void CreateBlob(google::protobuf::RpcController*, const wire::CreateBlobRequest* request,
                     wire::CreateBlobResponse* response, google::protobuf::Closure* done) override {
+        if (fha_ && legacy_) { fha_->create_blob_async(*request, *response, {done}); return; }
         complete(done, response, [&] {
             require_legacy();
             if (fha_) fha_->create_blob(*request, *response);
@@ -172,6 +174,7 @@ public:
 
     void AllocateChunks(google::protobuf::RpcController*, const wire::AllocateChunksRequest* request,
                     wire::AllocateChunksResponse* response, google::protobuf::Closure* done) override {
+        if (fha_ && legacy_) { fha_->allocate_chunks_async(*request, *response, {done}); return; }
         complete(done, response, [&] {
             require_legacy();
             if (fha_) fha_->allocate_chunks(*request, *response);
@@ -181,6 +184,7 @@ public:
 
     void LocateChunk(google::protobuf::RpcController*, const wire::LocateChunkRequest* request,
                     wire::LocateChunkResponse* response, google::protobuf::Closure* done) override {
+        if (fha_ && legacy_) { fha_->locate_chunk_async(*request, *response, {done}); return; }
         complete(done, response, [&] {
             require_legacy();
             if (fha_) fha_->locate_chunk(*request, *response);
@@ -190,6 +194,7 @@ public:
 
     void FinalizeChunk(google::protobuf::RpcController*, const wire::FinalizeChunkRequest* request,
                        wire::FinalizeChunkResponse* response, google::protobuf::Closure* done) override {
+        if (fha_ && legacy_) { fha_->finalize_chunk_async(*request, *response, {done}); return; }
         complete(done, response, [&] {
             require_legacy();
             if (!fha_) throw master::Error(wire::CONFLICT, "FinalizeChunk requires the FHA Blob catalog");
@@ -199,6 +204,7 @@ public:
 
     void GetBlob(google::protobuf::RpcController*, const wire::GetBlobRequest* request,
                  wire::GetBlobResponse* response, google::protobuf::Closure* done) override {
+        if (fha_ && legacy_) { fha_->get_blob_async(*request, *response, {done}); return; }
         complete(done, response, [&] {
             require_legacy();
             if (!fha_) throw master::Error(wire::CONFLICT, "GetBlob requires the FHA Blob catalog");
@@ -208,6 +214,7 @@ public:
 
     void ListBlobChunks(google::protobuf::RpcController*, const wire::ListBlobChunksRequest* request,
                         wire::ListBlobChunksResponse* response, google::protobuf::Closure* done) override {
+        if (fha_ && legacy_) { fha_->list_blob_chunks_async(*request, *response, {done}); return; }
         complete(done, response, [&] {
             require_legacy();
             if (!fha_) throw master::Error(wire::CONFLICT, "ListBlobChunks requires the FHA Blob catalog");

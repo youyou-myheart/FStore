@@ -1,4 +1,5 @@
 #pragma once
+#include "common/async.hpp"
 
 #include "fmaster.pb.h"
 #include "fmeta.pb.h"
@@ -48,6 +49,18 @@ public:
     void get_kv(const wire::KVGetRequest&, wire::KVGetResponse&);
     void scan_kv(const wire::KVScanRequest&, wire::KVScanResponse&);
     void locate_chunk(const data::LocateChunkRequest&, data::LocateChunkResponse&);
+    async::Task<data::CreateBlobResponse> create_blob_async(data::CreateBlobRequest request);
+    async::Task<data::AllocateBlobsResponse> allocate_blobs_async(data::AllocateBlobsRequest request);
+    async::Task<data::AllocateChunksResponse> allocate_chunks_async(data::AllocateChunksRequest request);
+    async::Task<data::GetBlobResponse> get_blob_async(data::GetBlobRequest request);
+    async::Task<data::ListBlobChunksResponse> list_blob_chunks_async(data::ListBlobChunksRequest request);
+    async::Task<data::LocateChunkResponse> locate_chunk_async(data::LocateChunkRequest request);
+    async::Task<data::FinalizeChunkResponse> finalize_chunk_async(data::FinalizeChunkRequest request);
+    async::Task<wire::KVWriteResponse> put_kv_async(wire::KVPutRequest request);
+    async::Task<wire::KVWriteResponse> delete_kv_async(wire::KVDeleteRequest request);
+    async::Task<wire::KVWriteResponse> write_kv_async(wire::KVWriteRequest request);
+    async::Task<wire::KVGetResponse> get_kv_async(wire::KVGetRequest request);
+    async::Task<wire::KVScanResponse> scan_kv_async(wire::KVScanRequest request);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "common/chunk_owner.hpp"
+#include "common/async.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -54,9 +57,13 @@ struct Head {
 class CompletionSignal {
 public:
     std::uint64_t generation() const { return sequence_.load(std::memory_order_acquire); }
-    void notify() { sequence_.fetch_add(1, std::memory_order_release); sequence_.notify_one(); }
+    void notify() { sequence_.fetch_add(1, std::memory_order_release); sequence_.notify_one(); notification_.notify(); }
     void wait(std::uint64_t observed) { sequence_.wait(observed, std::memory_order_acquire); }
+    async::Task<void> wait_async(std::uint64_t observed) {
+        while (generation() == observed) co_await notification_;
+    }
 private:
+    async::Notification notification_;
     std::atomic<std::uint64_t> sequence_{0};
 };
 class PendingWrite {
@@ -91,13 +98,23 @@ public:
         return {value.capacity, value.data.size(), offset, value.sealed, offset < value.data.size() ? value.data.substr(offset, length) : std::string{}};
     }
     virtual void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal = false) = 0;
+    // File/test replicas execute local primitives immediately on their owner.
+    // Network replicas override these with real nonblocking RPC operations.
+    virtual async::Task<void> create_async(std::string id, std::uint64_t capacity) { create(id, capacity); co_return; }
+    virtual async::Task<void> create_journal_async(std::string id, std::uint64_t capacity) { create_journal(id, capacity); co_return; }
+    virtual async::Task<void> create_paxos_async(std::string id, std::uint64_t capacity) { create_paxos(id, capacity); co_return; }
+    virtual async::Task<View> read_async(std::string id) { co_return read(id); }
+    virtual async::Task<Head> head_async(std::string id) { co_return head(id); }
+    virtual async::Task<RangeView> read_range_async(std::string id, std::uint64_t offset, std::uint64_t length) { co_return read_range(id, offset, length); }
+    virtual async::Task<void> write_async(std::string id, std::uint64_t offset, std::string data, bool seal = false) { write(id, offset, data, seal); co_return; }
+    virtual async::Task<void> retire_journal_async(std::string id) { retire_journal(id); co_return; }
     virtual std::unique_ptr<PendingWrite> begin_write(const std::string& id, std::uint64_t offset,
                                                      std::string_view data, bool seal, CompletionSignal&) {
         write(id, offset, data, seal); return {}; // Synchronous implementations already completed.
     }
 };
 
-class FileReplica final : public Replica {
+class FileReplica final : public Replica, public OwnerBound {
 public:
     // In-memory striping only; independent of persisted PG placement.
     static constexpr std::size_t metadata_bucket_count = 64;

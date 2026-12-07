@@ -196,7 +196,9 @@ std::optional<Decision> next(const wire::ListResponse& input, std::uint64_t now)
             Decision d; d.topology = t;
             auto* active = d.topology.mutable_schedule_state()->mutable_active();
             active->set_last_attempt_unix_ms(now); active->set_attempts(active->attempts() + 1);
-            d.campaign_target = op.target(); d.shard_id = op.shard_id(); return d;
+            d.campaign_target = op.target(); d.shard_id = op.shard_id();
+            d.transfer_source = primary; d.transfer_manifest = v.report(primary, shard->id())->manifest_id();
+            return d;
         }
         auto d = finish(t, now, "completed", true);
         if (op.kind() == wire::MOVE_HOST || op.kind() == wire::REMOVE_HOST) remove(shard_in(d.topology, op.shard_id()), op.source());

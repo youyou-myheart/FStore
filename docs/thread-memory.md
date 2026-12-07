@@ -70,7 +70,11 @@ bRPC/Protobuf 的内存由框架管理。FStore 创建的自定义 attachment �
 
 ## 当前代码的已知差距
 
-FHA `MetaChunkService` 的 I/O 队列使用 handler 栈上的借用描述符，不跨线程传递拥有堆内存的闭包。固定 I/O 线程构造临时存储结果和 protobuf 响应，handler 等待后只复制结果；消费确认后由原 I/O 线程销毁临时对象，最终释放确认后 handler 才退出。异常和客户端超时也必须完成该交接。这里的保证覆盖新增的操作临时对象，不覆盖框架内存、共享 FileReplica 缓存与 PG 容器；后者仍有启动扫描、GC 和其他服务直接访问等线程，尚未实现完整 owner 生命周期。
+FHA `MetaChunkService` 使用启动线程预分配的有界描述符；handler 入队后返回，固定 I/O 线程生成框架响应并在原线程销毁应用临时对象。FMeta 数据请求也使用预分配描述符，固定 shard owner 上驱动协程并完成响应。SDK/FHA 的 Task 由发起线程创建、恢复和销毁，网络回调只投递嵌入的完成节点。多副本提前返回时在 owner 上完成取消回收，已去掉原先最后一个回调销毁 Batch 的路径。接口及退出契约见 [异步数据路径](async-data-path.md)。
+
+Blob/KV 的异步行锁表按 64 个桶组织，仅由 shard owner 访问。等待节点内嵌协程帧，解锁只投递下一条 owner continuation；最后一个等待者释放后在 owner 删除对应锁记录。批次 key、去重信息和待提交值在 owner 拷贝持有，失败路径同样通过 RAII 释放锁；管控和退出先排空在途任务。
+
+FServer 的普通 Chunk 与 FHA 元数据已按 Chunk ID 固定到 OS owner，后台复制、回收站物理删除、会话超时清理也回到所属线程，见 [固定 Chunk 线程](chunk-owner.md)。这些保证不覆盖框架内部内存、跨线程共享的客户端路由/连接缓存、共享 FileReplica 缓存与 PG 容器的完整生命周期；启动扫描、跨桶汇总和退出析构仍需进一步改造。
 
 | 代码路径 | 当前行为 |
 |---|---|
@@ -80,8 +84,7 @@ FHA `MetaChunkService` 的 I/O 队列使用 handler 栈上的借用描述符，�
 | `TrafficLimiter::enqueue / finish` | 调用者分配 Request，dispatcher 销毁 Request 和 completion |
 | `Job`、复制 `sends_` | 拥有资源的 `std::function` 跨线程移动和析构 |
 | `Worker` 内部容器 | 主要在 worker 上申请节点，容器的最终销毁不保证在 worker 上 |
-| `ChunkStore` 与 `PGInventory` | 容器和共享版本在不同调用线程增删，最后一个引用释放不保证回到创建线程 |
-| `ReplicatedChunkClient::read_chunk` | Batch 在调用线程创建，提前返回后可能由最后一个 RPC 回调销毁 |
+| `ChunkStore` 与 `PGInventory` | 服务期间单 Chunk 操作已固定 owner；共享 PG 容器、启动扫描与最终销毁尚未完成同线程生命周期改造 |
 
 这些路径需要统一调整执行模型。只修读缓冲区或换成普通对象池不能满足整体约束；无锁队列也不自动保证对象的释放线程。
 

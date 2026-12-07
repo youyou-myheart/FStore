@@ -312,10 +312,10 @@ void corrupt_payload_checkpoint_and_capacity_fail_closed() {
     for (const auto target : {"log", "checkpoint", "manifest", "capacity"}) {
         Cluster c; ShardJournal writer(c.replicas, "corrupt"); writer.prepare(); writer.activate();
         writer.append(1, "first"); writer.checkpoint(1, snapshot({"first"}, 1)); writer.append(2, "second");
-        if (std::string_view(target) == "capacity") ++c.nodes[0]->chunks.at("corrupt-l0").capacity;
+        if (std::string_view(target) == "capacity") ++c.nodes[0]->chunks.at(writer.current_tail().log_id).capacity;
         else {
-            const std::string id = std::string_view(target) == "log" ? "corrupt-l0" :
-                (std::string_view(target) == "checkpoint" ? "corrupt-c0" : "corrupt");
+            const std::string id = std::string_view(target) == "log" ? writer.current_tail().log_id :
+                (std::string_view(target) == "checkpoint" ? "corrupt-c0-s0" : "corrupt");
             // All copies receive the same corrupt byte: prefix agreement alone
             // must not hide a failed per-record checksum.
             for (auto& node : c.nodes) node->chunks.at(id).data.back() ^= 1;

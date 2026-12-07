@@ -4,6 +4,8 @@
 #include <brpc/server.h>
 #include <butil/endpoint.h>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <unistd.h>
 using namespace chunkstore;
 using namespace chunkstore::fha;
@@ -75,6 +77,99 @@ void epoch_and_discovery_quorum() {
     auto changed = current; changed.endpoints[0] = "127.0.0.1:1";
     unit::expect<Corrupt>([&] { cold.update({changed}); });
 }
+
+// Hold a real RPC completion at the exact point where an owner can install
+// configuration while an operation is suspended. No disk timing assumptions.
+struct DelayedRoutePeer {
+    struct Service final : public ::fstore::fha::v1::MetaChunkService {
+        using ReadRequest = ::fstore::fha::v1::ReadRequest;
+        using ReadResponse = ::fstore::fha::v1::ReadResponse;
+        using InventoryRequest = ::fstore::fha::v1::InventoryRequest;
+        using InventoryResponse = ::fstore::fha::v1::InventoryResponse;
+        std::mutex mutex;
+        google::protobuf::Closure* held = nullptr;
+        bool hold_head = false, conflict = false;
+        unsigned hold_inventory = 0, inventories = 0;
+        ::fstore::fha::v1::PGState advertised;
+        std::atomic<std::uint64_t> read_epoch{0}, head_epoch{0};
+        void Read(google::protobuf::RpcController*, const ReadRequest* q, ReadResponse* r, google::protobuf::Closure* done) override {
+            {
+                std::lock_guard lock(mutex);
+                r->mutable_status()->set_code(conflict ? ::fstore::fha::v1::CONFLICT : ::fstore::fha::v1::OK);
+                r->set_capacity(8192); r->set_sealed(true); r->set_logical_length(1);
+                if (q->head_only()) head_epoch = q->pg_epoch();
+                else { read_epoch = q->pg_epoch(); r->set_data("x"); }
+                if (hold_head && q->head_only()) { held = done; return; }
+            }
+            done->Run();
+        }
+        void Inventory(google::protobuf::RpcController*, const InventoryRequest*, InventoryResponse* r, google::protobuf::Closure* done) override {
+            {
+                std::lock_guard lock(mutex);
+                r->mutable_status()->set_code(::fstore::fha::v1::OK); *r->mutable_state() = advertised;
+                if (++inventories == hold_inventory) { held = done; return; }
+            }
+            done->Run();
+        }
+        bool waiting() { std::lock_guard lock(mutex); return held; }
+        void release() {
+            google::protobuf::Closure* done;
+            { std::lock_guard lock(mutex); done = std::exchange(held, nullptr); }
+            if (done) done->Run();
+        }
+    } service;
+    brpc::Server server;
+    std::string endpoint;
+    DelayedRoutePeer() {
+        unit::check(!server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) && !server.Start("127.0.0.1:0", nullptr), "route fixture start");
+        endpoint = butil::endpoint2str(server.listen_address()).c_str();
+    }
+    ~DelayedRoutePeer() { service.release(); server.Stop(0); server.Join(); }
+    void wait() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!service.waiting() && std::chrono::steady_clock::now() < deadline) { async::poll(); std::this_thread::yield(); }
+        unit::check(service.waiting(), "route RPC did not reach gate");
+    }
+};
+void async_route_epoch_is_pinned() {
+    DelayedRoutePeer peer;
+    { std::lock_guard lock(peer.service.mutex); peer.service.hold_head = true; }
+    const std::string id = "archived-async-root";
+    std::array<std::string, 5> seeds{"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4", "127.0.0.1:5"};
+    auto members = seeds; members[4] = peer.endpoint;
+    RoutedStorage storage(seeds, 1000);
+    StorageRoute current{metaspace::pg(id), 19, false, members, {}}; storage.update({current});
+    auto voter = storage.voter(seeds[4]); voter->bind_root(id, seeds);
+    auto call = voter->read_async(id);
+    peer.wait(); current.epoch = 20; storage.update({current}); peer.service.release();
+    unit::check(call.get().data == "x", "archive read failed");
+    unit::check(peer.service.head_epoch == 19 && peer.service.read_epoch == 19,
+                "archive validation and read mixed route epochs across suspension");
+}
+void async_discovery_cannot_replace_newer_config() {
+    std::vector<std::unique_ptr<DelayedRoutePeer>> peers;
+    for (unsigned i = 0; i < 5; ++i) peers.push_back(std::make_unique<DelayedRoutePeer>());
+    std::sort(peers.begin(), peers.end(), [](const auto& a, const auto& b) { return a->endpoint < b->endpoint; });
+    std::array<std::string, 5> members;
+    for (unsigned i = 0; i < 5; ++i) members[i] = peers[i]->endpoint;
+    for (const auto& peer : peers) {
+        std::lock_guard lock(peer->service.mutex);
+        peer->service.conflict = true;
+        peer->service.advertised.set_epoch(19); peer->service.advertised.set_token(19);
+        for (const auto& endpoint : members) peer->service.advertised.add_endpoints(endpoint);
+    }
+    for (const std::uint64_t new_epoch : {19u, 20u}) {
+        // Pause after the initial candidate was read, before its quorum is counted.
+        { std::lock_guard lock(peers[0]->service.mutex); peers[0]->service.hold_inventory = peers[0]->service.inventories + 2; }
+        const std::string id = "async-discovery";
+        RoutedStorage storage(members, 1000);
+        auto position = storage.journal(0); auto call = position->read_async(id);
+        peers[0]->wait(); storage.update({{metaspace::pg(id), new_epoch, false, members, {}}}); peers[0]->service.release();
+        unit::expect<RouteChanged>([&] { call.get(); });
+        unit::check(storage.route(id).epoch == new_epoch && !storage.route(id).recovering,
+                    "late discovery overwrote a newer or already NORMAL configuration");
+    }
+}
 void moved_root_restart() {
     Directory d; std::vector<std::unique_ptr<Peer>> nodes;
     for (unsigned i = 0; i < 6; ++i) nodes.push_back(std::make_unique<Peer>(d.path / std::to_string(i)));
@@ -140,4 +235,4 @@ void moved_root_restart() {
     unit::expect<Conflict>([&] { restarted.voter(seeds[4])->write("seed-root", archived.data.size(), "bad"); });
 }
 }
-int main() { return unit::run({{"persistent metadata PG fencing", fence_restart}, {"epoch pin and route-discovery quorum", epoch_and_discovery_quorum}, {"moved old Root discovers new Root after restart", moved_root_restart}}); }
+int main() { return unit::run({{"persistent metadata PG fencing", fence_restart}, {"epoch pin and route-discovery quorum", epoch_and_discovery_quorum}, {"async route pins epoch across validation", async_route_epoch_is_pinned}, {"late async discovery preserves newer config", async_discovery_cannot_replace_newer_config}, {"moved old Root discovers new Root after restart", moved_root_restart}}); }

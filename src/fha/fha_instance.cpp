@@ -1,4 +1,7 @@
 #include "fha/fha_instance.hpp"
+#include "fha/fha_local_checkpoint.hpp"
+#include <map>
+#include <set>
 
 #include <algorithm>
 #include <array>
@@ -39,7 +42,13 @@ struct Instance::Impl {
     const std::thread::id owner = std::this_thread::get_id();
     std::unique_ptr<ShardJournal> journal;
     RootEntry chosen{};
-    bool leader = false;
+    bool leader = false, mutation_in_flight = false;
+    void check_idle() const { check_owner(); if (mutation_in_flight) throw Conflict("FHA requires serialized mutations"); }
+    struct Mutation {
+        Impl& state;
+        explicit Mutation(Impl& s) : state(s) { s.check_idle(); s.mutation_in_flight = true; }
+        ~Mutation() { state.mutation_in_flight = false; }
+    };
     LeaseClock& clock;
     LeaderLease lease;
     TailCursor tail_cursor;
@@ -48,6 +57,70 @@ struct Instance::Impl {
     void renew(LeaseClock::Time sent) { lease.renew(term(), sent, clock.now()); }
     std::unique_ptr<Fsm> fsm;
     bool fsm_ready = false, fsm_failed = false;
+    LocalCheckpoint local_checkpoint;
+    std::string controls_manifest;
+    std::vector<ControlCommand> pending_controls;
+    std::map<std::string, ControlCommand> known_controls;
+    std::map<std::string, SnapshotDigest> completed_checkpoints;
+    std::set<std::string> executed_controls;
+    std::uint64_t control_count = 0;
+    std::optional<ControlCommand> latest_checkpoint;
+    SnapshotDigest latest_digest;
+
+    SnapshotDigest capture(const ControlCommand& command, const ShardJournal::SnapshotSink& sink = {}) {
+        if (!command.at_lsn || fsm->last_applied() != *command.at_lsn) throw Corrupt("checkpoint did not execute at its exact apply LSN");
+        const auto digest = local_checkpoint.capture(command, [&](const auto& output) { fsm->snapshot_to(output); }, sink);
+        latest_checkpoint = command; latest_digest = digest;
+        return digest;
+    }
+    static bool same_action(const ControlCommand& a, const ControlCommand& b) {
+        return a.type == b.type && a.id == b.id && a.at_lsn == b.at_lsn && a.target == b.target && a.payload == b.payload;
+    }
+    void stage_controls(const Recovery& recovery) {
+        if (!recovery.controls.empty() && controls_manifest != recovery.controls.front().manifest) {
+            std::map<std::string, SnapshotDigest> retained;
+            for (const auto& command : recovery.controls) {
+                if (command.type != ControlType::Checkpoint) continue;
+                const auto known = known_controls.find(command.id);
+                const auto captured = completed_checkpoints.find(command.id);
+                if (known == known_controls.end() || known->second.type != ControlType::Checkpoint || captured == completed_checkpoints.end()) continue;
+                if (!same_action(known->second, command)) throw Corrupt("inherited checkpoint identity changed");
+                retained.emplace(command.id, captured->second);
+            }
+            controls_manifest = recovery.controls.front().manifest; pending_controls.clear(); known_controls.clear();
+            completed_checkpoints = std::move(retained); executed_controls.clear();
+            // A warm follower may already be beyond N. Retain its receipt for
+            // the same inherited checkpoint instead of trying to snapshot N again.
+            for (const auto& [id, digest] : completed_checkpoints) { (void)digest; executed_controls.insert(id); }
+        }
+        for (const auto& command : recovery.controls) {
+            auto [it, inserted] = known_controls.try_emplace(command.id, command);
+            if (!same_action(it->second, command) || it->second.manifest != command.manifest)
+                throw Corrupt("Manifest control identity changed");
+            if (command.digest) {
+                if (const auto saved = completed_checkpoints.find(command.id); saved != completed_checkpoints.end() && saved->second != *command.digest)
+                    throw Corrupt("follower checkpoint differs from published leader digest");
+                it->second.digest = command.digest;
+            }
+            if (inserted) pending_controls.push_back(command);
+        }
+    }
+    void execute_controls(std::uint64_t checkpoint_coverage) {
+        for (auto it = pending_controls.begin(); it != pending_controls.end();) {
+            const auto& command = known_controls.at(it->id);
+            if (command.at_lsn && *command.at_lsn > fsm->last_applied()) { ++it; continue; }
+            if (!executed_controls.contains(command.id)) {
+                if (command.type == ControlType::Checkpoint) {
+                    if (*command.at_lsn == fsm->last_applied()) completed_checkpoints[command.id] = capture(command);
+                    else if (*command.at_lsn > checkpoint_coverage) throw Corrupt("apply crossed an undiscovered control barrier");
+                    // A newer published checkpoint covers an older request; do
+                    // not label newer state with the old request's LSN.
+                }
+                executed_controls.insert(command.id); ++control_count;
+            }
+            it = pending_controls.erase(it);
+        }
+    }
 
     Impl(std::vector<std::shared_ptr<Replica>> peers, std::string id, std::string node, std::uint64_t limit,
          std::unique_ptr<Fsm> machine, LeaseClock* timer)
@@ -73,14 +146,18 @@ struct Instance::Impl {
             return;
         }
         try {
+            stage_controls(recovery);
             if (rebuild || fsm_failed) {
                 fsm->restore(0, {});
                 if (recovery.has_checkpoint) fsm->restore(recovery.checkpoint_lsn, recovery.checkpoint_data);
             } else if (recovery.has_checkpoint && recovery.checkpoint_lsn > applied) {
                 fsm->restore(recovery.checkpoint_lsn, recovery.checkpoint_data);
             }
+            const auto coverage = recovery.has_checkpoint ? recovery.checkpoint_lsn : 0;
+            execute_controls(coverage);
             for (const auto& entry : recovery.entries) {
                 if (entry.lsn > fsm->last_applied()) fsm->apply(entry.lsn, entry.data);
+                execute_controls(coverage);
             }
             if (fsm->last_applied() != recovery.last_lsn) throw Corrupt("FHA replay did not reach committed LSN");
             fsm_ready = true; fsm_failed = false;
@@ -94,13 +171,13 @@ Instance::Instance(std::vector<std::shared_ptr<Replica>> replicas, std::string r
 Instance::~Instance() = default;
 
 void Instance::configure_journals(std::vector<std::shared_ptr<Replica>> replicas) {
-    impl_->check_owner();
+    impl_->check_idle();
     if (impl_->leader || impl_->journal || replicas.size() != 5) throw Conflict("configure journal routing before startup");
     impl_->replicas = std::move(replicas);
 }
 
 void Instance::configure_membership(std::array<std::string, 5> members, ReplicaFactory factory) {
-    auto& state = *impl_; state.check_owner();
+    auto& state = *impl_; state.check_idle();
     if (state.factory || state.leader || !factory) throw Conflict("membership resolver must be configured once before use");
     MembershipChange check{"validate", 1, state.root_id, state.root_id == "validation-root" ? "other-root" : "validation-root", "manifest", members, members, 0};
     check.validate(); state.root->configure_membership(members);
@@ -145,7 +222,7 @@ void Instance::finish_change(const MembershipChange& change, std::unique_ptr<Pax
 }
 
 void Instance::change_member(const MembershipChange& change) {
-    auto& state = *impl_; state.check_owner(); change.validate();
+    auto& state = *impl_; state.check_idle(); change.validate();
     for (const auto& completed : state.transfers) {
         if (completed.change_id == change.change_id) {
             if (completed != change) throw Conflict("change ID was reused with different parameters");
@@ -178,6 +255,7 @@ void Instance::change_member(const MembershipChange& change) {
         next = prepare_destination(change);
         state.demote();
         state.journal->change_member(change);
+        ++state.control_count;
     } else {
         std::optional<RootEntry> current;
         try { current = state.root->observe(); }
@@ -204,13 +282,13 @@ void Instance::rotate_if_needed() {
 }
 
 void Instance::bootstrap() {
-    impl_->check_owner();
+    impl_->check_idle();
     impl_->root->bootstrap();
 }
 
 CampaignResult Instance::campaign() {
     auto& state = *impl_;
-    state.check_owner();
+    state.check_idle();
     state.demote();
     for (unsigned hop = 0; hop < 64; ++hop) {
         // Recheck voters that were unavailable at the previous transfer. This
@@ -264,7 +342,7 @@ CampaignResult Instance::campaign() {
 
 Progress Instance::heartbeat() {
     auto& state = *impl_;
-    state.check_owner();
+    state.check_idle();
     if (!state.leader || !state.journal) throw Conflict("FHA instance has no active primary");
     rotate_if_needed();
     const auto sent = state.clock.now();
@@ -297,16 +375,38 @@ void Instance::validate_read_lease(ReadTerm term) const {
 
 void Instance::step_down() {
     auto& state = *impl_;
-    state.check_owner(); state.require_primary();
+    state.check_idle(); state.require_primary();
     // Fail closed even if quorum confirmation is lost. Never append another
     // value after the uncertain control record in the old generation.
     state.demote();
     state.journal->step_down();
+    ++state.control_count;
+}
+
+void Instance::configure_local_checkpoints(std::filesystem::path directory) {
+    impl_->check_idle(); impl_->local_checkpoint.directory(std::move(directory));
+}
+void Instance::transfer_leader(const std::string& id, const std::string& target, const std::string& manifest) {
+    auto& state = *impl_; state.check_idle(); state.require_fsm();
+    ControlCommand wanted; wanted.type = ControlType::TransferLeader; wanted.id = id; wanted.target = target;
+    (void)encode_control(wanted);
+    if (target == state.node_id || manifest.empty()) throw std::invalid_argument("transfer requires another node and expected Manifest");
+    if (!state.leader || manifest != state.chosen.manifest_id) {
+        const auto prior = ShardJournal::controls(state.replicas, manifest);
+        for (const auto& command : prior) if (command.id == id) {
+            if (command.type != wanted.type || command.target != target) throw Conflict("transfer ID reused with different parameters");
+            return;
+        }
+        throw Conflict("transfer must be issued to the expected generation's leader");
+    }
+    state.demote(); // Any ambiguous terminal write leaves the old writer stopped.
+    state.journal->transfer_leader(id, target);
+    ++state.control_count;
 }
 
 std::optional<Progress> Instance::observe() {
     auto& state = *impl_;
-    state.check_owner();
+    state.check_idle();
     const auto current = state.root->observe();
     if (!current) return std::nullopt;
     if (current->transfer) throw MembershipPending(*current->transfer);
@@ -316,7 +416,7 @@ std::optional<Progress> Instance::observe() {
 
 std::optional<Progress> Instance::catch_up() {
     auto& state = *impl_;
-    state.check_owner(); state.require_fsm();
+    state.check_idle(); state.require_fsm();
     if (state.leader) return observe();
     auto current = state.root->observe();
     for (unsigned hop = 0; current && current->transfer && hop < 64; ++hop) {
@@ -327,7 +427,11 @@ std::optional<Progress> Instance::catch_up() {
     Tail tail;
     Recovery recovery;
     try { recovery = ShardJournal::tail_incremental(state.replicas, current->manifest_id, state.tail_cursor,
-                                                  state.fsm_failed ? 0 : state.fsm->last_applied(), &tail); }
+                                                  state.fsm_failed ? 0 : state.fsm->last_applied(), &tail,
+        [&](const ControlCommand& command) {
+            return (command.type == ControlType::TransferLeader && command.target == state.node_id) ||
+                   (command.type == ControlType::ChangeMember && command.id != state.consumed_change);
+        }); }
     catch (const ActivationPending&) {
         // Recovery can take longer than a failure-detection interval. Quorum
         // progress in the candidate's copying logs is liveness evidence, but
@@ -339,15 +443,28 @@ std::optional<Progress> Instance::catch_up() {
         finish_change(*recovery.transfer);
         return catch_up();
     }
+    for (const auto& command : recovery.controls) {
+        if (command.type == ControlType::TransferLeader && command.target == state.node_id && command.manifest == current->manifest_id) {
+            // Root-selected generation fences stale commands. campaign creates
+            // a new Manifest, so re-reading this intent cannot trigger it twice.
+            const auto verified = state.root->observe();
+            if (!verified || *verified != *current) throw Conflict("leadership transfer generation changed");
+            campaign();
+            const auto tail = state.journal->current_tail();
+            return Progress{state.chosen.slot, state.chosen.manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch};
+        }
+    }
     state.apply_recovery(recovery, false);
     if (current->slot >= state.chosen.slot) state.chosen = *current;
     return Progress{current->slot, current->manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch};
 }
 
-std::uint64_t Instance::propose(std::string_view command) {
+std::uint64_t Instance::propose(std::string_view command) { return propose_async(std::string(command)).get(); }
+async::Task<std::uint64_t> Instance::propose_async(std::string command) {
     auto& state = *impl_;
-    state.check_owner(); state.require_fsm(); state.require_primary();
+    state.check_idle(); state.require_fsm(); state.require_primary();
     rotate_if_needed();
+    Impl::Mutation active(state);
     if (!state.fsm_ready || state.fsm_failed) throw Conflict("FHA state machine requires recovery");
     state.fsm->validate(command);
     if (command.size() > state.capacity - 21) throw std::invalid_argument("FSM command exceeds configured LogChunk capacity");
@@ -355,31 +472,40 @@ std::uint64_t Instance::propose(std::string_view command) {
     if (last == std::numeric_limits<std::uint64_t>::max()) throw Conflict("FHA log sequence exhausted");
     if (last != state.fsm->last_applied()) throw Corrupt("FHA leader has unapplied log entries");
     const auto sent = state.clock.now();
-    try { state.journal->append(last + 1, command); }
+    try { co_await state.journal->append_async(last + 1, command); }
     catch (...) { state.demote(); throw; }
     try { state.fsm->apply(last + 1, command); }
     catch (...) { state.demote(); state.fsm_failed = true; throw; }
     state.renew(sent);
-    return last + 1;
+    co_return last + 1;
 }
 
-std::optional<std::string> Instance::get(std::string_view key) const {
+std::optional<std::string> Instance::get(std::string_view key) const { return get_async(std::string(key)).get(); }
+async::Task<std::optional<std::string>> Instance::get_async(std::string key) const {
     const auto& state = *impl_;
     state.check_owner(); state.require_fsm();
     if (!state.fsm_ready || state.fsm_failed) throw Unavailable("FHA state machine has not completed recovery");
     const auto* kv = dynamic_cast<const KvFsm*>(state.fsm.get());
     if (!kv) throw Conflict("FHA state machine is not a KV state machine");
-    return kv->get(key);
+    co_return kv->get(key);
 }
 
 std::vector<SetEntry> Instance::scan(std::string_view prefix, std::optional<std::string_view> start_after,
                                    std::size_t limit, std::size_t max_bytes, bool* has_more) const {
+    auto result = scan_async(std::string(prefix), start_after ? std::optional<std::string>(*start_after) : std::nullopt, limit, max_bytes).get();
+    if (has_more) *has_more = result.has_more;
+    return std::move(result.entries);
+}
+async::Task<Instance::ScanResult> Instance::scan_async(std::string prefix, std::optional<std::string> start_after,
+                                                   std::size_t limit, std::size_t max_bytes) const {
     const auto& state = *impl_;
     state.check_owner(); state.require_fsm();
     if (!state.fsm_ready || state.fsm_failed) throw Unavailable("FHA state machine has not completed recovery");
     const auto* kv = dynamic_cast<const KvFsm*>(state.fsm.get());
     if (!kv) throw Conflict("FHA state machine is not a KV state machine");
-    return kv->scan(prefix, start_after, limit, max_bytes, has_more);
+    bool more = false;
+    auto result = kv->scan(prefix, start_after ? std::optional<std::string_view>(*start_after) : std::nullopt, limit, max_bytes, &more);
+    co_return ScanResult{std::move(result), more};
 }
 
 bool Instance::checkpoint_due() const {
@@ -387,13 +513,13 @@ bool Instance::checkpoint_due() const {
     return state.journal->checkpoint_due();
 }
 unsigned Instance::collect_garbage(unsigned budget) {
-    auto& state = *impl_; state.check_owner(); state.require_primary();
+    auto& state = *impl_; state.check_idle(); state.require_primary();
     return state.journal->collect_garbage(budget);
 }
 
 void Instance::snapshot() {
     auto& state = *impl_;
-    state.check_owner(); state.require_fsm(); state.require_primary();
+    state.check_idle(); state.require_fsm(); state.require_primary();
     rotate_if_needed();
     if (!state.fsm_ready || state.fsm_failed || state.fsm->last_applied() != state.journal->last_lsn()) {
         throw Conflict("FHA state machine is not caught up for checkpoint");
@@ -403,29 +529,41 @@ void Instance::snapshot() {
         const auto sent = state.clock.now(); state.journal->heartbeat(); state.renew(sent);
     };
     try {
+        ControlCommand command;
         state.journal->checkpoint_stream(state.fsm->last_applied(),
-            [&](const ShardJournal::SnapshotSink& sink) { state.fsm->snapshot_to(sink); }, maintenance);
+            [&](const ShardJournal::SnapshotSink& sink) {
+                const auto digest = state.capture(command, sink);
+                state.completed_checkpoints[command.id] = digest;
+                if (state.executed_controls.insert(command.id).second) ++state.control_count;
+                std::erase_if(state.pending_controls, [&](const auto& pending) { return pending.id == command.id; });
+            }, maintenance,
+            [&](const ControlCommand& started) {
+                command = started;
+                Recovery control; control.controls.push_back(started); state.stage_controls(control);
+            });
         maintenance();
     } catch (...) { state.demote(); throw; }
 }
 
-std::uint64_t Instance::append(std::string_view data) {
+std::uint64_t Instance::append(std::string_view data) { return append_async(std::string(data)).get(); }
+async::Task<std::uint64_t> Instance::append_async(std::string data) {
     auto& state = *impl_;
-    state.check_owner();
+    state.check_idle();
     if (state.fsm) throw Conflict("opaque append is disabled with an FSM; use propose");
     if (!state.leader || !state.journal) throw Conflict("FHA instance has no active primary");
     rotate_if_needed();
+    Impl::Mutation active(state);
     const auto last = state.journal->last_lsn();
     if (last == std::numeric_limits<std::uint64_t>::max()) throw Conflict("FHA log sequence exhausted");
     const auto sent = state.clock.now();
-    try { state.journal->append(last + 1, data); state.renew(sent); }
+    try { co_await state.journal->append_async(last + 1, std::move(data)); state.renew(sent); }
     catch (...) { state.demote(); throw; }
-    return last + 1;
+    co_return last + 1;
 }
 
 void Instance::checkpoint(std::string_view data) {
     auto& state = *impl_;
-    state.check_owner();
+    state.check_idle();
     if (state.fsm) throw Conflict("opaque checkpoint is disabled with an FSM; use snapshot");
     if (!state.leader || !state.journal) throw Conflict("FHA instance has no active primary");
     rotate_if_needed();
@@ -442,7 +580,18 @@ InstanceStatus Instance::status() const {
     impl_->check_owner();
     const auto applied = impl_->fsm ? impl_->fsm->last_applied() : 0;
     const auto last = impl_->fsm && !impl_->leader ? applied : (impl_->journal ? impl_->journal->last_lsn() : 0);
-    return {impl_->leader, impl_->chosen.slot, last, impl_->chosen.manifest_id, applied, bool(impl_->fsm), impl_->root_id, impl_->epoch, impl_->members};
+    InstanceStatus status;
+    status.leader = impl_->leader; status.slot = impl_->chosen.slot; status.last_lsn = last;
+    status.manifest_id = impl_->chosen.manifest_id; status.last_applied = applied; status.fsm_enabled = bool(impl_->fsm);
+    status.root_id = impl_->root_id; status.config_epoch = impl_->epoch; status.members = impl_->members;
+    status.control_commands_executed = impl_->control_count;
+    if (impl_->latest_checkpoint) {
+        status.local_checkpoint_id = impl_->latest_checkpoint->id;
+        status.local_checkpoint_lsn = *impl_->latest_checkpoint->at_lsn;
+        status.local_checkpoint_bytes = impl_->latest_digest.bytes;
+        status.local_checkpoint_crc = impl_->latest_digest.crc;
+    }
+    return status;
 }
 
 } // namespace chunkstore::fha

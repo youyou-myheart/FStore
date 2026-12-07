@@ -115,24 +115,34 @@ std::string lane_id(unsigned lane, unsigned workers) {
 }
 
 void disk_saturation_leaves_dispatch_and_timeouts_live() {
-    constexpr unsigned workers = 12;
+    constexpr unsigned workers = 12, owners = 16;
     check(bthread_getconcurrency() < static_cast<int>(workers), "fixture must exceed all network workers");
-    Node slow({workers, 16, 32 * 1024 * 1024}), fast;
+    Node slow({owners, 16, 32 * 1024 * 1024}), fast;
     fha::RpcReplica peer(slow.endpoint), healthy(fast.endpoint, 500);
     healthy.create_journal("healthy", 8192);
     std::array<std::string, workers> ids;
     std::array<WriteCall, workers> writes;
-    for (unsigned i = 0; i < workers; ++i) { ids[i] = lane_id(i, workers); peer.create_journal(ids[i], 8192); }
+    for (unsigned i = 0; i < workers; ++i) { ids[i] = lane_id(i, owners); peer.create_journal(ids[i], 8192); }
+    std::string local_read;
+    for (unsigned i = 0; ; ++i) {
+        local_read = "independent-read-" + std::to_string(i);
+        if (fha::FileReplica::metadata_bucket(local_read) % owners == workers) break;
+    }
+    peer.create_journal(local_read, 8192);
     GateScope hold;
     for (unsigned i = 0; i < workers; ++i) writes[i].start(slow, ids[i], 0, "FJM1-durable", 50);
     gate.wait(workers);
     // All disk workers remain stopped: success here requires the same-process
     // dispatcher and client completion workers to run independently of fsync.
     check(healthy.head("healthy").length == 0, "unrelated server could not respond during disk saturation");
+    check(peer.head(local_read).length == 0, "unrelated chunk owner stalled behind busy owners");
     for (auto& write : writes) {
         write.wait(); check(write.controller.ErrorCode() == brpc::ERPCTIMEDOUT, "write was ACKed before fsync or missed its timeout");
     }
-    check(slow.service.io_stats().pending_requests == workers, "timed-out RPC destroyed a live storage request");
+    fha::RpcReplica deadline(slow.endpoint, 50);
+    unit::expect<fha::Unavailable>([&] { deadline.head_async(ids.front()).get(); });
+    check(slow.service.io_stats().pending_requests == workers + 1,
+          "same-Chunk read escaped its blocked owner or timeout destroyed a live request");
     gate.release(); pending(slow, 0);
     for (const auto& id : ids) {
         check(peer.read(id).data == "FJM1-durable", "late completion lost its durable data");
@@ -197,10 +207,65 @@ void shutdown_drains_accepted_requests() {
     check(reopened.read("blocked-stop").data == "FJM1atail", "shutdown dropped an accepted queued append");
 }
 
+void coroutine_timeout_keeps_server_request_alive() {
+    Node slow({1, 8, 32 * 1024 * 1024}), fast;
+    fha::RpcReplica peer(slow.endpoint), deadline(slow.endpoint, 50), healthy(fast.endpoint);
+    peer.create_journal_async("blocked-coroutine", 8192).get();
+    healthy.create_journal_async("healthy-coroutine", 8192).get();
+    GateScope hold;
+    auto write = deadline.write_async("blocked-coroutine", 0, std::string("FJM1-temporary"), false);
+    check(!write.ready(), "async RPC waited before returning");
+    gate.wait(1);
+    auto head = healthy.head_async("healthy-coroutine");
+    check(head.get().length == 0, "unrelated completion stalled behind suspended write");
+    unit::expect<fha::Unavailable>([&] { write.get(); });
+    check(slow.service.io_stats().pending_requests == 1, "client timeout released server request");
+    gate.release(); pending(slow, 0);
+    check(peer.read_async("blocked-coroutine").get().data == "FJM1-temporary", "late async write lost input lifetime");
+    check(peer.read_range_async("blocked-coroutine", 5, 9).get().data == "temporary", "async range read differs");
+    peer.retire_journal_async("blocked-coroutine").get();
+    unit::expect<fha::NotFound>([&] { peer.head_async("blocked-coroutine").get(); });
+}
+
+void concurrent_producers_reuse_all_descriptor_words() {
+    // Cross three full bitmap words and a partially populated fourth word.
+    constexpr unsigned count = 197;
+    Node node({1, count, 4 * 1024 * 1024, 0, 0});
+    fha::RpcReplica peer(node.endpoint);
+    std::array<std::string, count> ids;
+    for (unsigned i = 0; i < count; ++i) {
+        ids[i] = "blocked-slots-" + std::to_string(i);
+        peer.create_journal(ids[i], 8192);
+    }
+    for (unsigned round = 0; round < 3; ++round) {
+        std::array<WriteCall, count> writes;
+        WriteCall overloaded;
+        GateScope hold;
+        writes[0].start(node, ids[0], round * 12, "FJM1-durable");
+        gate.wait(1);
+        std::vector<std::jthread> producers;
+        for (unsigned n = 0; n < 4; ++n) producers.emplace_back([&, n] {
+            for (unsigned i = n + 1; i < count; i += 4)
+                writes[i].start(node, ids[i], round * 12, "FJM1-durable");
+        });
+        producers.clear();
+        pending(node, count);
+        overloaded.start(node, ids[0], (round + 1) * 12, "must-not-write");
+        overloaded.status(wire::UNAVAILABLE);
+        gate.release();
+        for (auto& write : writes) write.status(wire::OK);
+        pending(node, 0);
+        check(node.service.io_stats().pending_bytes == 0, "reused pool leaked byte credits");
+        for (const auto& id : ids)
+            check(peer.head(id).length == (round + 1) * 12, "descriptor reuse mixed up requests");
+    }
+}
+
 void invalid_executor_configuration() {
     Directory directory;
     for (const auto options : {fha::MetaIoOptions{0, 1, 1}, fha::MetaIoOptions{65, 1, 1},
-                               fha::MetaIoOptions{1, 0, 1}, fha::MetaIoOptions{1, 1, 0}})
+                               fha::MetaIoOptions{1, 0, 1}, fha::MetaIoOptions{1, 1, 0},
+                               fha::MetaIoOptions{1, 1, 1, 65}, fha::MetaIoOptions{1, 1, 1, 0, 1001}})
         unit::expect<std::invalid_argument>([&] { fha::MetaService service(directory.path, {}, options); });
 }
 } // namespace
@@ -224,6 +289,8 @@ int main() {
         {"bounded FIFO preserves CAS and reclaims credits", bounded_fifo_preserves_cas_and_reclaims_credits},
         {"byte limit counts executing and queued requests", byte_limit_counts_executing_and_queued_requests},
         {"shutdown drains accepted requests", shutdown_drains_accepted_requests},
+        {"coroutine timeout preserves live server request", coroutine_timeout_keeps_server_request_alive},
+        {"concurrent producers reuse all descriptor bitmap words", concurrent_producers_reuse_all_descriptor_words},
         {"invalid executor configuration", invalid_executor_configuration},
     });
 }

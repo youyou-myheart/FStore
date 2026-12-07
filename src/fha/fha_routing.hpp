@@ -14,7 +14,9 @@ struct StorageRoute {
     std::map<std::string, std::string> moved;
 };
 // All allocation, channel caching, operations and destruction run on the FHA
-// owner. A route update is applied only between owner operations.
+// owner. Configuration is installed between FHA operations. Individual
+// suspended RPCs pin their endpoint/epoch; late discovery cannot
+// overwrite a newer route or turn an already NORMAL route into recovery.
 class RoutedStorage {
 public:
     RoutedStorage(std::array<std::string, 5> seeds, int timeout);
@@ -28,6 +30,7 @@ private:
     class Position;
     friend class Position;
     void refresh(const std::string& id);
+    async::Task<void> refresh_async(std::string id);
     std::shared_ptr<RpcReplica> transport(const std::string&, std::uint64_t);
     std::array<StorageRoute, metaspace::pg_count> routes_;
     std::map<std::pair<std::string, std::uint64_t>, std::shared_ptr<RpcReplica>> channels_;

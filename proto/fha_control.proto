@@ -30,6 +30,7 @@ message Config {
   uint32 routing_version = 13;
   optional uint32 checkpoint_interval_ms = 14; // Default 60000; 0 disables automatic snapshots.
   optional uint64 dedup_retention_ms = 15; // Default 24 hours; 0 preserves request IDs indefinitely.
+  optional string local_checkpoint_directory = 16; // Per-node verification snapshots, not shared authority.
   optional uint32 configuration_shard_id = 12; // Default smallest shard ID; identical on all peers.
 }
 
@@ -65,6 +66,17 @@ message ShardStatus {
   uint64 config_epoch = 25;
   repeated string members = 26;
   uint64 observed_config_epoch = 27;
+  uint64 local_checkpoint_lsn = 28;
+  uint64 local_checkpoint_bytes = 29;
+  uint32 local_checkpoint_crc = 30;
+  string local_checkpoint_id = 31;
+  uint64 control_commands_executed = 32;
+}
+message TransferLeaderRequest {
+  uint32 shard_id = 1;
+  string command_id = 2;
+  string target_node_id = 3;
+  string expected_manifest_id = 4;
 }
 // Immutable request; retain the exact request for ambiguous retries. Root IDs
 // are allocated by the caller, never invented by FHA. Bit i excludes old_members[i].
@@ -122,6 +134,9 @@ service FhaService {
   // elect this node again after its normal failure-detection timeout.
   rpc ChangeMember(ChangeMemberRequest) returns (StatusResponse);
   rpc StepDown(ShardRequest) returns (StatusResponse);
+  // Publish an immediate Manifest intent on the current leader. The named
+  // follower discovers it while tailing and runs the normal fenced campaign.
+  rpc TransferLeader(TransferLeaderRequest) returns (StatusResponse);
   rpc Status(ShardRequest) returns (StatusResponse);
   rpc Propose(ProposeRequest) returns (DataResponse);
   // Reads the local FSM, including on followers. May be stale; no read lease.

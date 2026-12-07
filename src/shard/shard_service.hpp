@@ -1,4 +1,5 @@
 #pragma once
+#include "common/rpc/completion.hpp"
 
 #include "fha_control.pb.h"
 #include "fmaster.pb.h"
@@ -44,6 +45,8 @@ public:
                       ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
     void StepDown(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
                   ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
+    void TransferLeader(google::protobuf::RpcController*, const ::fstore::fha::control::v1::TransferLeaderRequest*,
+                        ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
     void Status(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
                 ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
     void Propose(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ProposeRequest*,
@@ -73,6 +76,22 @@ public:
     void list_blob_chunks(const ::fstore::master::v1::ListBlobChunksRequest&, ::fstore::master::v1::ListBlobChunksResponse&);
     void finalize_chunk(const ::fstore::master::v1::FinalizeChunkRequest&, ::fstore::master::v1::FinalizeChunkResponse&);
     void locate_chunk(const ::fstore::master::v1::LocateChunkRequest&, ::fstore::master::v1::LocateChunkResponse&);
+    // Borrow request/response until completion; server framework owns these messages.
+    void create_blob_async(const ::fstore::master::v1::CreateBlobRequest&, ::fstore::master::v1::CreateBlobResponse&, rpc::Completion);
+    void allocate_blobs_async(const ::fstore::master::v1::AllocateBlobsRequest&, ::fstore::master::v1::AllocateBlobsResponse&, rpc::Completion);
+    void allocate_chunks_async(const ::fstore::master::v1::AllocateChunksRequest&, ::fstore::master::v1::AllocateChunksResponse&, rpc::Completion);
+    void get_blob_async(const ::fstore::master::v1::GetBlobRequest&, ::fstore::master::v1::GetBlobResponse&, rpc::Completion);
+    void list_blob_chunks_async(const ::fstore::master::v1::ListBlobChunksRequest&, ::fstore::master::v1::ListBlobChunksResponse&, rpc::Completion);
+    void locate_chunk_async(const ::fstore::master::v1::LocateChunkRequest&, ::fstore::master::v1::LocateChunkResponse&, rpc::Completion);
+    void finalize_chunk_async(const ::fstore::master::v1::FinalizeChunkRequest&, ::fstore::master::v1::FinalizeChunkResponse&, rpc::Completion);
+    void put_kv_async(const ::fstore::meta::v1::KVPutRequest&, ::fstore::meta::v1::KVWriteResponse&, rpc::Completion);
+    void delete_kv_async(const ::fstore::meta::v1::KVDeleteRequest&, ::fstore::meta::v1::KVWriteResponse&, rpc::Completion);
+    void write_kv_async(const ::fstore::meta::v1::KVWriteRequest&, ::fstore::meta::v1::KVWriteResponse&, rpc::Completion);
+    void get_kv_async(const ::fstore::meta::v1::KVGetRequest&, ::fstore::meta::v1::KVGetResponse&, rpc::Completion);
+    void scan_kv_async(const ::fstore::meta::v1::KVScanRequest&, ::fstore::meta::v1::KVScanResponse&, rpc::Completion);
+    void ProposeAsync(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ProposeRequest*, ::fstore::fha::control::v1::DataResponse*, rpc::Completion);
+    void LocalGetAsync(google::protobuf::RpcController*, const ::fstore::fha::control::v1::LocalGetRequest*, ::fstore::fha::control::v1::LocalGetResponse*, rpc::Completion);
+    void AppendAsync(google::protobuf::RpcController*, const ::fstore::fha::control::v1::DataRequest*, ::fstore::fha::control::v1::DataResponse*, rpc::Completion);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

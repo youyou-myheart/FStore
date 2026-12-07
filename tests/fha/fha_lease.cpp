@@ -15,6 +15,8 @@ void leader_read_deadline_and_term() {
     unit::expect<Conflict>([&] { lease.check(10s); });
     check(lease.renew(first, 10s, 10s + 100ms), "successful append did not grant lease");
     check(lease.check(10s + 499ms) == first, "lease lost its term");
+    check(lease.recently_renewed(10s + 199ms, 100ms), "heartbeat coalescing used send time instead of successful ACK time");
+    check(!lease.recently_renewed(10s + 200ms, 100ms), "idle heartbeat missed its confirmation deadline");
     unit::expect<Conflict>([&] { lease.check(10s + 500ms); });
     check(!lease.renew(first, 11s, 11s + 500ms), "delayed ACK granted a fresh lease");
     lease.begin(next);

@@ -61,8 +61,23 @@ struct Shard::Impl {
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
     std::string layout;
     DedupOptions dedup;
+    async::RowLocks rows;
     unsigned backfill_prefix = 0;
     std::string backfill_cursor;
+
+    async::Task<async::RowLocks::Guard> lock_blob(std::uint64_t seq, const std::string& request) {
+        token_valid(request);
+        std::vector<std::string> keys{blob_key(seq)};
+        if (!request.empty()) keys.push_back("fmaster/request/" + request);
+        return rows.lock(std::move(keys));
+    }
+    async::Task<async::RowLocks::Guard> lock_create(const std::string& request, const std::string& name = {}) {
+        token_valid(request);
+        std::vector<std::string> keys{std::string(sequence_key)};
+        if (!request.empty()) keys.push_back("fmaster/request/" + request);
+        if (routing_version == 2) keys.push_back(name_key(name));
+        return rows.lock(std::move(keys));
+    }
 
     Impl(kv::DB& database, const master::Store& t, std::uint32_t shard_id, std::uint32_t count,
          std::vector<std::pair<std::uint32_t, std::uint32_t>> owned, std::string identity,
@@ -187,9 +202,9 @@ struct Shard::Impl {
                 *chunk.mutable_closed() = decode<data::ChunkExtent>(*extent);
         }
     }
-    void commit(kv::WriteBatch& entries) {
+    async::Task<void> commit_async(kv::WriteBatch& entries) {
         if (!read(layout_key)) entries.Put(layout_key, layout);
-        db.Write(entries);
+        co_await db.WriteAsync(entries);
     }
     std::vector<std::uint64_t> sequences(std::uint32_t count) const {
         const auto saved = read(sequence_key);
@@ -297,6 +312,7 @@ Shard::~Shard() = default;
 unsigned Shard::collect_expired_requests(unsigned limit) {
     if (!limit || limit > 512) throw std::invalid_argument("invalid dedup collection batch");
     auto& s = *impl_; s.primary();
+    if (s.rows.active_keys()) throw kv::Conflict("dedup collection requires drained business writes");
     constexpr std::string_view prefix = "fmaster/dedup-gc/";
     const auto records = s.db.Scan(prefix, std::nullopt, limit, {kv::ReadConsistency::Local, 64 * 1024});
     kv::WriteBatch batch; unsigned count = 0; const auto now = s.dedup_now();
@@ -320,15 +336,21 @@ unsigned Shard::collect_expired_requests(unsigned limit) {
 }
 
 void Shard::create_blob(const data::CreateBlobRequest& request, data::CreateBlobResponse& response) {
+    auto result = create_blob_async(request).get(); response.Swap(&result);
+}
+async::Task<data::CreateBlobResponse> Shard::create_blob_async(data::CreateBlobRequest request) {
+    data::CreateBlobResponse response;
     auto& s = *impl_; s.primary();
     if (request.has_shard_id() && request.shard_id() != s.id) throw Error(data::CONFLICT, "incorrect target Blob shard");
     if (s.routing_version == 2) { validate_blob_name(request.blob_name()); s.owns_key(s.scope(request.space(), request.pool()), request.blob_name()); }
     else if (!request.blob_name().empty() || !request.pool().empty()) throw Error(data::INVALID_ARGUMENT, "named Blob requires a named Space");
     const auto count = request.has_preallocate_chunks() ? request.preallocate_chunks() : 1;
     if (!count || count > 1024) throw Error(data::INVALID_ARGUMENT, "preallocate_chunks must be in 1..1024");
+    auto rows = co_await s.lock_create(request.request_id(), request.blob_name());
+    s.primary(); // Revalidate after waiting, before reading mutable FSM rows.
     data::CreateBlobResponse result;
     if (s.replay(request, "create", result)) {
-        s.refresh_routes(result, result.blob()); response.Swap(&result); return;
+        s.refresh_routes(result, result.blob()); response.Swap(&result); co_return response;
     }
     if (s.routing_version == 2 && s.read(s.name_key(request.blob_name()))) throw Error(data::CONFLICT, "blob_name already exists in this Space");
     const auto seq = s.sequences(1).front();
@@ -346,18 +368,25 @@ void Shard::create_blob(const data::CreateBlobRequest& request, data::CreateBlob
     s.record_chunks(*info, result, info->start_cursor(), entries);
     auto stored = result; strip_routes(stored);
     s.remember(request, "create", stored, entries);
-    s.commit(entries);
+    co_await s.commit_async(entries);
     response.Swap(&result);
+    co_return response;
 }
 
 void Shard::allocate_blobs(const data::AllocateBlobsRequest& request, data::AllocateBlobsResponse& response) {
+    auto result = allocate_blobs_async(request).get(); response.Swap(&result);
+}
+async::Task<data::AllocateBlobsResponse> Shard::allocate_blobs_async(data::AllocateBlobsRequest request) {
+    data::AllocateBlobsResponse response;
     auto& s = *impl_; s.primary();
     if (s.routing_version == 2) throw Error(data::INVALID_ARGUMENT, "named Spaces require CreateBlob with blob_name");
     if (request.has_shard_id() && request.shard_id() != s.id) throw Error(data::CONFLICT, "incorrect target Blob shard");
     const auto count = request.count() ? request.count() : 1;
     if (count > 1024) throw Error(data::INVALID_ARGUMENT, "Blob count must be in 1..1024");
+    auto rows = co_await s.lock_create(request.request_id());
+    s.primary();
     data::AllocateBlobsResponse result;
-    if (s.replay(request, "blobs", result)) { response.Swap(&result); return; }
+    if (s.replay(request, "blobs", result)) { response.Swap(&result); co_return response; }
     const auto ids = s.sequences(count);
     kv::WriteBatch entries; entries.Put(sequence_key, hex(ids.back()));
     result.mutable_status();
@@ -368,17 +397,24 @@ void Shard::allocate_blobs(const data::AllocateBlobsRequest& request, data::Allo
         s.pin_space(planned.blob(), entries);
         entries.Put(blob_key(seq), planned.blob().SerializeAsString());
     }
-    s.remember(request, "blobs", result, entries); s.commit(entries); response.Swap(&result);
+    s.remember(request, "blobs", result, entries); co_await s.commit_async(entries); response.Swap(&result);
+    co_return response;
 }
 
 void Shard::allocate_chunks(const data::AllocateChunksRequest& request, data::AllocateChunksResponse& response) {
+    auto result = allocate_chunks_async(request).get(); response.Swap(&result);
+}
+async::Task<data::AllocateChunksResponse> Shard::allocate_chunks_async(data::AllocateChunksRequest request) {
+    data::AllocateChunksResponse response;
     auto& s = *impl_; s.primary();
+    auto rows = co_await s.lock_blob(request.seq_id(), request.request_id());
+    s.primary();
     auto info = s.blob(request.seq_id(), request.name(), request.pool());
     const auto count = request.count() ? request.count() : 1;
     if (count > 1024) throw Error(data::INVALID_ARGUMENT, "chunk count must be in 1..1024");
     data::AllocateChunksResponse result;
     if (s.replay(request, "chunks", result)) {
-        s.refresh_routes(result, info); response.Swap(&result); return;
+        s.refresh_routes(result, info); response.Swap(&result); co_return response;
     }
     if (request.has_start_cursor()) {
         if (const auto prior = s.read(batch_key(info.seq_id(), request.start_cursor()))) {
@@ -388,8 +424,8 @@ void Shard::allocate_chunks(const data::AllocateChunksRequest& request, data::Al
             kv::WriteBatch entries;
             s.remember(request, "chunks", result, entries);
             s.refresh_routes(result, info);
-            if (!entries.Empty()) s.commit(entries);
-            response.Swap(&result); return;
+            if (!entries.Empty()) co_await s.commit_async(entries);
+            response.Swap(&result); co_return response;
         }
     }
     if (!info.has_next_cursor()) throw Error(data::CONFLICT, "Blob Chunk index space exhausted");
@@ -405,10 +441,15 @@ void Shard::allocate_chunks(const data::AllocateChunksRequest& request, data::Al
     kv::WriteBatch entries; entries.Put(blob_key(info.seq_id()), info.SerializeAsString());
     s.record_chunks(info, result, start, entries);
     auto stored = result; strip_routes(stored);
-    s.remember(request, "chunks", stored, entries); s.commit(entries); response.Swap(&result);
+    s.remember(request, "chunks", stored, entries); co_await s.commit_async(entries); response.Swap(&result);
+    co_return response;
 }
 
 void Shard::get_blob(const data::GetBlobRequest& request, data::GetBlobResponse& response) {
+    auto result = get_blob_async(request).get(); response.Swap(&result);
+}
+async::Task<data::GetBlobResponse> Shard::get_blob_async(data::GetBlobRequest request) {
+    data::GetBlobResponse response;
     auto& s = *impl_; s.read_lease(request.allow_stale());
     data::GetBlobResponse result; result.mutable_status();
     auto sequence = request.seq_id();
@@ -423,9 +464,14 @@ void Shard::get_blob(const data::GetBlobRequest& request, data::GetBlobResponse&
     *result.mutable_blob() = s.blob(sequence, request.space(), request.pool());
     const auto status = s.db.GetState(); result.set_applied_lsn(status.last_applied); result.set_leader(status.leader);
     response.Swap(&result);
+    co_return response;
 }
 
 void Shard::list_blob_chunks(const data::ListBlobChunksRequest& request, data::ListBlobChunksResponse& response) {
+    auto result = list_blob_chunks_async(request).get(); response.Swap(&result);
+}
+async::Task<data::ListBlobChunksResponse> Shard::list_blob_chunks_async(data::ListBlobChunksRequest request) {
+    data::ListBlobChunksResponse response;
     auto& s = *impl_;
     const auto limit = request.limit() ? request.limit() : 100;
     if (limit > 1024) throw Error(data::INVALID_ARGUMENT, "Chunk page limit must be at most 1024");
@@ -449,9 +495,14 @@ void Shard::list_blob_chunks(const data::ListBlobChunksRequest& request, data::L
     if (entries.size() > limit) result.set_next_after_cursor(cursor_of(entries[count - 1].value));
     const auto status = s.db.GetState(); result.set_applied_lsn(status.last_applied); result.set_leader(status.leader);
     response.Swap(&result);
+    co_return response;
 }
 
 void Shard::locate_chunk(const data::LocateChunkRequest& request, data::LocateChunkResponse& response) {
+    auto result = locate_chunk_async(request).get(); response.Swap(&result);
+}
+async::Task<data::LocateChunkResponse> Shard::locate_chunk_async(data::LocateChunkRequest request) {
+    data::LocateChunkResponse response;
     auto& s = *impl_;
     const auto chunk = ChunkId::parse(request.chunk_id());
     s.read_lease();
@@ -466,11 +517,18 @@ void Shard::locate_chunk(const data::LocateChunkRequest& request, data::LocateCh
     if (const auto extent = s.read(extent_key(request.chunk_id())))
         *result.mutable_chunk()->mutable_closed() = decode<data::ChunkExtent>(*extent);
     response.Swap(&result);
+    co_return response;
 }
 
 void Shard::finalize_chunk(const data::FinalizeChunkRequest& request, data::FinalizeChunkResponse& response) {
+    auto result = finalize_chunk_async(request).get(); response.Swap(&result);
+}
+async::Task<data::FinalizeChunkResponse> Shard::finalize_chunk_async(data::FinalizeChunkRequest request) {
+    data::FinalizeChunkResponse response;
     auto& s = *impl_; s.primary();
     const auto id = ChunkId::parse(request.chunk_id());
+    auto rows = co_await s.lock_blob(id.seq_id, {});
+    s.primary();
     auto info = s.blob(id.seq_id, request.space(), request.pool());
     const auto allocated = s.read(chunk_prefix(id.seq_id) + hex(hash_chunk_index(id.index)));
     if (id.space_id != info.space_id() || !allocated || *allocated != request.chunk_id())
@@ -485,25 +543,40 @@ void Shard::finalize_chunk(const data::FinalizeChunkRequest& request, data::Fina
         if (saved.chunk_id() != request.chunk_id()) throw kv::Corrupt("invalid Chunk extent identity");
         if (saved.length() != request.length()) throw Error(data::CONFLICT, "finalized Chunk length cannot change");
         if (!saved.freeze_pending() || request.freeze_pending()) {
-            s.read_lease(); *extent = saved; response.Swap(&result); return;
+            s.read_lease(); *extent = saved; response.Swap(&result); co_return response;
         }
     }
     if (info.revision() == UINT64_MAX) throw Error(data::CONFLICT, "Blob metadata revision exhausted");
     info.set_revision(info.revision() + 1);
     kv::WriteBatch entries; entries.Put(key, extent->SerializeAsString()); entries.Put(blob_key(id.seq_id), info.SerializeAsString());
-    s.commit(entries); response.Swap(&result);
+    co_await s.commit_async(entries); response.Swap(&result);
+    co_return response;
 }
 void Shard::put_kv(const wire::KVPutRequest& request, wire::KVWriteResponse& response) {
+    auto result = put_kv_async(request).get(); response.Swap(&result);
+}
+async::Task<wire::KVWriteResponse> Shard::put_kv_async(wire::KVPutRequest request) {
+    wire::KVWriteResponse response;
     wire::KVWriteRequest write; write.set_space(request.space()); write.set_pool(request.pool()); write.set_request_id(request.request_id());
     auto* item = write.add_mutations(); item->set_key(request.key()); item->set_value(request.value());
-    write_kv(write, response);
+    response = co_await write_kv_async(std::move(write));
+    co_return response;
 }
 void Shard::delete_kv(const wire::KVDeleteRequest& request, wire::KVWriteResponse& response) {
+    auto result = delete_kv_async(request).get(); response.Swap(&result);
+}
+async::Task<wire::KVWriteResponse> Shard::delete_kv_async(wire::KVDeleteRequest request) {
+    wire::KVWriteResponse response;
     wire::KVWriteRequest write; write.set_space(request.space()); write.set_pool(request.pool()); write.set_request_id(request.request_id());
     auto* item = write.add_mutations(); item->set_operation(wire::KVMutation::DELETE); item->set_key(request.key());
-    write_kv(write, response);
+    response = co_await write_kv_async(std::move(write));
+    co_return response;
 }
 void Shard::write_kv(const wire::KVWriteRequest& request, wire::KVWriteResponse& response) {
+    auto result = write_kv_async(request).get(); response.Swap(&result);
+}
+async::Task<wire::KVWriteResponse> Shard::write_kv_async(wire::KVWriteRequest request) {
+    wire::KVWriteResponse response;
     auto& s = *impl_; s.primary();
     const auto space = s.scope(request.space(), request.pool());
     if (request.mutations_size() < 1 || request.mutations_size() > 4090 || request.ByteSizeLong() > fha::max_chunk_bytes - 4096)
@@ -514,34 +587,51 @@ void Shard::write_kv(const wire::KVWriteRequest& request, wire::KVWriteResponse&
             throw Error(data::INVALID_ARGUMENT, "invalid KV mutation");
         s.owns_key(space, item.key());
     }
-    const auto signature = request.request_id().empty() ? std::string{} : request.SerializeAsString();
+    const auto prefix = s.user_prefix();
     const auto dedup = s.request_prefix() + request.request_id();
+    std::vector<std::string> keys; keys.reserve(request.mutations_size() + 1);
+    for (const auto& item : request.mutations()) keys.push_back(prefix + item.key());
+    if (!request.request_id().empty()) keys.push_back(dedup);
+    auto rows = co_await s.rows.lock(std::move(keys));
+    s.primary();
+    const auto signature = request.request_id().empty() ? std::string{} : request.SerializeAsString();
     if (!request.request_id().empty()) if (const auto previous = s.read(dedup); previous && !s.expired(dedup)) {
         if (previous->size() < 16 || previous->substr(16) != signature) throw Error(data::CONFLICT, "KV request_id reused with different content");
         s.read_lease(); wire::KVWriteResponse result; result.mutable_status(); result.set_shard_id(s.id); result.set_lsn(number(previous->substr(0, 16)));
-        response.Swap(&result); return;
+        response.Swap(&result); co_return response;
     }
-    const auto applied = s.db.GetState().last_applied;
-    if (applied == UINT64_MAX) throw Error(data::CONFLICT, "KV LSN exhausted");
-    kv::WriteBatch batch; const auto prefix = s.user_prefix();
+    kv::WriteBatch batch;
     for (const auto& item : request.mutations()) {
         const auto key = prefix + item.key();
         if (item.operation() == wire::KVMutation::DELETE) batch.Delete(key); else batch.Put(key, item.value());
     }
     if (!s.read(layout_key)) batch.Put(layout_key, s.layout);
-    if (!request.request_id().empty()) { batch.Put(dedup, hex(applied + 1) + signature); s.expire_at(dedup, batch); }
-    const auto lsn = s.db.Write(batch);
+    std::uint64_t lsn;
+    if (!request.request_id().empty()) {
+        batch.Put(dedup, ""); s.expire_at(dedup, batch);
+        lsn = co_await s.db.WriteStampedAsync(batch, dedup, [signature](std::uint64_t next) { return hex(next) + signature; });
+    } else lsn = co_await s.db.WriteAsync(batch);
     wire::KVWriteResponse result; result.mutable_status(); result.set_shard_id(s.id); result.set_lsn(lsn); response.Swap(&result);
+    co_return response;
 }
 void Shard::get_kv(const wire::KVGetRequest& request, wire::KVGetResponse& response) {
+    auto result = get_kv_async(request).get(); response.Swap(&result);
+}
+async::Task<wire::KVGetResponse> Shard::get_kv_async(wire::KVGetRequest request) {
+    wire::KVGetResponse response;
     auto& s = *impl_; s.owns_key(s.scope(request.space(), request.pool()), request.key()); const auto term = s.read_lease(request.allow_stale());
     wire::KVGetResponse result; result.mutable_status(); result.set_shard_id(s.id);
     if (const auto value = s.read(s.user_prefix() + request.key())) { result.set_found(true); result.set_value(*value); }
     const auto state = s.db.GetState(); result.set_leader(state.leader); result.set_applied_lsn(state.last_applied);
     if (term) s.db.ValidateReadLease(*term);
     response.Swap(&result);
+    co_return response;
 }
 void Shard::scan_kv(const wire::KVScanRequest& request, wire::KVScanResponse& response) {
+    auto result = scan_kv_async(request).get(); response.Swap(&result);
+}
+async::Task<wire::KVScanResponse> Shard::scan_kv_async(wire::KVScanRequest request) {
+    wire::KVScanResponse response;
     auto& s = *impl_; (void)s.scope(request.space(), request.pool());
     if (request.shard_id() != s.id) throw Error(data::WRONG_SHARD, "Scan targets another shard");
     const auto limit = request.limit() ? request.limit() : 100;
@@ -559,5 +649,6 @@ void Shard::scan_kv(const wire::KVScanRequest& request, wire::KVScanResponse& re
     const auto state = s.db.GetState(); result.set_leader(state.leader); result.set_applied_lsn(state.last_applied);
     if (term) s.db.ValidateReadLease(*term);
     response.Swap(&result);
+    co_return response;
 }
 } // namespace chunkstore::meta

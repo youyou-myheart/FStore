@@ -1,6 +1,14 @@
-#define main fserver_program_main_for_test
-#include "fserver/chunk_server.cpp"
-#undef main
+#include "fserver/chunk_service.hpp"
+#include "fserver/chunk_store.hpp"
+#include "fha/fha_storage_rpc.hpp"
+#include "common/chunk_id.hpp"
+#include "common/metaspace.hpp"
+#include <brpc/server.h>
+#include <brpc/controller.h>
+#include <brpc/closure_guard.h>
+#include <butil/files/scoped_file.h>
+#include <mutex>
+#include <thread>
 #include "fmaster/fmaster_scrub.hpp"
 #include "support/fmaster_fixture.hpp"
 #include "support/unit.hpp"
@@ -19,11 +27,11 @@ struct Directory {
 struct Node {
     chunkstore::ChunkStore store;
     chunkstore::fha::MetaService metadata;
-    Service service;
+    std::unique_ptr<chunkstore::rpc::v1::ChunkService> service;
     brpc::Server server;
-    Node(const std::filesystem::path& root) : store(root), metadata(root / ".meta_space"), service(store, 2, 32, {}, &metadata.store()) {
+    Node(const std::filesystem::path& root) : store(root), metadata(root / ".meta_space"), service(chunkstore::make_chunk_service(store, 2, 32, {}, &metadata.store())) {
         brpc::ServerOptions options; options.num_threads = 16;
-        check(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add FServer service");
+        check(server.AddService(service.get(), brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add FServer service");
         check(server.AddService(&metadata, brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add metadata service");
         if (server.Start("127.0.0.1:0", &options) != 0) throw std::system_error(errno, std::generic_category(), "start FServer");
     }

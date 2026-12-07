@@ -13,6 +13,11 @@ public:
     BlobWriter(const std::string& master, const std::string& pool, std::string_view name,
                std::string_view request_id, ClientOptions options = {});
     ~BlobWriter();
+    static async::Task<std::unique_ptr<BlobWriter>> create_async(std::string master, std::string pool, std::string name,
+                                                              std::string request_id, ClientOptions options = {});
+    async::Task<AppendResult> append_async(std::string data, std::uint32_t wait_ms = 0);
+    async::Task<AppendResult> append_async(butil::IOBuf data, std::uint32_t wait_ms = 0);
+    async::Task<void> close_async();
     BlobWriter(const BlobWriter&) = delete;
     BlobWriter& operator=(const BlobWriter&) = delete;
     AppendResult append(std::string_view data, std::uint32_t wait_ms = 0);
@@ -24,11 +29,14 @@ public:
     const std::string& chunk_id() const;
 private:
     struct Impl;
+    explicit BlobWriter(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
 
 // Uses FMeta's logical boundary even when the physical Chunk contains an
 // unacknowledged tail that background repair deliberately preserves.
+async::Task<butil::IOBuf> read_blob_chunk_async(meta::DistributedClient&, std::string id,
+                            std::uint64_t offset, std::size_t length, ClientOptions options = {});
 butil::IOBuf read_blob_chunk(meta::DistributedClient&, std::string_view id,
                             std::uint64_t offset, std::size_t length, ClientOptions options = {});
 }

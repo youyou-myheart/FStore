@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
         if (argc < 4) throw std::invalid_argument("missing command arguments");
         const std::string_view command(argv[2]);
         const bool payload = command == "append" || command == "checkpoint";
-        const int arguments = command == "set" ? 6 : (payload || command == "get" || command == "change-member" ? 5 : 4);
+        const int arguments = command == "transfer-leader" ? 7 : command == "set" ? 6 : (payload || command == "get" || command == "change-member" ? 5 : 4);
         if (argc != arguments) throw std::invalid_argument("incorrect argument count");
         brpc::ChannelOptions options;
         options.protocol = brpc::PROTOCOL_BAIDU_STD;
@@ -78,6 +78,10 @@ int main(int argc, char** argv) {
             if (!google::protobuf::util::JsonStringToMessage(json, &request).ok()) throw std::invalid_argument("invalid membership request JSON");
             request.set_shard_id(shard_id(argv[3]));
             control::StatusResponse response; stub.ChangeMember(&call, &request, &response, nullptr); print(call, response);
+        } else if (command == "transfer-leader") {
+            control::TransferLeaderRequest request; request.set_shard_id(shard_id(argv[3]));
+            request.set_target_node_id(argv[4]); request.set_expected_manifest_id(argv[5]); request.set_command_id(argv[6]);
+            control::StatusResponse response; stub.TransferLeader(&call, &request, &response, nullptr); print(call, response);
         } else if (command == "step-down") {
             control::ShardRequest request; request.set_shard_id(shard_id(argv[3]));
             control::StatusResponse response; stub.StepDown(&call, &request, &response, nullptr); print(call, response);
@@ -105,6 +109,7 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << '\n'
                   << "usage: fha_cli HOST:PORT bootstrap|campaign|step-down|status SHARD\n"
                      "       fha_cli HOST:PORT change-member SHARD REQUEST.json\n"
+                     "       fha_cli HOST:PORT transfer-leader SHARD TARGET_NODE EXPECTED_MANIFEST COMMAND_ID\n"
                      "       fha_cli HOST:PORT set SHARD KEY VALUE\n"
                      "       fha_cli HOST:PORT get SHARD KEY  (local, possibly stale)\n"
                      "       fha_cli HOST:PORT snapshot SHARD\n"

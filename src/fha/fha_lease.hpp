@@ -43,11 +43,11 @@ public:
         }
         const auto deadline = sent + read_lease_duration;
         if (confirmed >= deadline) { revoke(); return false; }
-        sent_ = sent; deadline_ = deadline; valid_ = true; return true;
+        sent_ = sent; confirmed_ = confirmed; deadline_ = deadline; valid_ = true; return true;
     }
     bool valid(LeaseClock::Time now) const { return valid_ && now >= sent_ && now < deadline_; }
     bool recently_renewed(LeaseClock::Time now, LeaseClock::Time interval) const {
-        return valid(now) && now - sent_ < interval;
+        return valid(now) && now >= confirmed_ && now - confirmed_ < interval;
     }
     ReadTerm check(LeaseClock::Time now) const {
         if (!valid(now)) throw Conflict("leader read lease expired; wait for a successful log renewal");
@@ -55,7 +55,7 @@ public:
     }
 private:
     ReadTerm term_;
-    LeaseClock::Time sent_{}, deadline_{};
+    LeaseClock::Time sent_{}, confirmed_{}, deadline_{};
     bool valid_ = false;
 };
 

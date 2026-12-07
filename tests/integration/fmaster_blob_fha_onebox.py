@@ -1,7 +1,9 @@
 """Persist Blob metadata and exact allocated Chunk IDs through real FHA peers."""
 
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -64,8 +66,21 @@ def verify(root):
                                addresses[5+i], root / f"master-{i}.log"))
 
     def command(tool, peer, *args, success=True):
-        result = subprocess.run([BUILD / tool, addresses[5+peer], *map(str, args)],
-                                capture_output=True, timeout=20)
+        deadline = time.monotonic() + 5
+        while True:
+            result = subprocess.run([BUILD / tool, addresses[5+peer], *map(str, args)],
+                                    capture_output=True, timeout=20)
+            # Topology propagation may hold the configuration mutex while
+            # waiting for the FHA owner. That owner must reject rather than
+            # block behind it. Retry only this explicit transient response,
+            # preserving the exact command/request ID; other conflicts and
+            # transport failures must still fail the test.
+            busy = re.fullmatch(rb"FMaster error \(CONFLICT\): (?:FHA shard \d+: )?configuration is busy; retry\n?",
+                                result.stderr)
+            if not (success and tool == "fmaster_cli" and result.returncode and busy and
+                    time.monotonic() < deadline):
+                break
+            time.sleep(.02)
         assert (result.returncode == 0) == success, (tool, peer, args, result.stdout, result.stderr)
         return json.loads(result.stdout) if success else result.stderr
 
@@ -319,5 +334,8 @@ def verify(root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="fstore-blob-fha-onebox-") as directory:
-        verify(Path(directory))
+    if path := os.getenv("FSTORE_BLOB_FHA_ARTIFACTS"):
+        root = Path(path); root.mkdir(parents=True, exist_ok=False); verify(root)
+    else:
+        with tempfile.TemporaryDirectory(prefix="fstore-blob-fha-onebox-") as directory:
+            verify(Path(directory))

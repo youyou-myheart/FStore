@@ -110,34 +110,31 @@ bool expired_entry(std::string_view name, std::string_view shard, std::uint64_t 
 }
 
 void purge_shard(const fs::path& directory, std::string_view shard, std::uint64_t now,
-                 std::stop_token stop, TrafficLimiter& traffic) {
+                 std::stop_token stop, TrafficLimiter& traffic, OwnerBound& owner) {
     const auto trash = directory / ".trash";
     if (!fs::is_directory(fs::symlink_status(trash))) {
         return;
     }
-    bool removed = false;
     for (const auto& entry : fs::directory_iterator(trash)) {
-        if (stop.stop_requested()) {
-            break;
-        }
-        if (expired_entry(entry.path().filename().native(), shard, now) &&
-            fs::is_regular_file(entry.symlink_status())) {
+        if (stop.stop_requested()) break;
+        const auto name = entry.path().filename().native();
+        if (!expired_entry(name, shard, now)) continue;
+        const std::string_view id(name.data(), name.find('.'));
+        const auto size = owner.on_owner(id, [&]() -> std::optional<std::uint64_t> {
             struct stat info{};
             if (::lstat(entry.path().c_str(), &info) < 0) {
                 if (errno != ENOENT) std::perror("stat expired chunk");
-                continue;
+                return std::nullopt;
             }
-            if (!S_ISREG(info.st_mode)) continue;
-            if (!traffic.acquire(TrafficLane::Trash, info.st_size, stop)) break;
-            if (::unlink(entry.path().c_str()) == 0) {
-                removed = true;
-            } else if (errno != ENOENT) {
-                std::perror("unlink expired chunk");
-            }
-        }
-    }
-    if (removed) {
-        sync_directory(trash);
+            if (!S_ISREG(info.st_mode)) return std::nullopt;
+            return info.st_size;
+        });
+        if (!size) continue;
+        if (!traffic.acquire(TrafficLane::Trash, *size, stop)) break;
+        owner.on_owner(id, [&] {
+            if (::unlink(entry.path().c_str()) == 0) sync_directory(trash);
+            else if (errno != ENOENT) std::perror("unlink expired chunk");
+        });
     }
 }
 
@@ -326,30 +323,16 @@ struct ChunkStore::Impl {
             }
         }
         sync_file(root_file.get(), false);
-        cleaner = std::jthread([this](std::stop_token stop) {
+    }
+
+    void start_cleaner(ChunkStore& owner) {
+        cleaner = std::jthread([&owner](std::stop_token stop) {
             std::mutex mutex;
             std::condition_variable_any timer;
             std::unique_lock lock(mutex);
             while (!stop.stop_requested()) {
-                try {
-                    const auto now = unix_nanoseconds();
-                    for (const auto& entry : fs::directory_iterator(root)) {
-                        if (stop.stop_requested()) {
-                            break;
-                        }
-                        const auto shard = entry.path().filename().native();
-                        if (shard.size() == 2 && shard.find_first_not_of(hex) == shard.npos &&
-                            fs::is_directory(entry.symlink_status())) {
-                            try {
-                                purge_shard(entry.path(), shard, now, stop, traffic);
-                            } catch (const std::system_error& e) {
-                                std::fprintf(stderr, "trash cleanup: %s\n", e.what());
-                            }
-                        }
-                    }
-                } catch (const std::system_error& e) {
-                    std::fprintf(stderr, "trash scan: %s\n", e.what());
-                }
+                try { owner.collect_trash(unix_nanoseconds(), stop); }
+                catch (const std::system_error& e) { std::fprintf(stderr, "trash scan: %s\n", e.what()); }
                 timer.wait_for(lock, stop, 1min, [] { return false; });
             }
         });
@@ -457,17 +440,41 @@ struct ChunkStore::Impl {
                 chunk->version->state.load(std::memory_order_acquire)};
     }
     TrafficLimiter traffic;
+    std::mutex collector_mutex;
     std::jthread cleaner;
 };
 
 ChunkStore::ChunkStore(const fs::path& directory, std::uint64_t rate, AppendSync append_sync)
-    : impl_(std::make_unique<Impl>(directory, rate, append_sync)) {}
+    : impl_(std::make_unique<Impl>(directory, rate, append_sync)) { impl_->start_cleaner(*this); }
 
 TrafficLimiter& ChunkStore::traffic() { return impl_->traffic; }
 PGInventory& ChunkStore::inventory() { return *impl_->inventory; }
-ChunkStore::~ChunkStore() = default;
+ChunkStore::~ChunkStore() { stop_background(); }
+void ChunkStore::stop_background() {
+    impl_->cleaner.request_stop();
+    if (impl_->cleaner.joinable()) impl_->cleaner.join();
+}
+void ChunkStore::bind_owner(ChunkOwner* owner) {
+    stop_background();
+    OwnerBound::bind_owner(owner);
+    if (owner) impl_->start_cleaner(*this);
+}
+
+void ChunkStore::collect_trash(std::uint64_t now_ns, std::stop_token stop) {
+    std::lock_guard collector(impl_->collector_mutex);
+    for (const auto& entry : fs::directory_iterator(impl_->root)) {
+        if (stop.stop_requested()) break;
+        const auto shard = entry.path().filename().native();
+        if (shard.size() == 2 && shard.find_first_not_of(hex) == shard.npos &&
+            fs::is_directory(entry.symlink_status())) {
+            try { purge_shard(entry.path(), shard, now_ns, stop, impl_->traffic, *this); }
+            catch (const std::system_error& e) { std::fprintf(stderr, "trash cleanup: %s\n", e.what()); }
+        }
+    }
+}
 
 ReplicaInfo ChunkStore::inspect_chunk(std::string_view id, std::uint64_t epoch) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return inspect_chunk(id, epoch); });
     auto guard = impl_->inventory->guard(id, epoch, PGAccess::Read);
     const auto base = impl_->root / id.substr(0, 2) / std::string(id);
     // Inventory probes must not populate the permanently open Chunk cache.
@@ -483,6 +490,7 @@ ReplicaInfo ChunkStore::inspect_chunk(std::string_view id, std::uint64_t epoch) 
 }
 
 int ChunkStore::open_snapshot(std::string_view id, ReplicaInfo& info, std::uint64_t epoch, std::uint64_t recovery_token, bool require_closed) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return open_snapshot(id, info, epoch, recovery_token, require_closed); });
     if (!require_closed && !recovery_token) throw RepairConflict("open snapshot requires a PG recovery fence");
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Snapshot, recovery_token);
     const auto handle = impl_->find(id);
@@ -507,6 +515,7 @@ int ChunkStore::open_snapshot(std::string_view id, ReplicaInfo& info, std::uint6
 }
 
 int ChunkStore::open_repair_file(std::string_view id, std::uint64_t epoch, std::uint64_t recovery_token) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return open_repair_file(id, epoch, recovery_token); });
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Repair, recovery_token);
     const auto handle = impl_->find(id, true, true);
     auto& chunk = *handle;
@@ -524,6 +533,7 @@ int ChunkStore::open_repair_file(std::string_view id, std::uint64_t epoch, std::
 }
 
 void ChunkStore::install_replica(std::string_view id, int fd, const ReplicaInfo& info, std::uint64_t epoch, std::uint64_t recovery_token, bool extend_only) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return install_replica(id, fd, info, epoch, recovery_token, extend_only); });
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Repair, recovery_token);
     if (!is_closed(info.state)) {
         throw RepairConflict("only frozen or sealed replicas can be installed");
@@ -605,6 +615,7 @@ void ChunkStore::install_replica(std::string_view id, int fd, const ReplicaInfo&
 }
 
 State ChunkStore::create_chunk(std::string_view id, std::uint64_t capacity, std::uint64_t epoch) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return create_chunk(id, capacity, epoch); });
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Namespace);
     if (capacity == 0 || capacity > max_offset) {
         throw std::invalid_argument("capacity must be between 1 and the maximum file offset");
@@ -660,11 +671,13 @@ State ChunkStore::create_chunk(std::string_view id, std::uint64_t capacity, std:
 }
 
 AppendResult ChunkStore::append(std::string_view id, std::string_view data, std::uint64_t epoch) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return append(id, data, epoch); });
     return append_batch(id, std::span(&data, 1), epoch);
 }
 
 AppendResult ChunkStore::append_batch(std::string_view id,
                                      std::span<const std::string_view> buffers, std::uint64_t epoch) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return append_batch(id, buffers, epoch); });
     AppendGroupItem request{buffers, std::nullopt};
     append_group(id, std::span(&request, 1), epoch);
     if (!request.result) {
@@ -674,6 +687,7 @@ AppendResult ChunkStore::append_batch(std::string_view id,
 }
 
 AppendWindow ChunkStore::append_window(std::string_view id, std::uint64_t epoch) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return append_window(id, epoch); });
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Append);
     const auto handle = impl_->find(id);
     auto& chunk = *handle;
@@ -683,6 +697,7 @@ AppendWindow ChunkStore::append_window(std::string_view id, std::uint64_t epoch)
 }
 
 void ChunkStore::append_group(std::string_view id, std::span<AppendGroupItem> requests, std::uint64_t epoch) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return append_group(id, requests, epoch); });
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Append);
     const auto handle = impl_->find(id);
     auto& chunk = *handle;
@@ -770,6 +785,7 @@ void ChunkStore::append_group(std::string_view id, std::span<AppendGroupItem> re
 
 std::uint64_t ChunkStore::sync_chunk(std::string_view id, std::optional<std::uint64_t> expected_length,
                                     std::uint64_t epoch) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return sync_chunk(id, expected_length, epoch); });
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Sync);
     const auto handle = impl_->find(id);
     auto& chunk = *handle;
@@ -790,6 +806,7 @@ std::uint64_t ChunkStore::sync_chunk(std::string_view id, std::optional<std::uin
 
 State ChunkStore::read_chunk(std::string_view id, std::uint64_t offset,
                              std::span<char> output, std::uint64_t epoch) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return read_chunk(id, offset, output, epoch); });
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Read);
     auto read = impl_->pin_read(id);
     checked_read(read.length, offset, output.size());
@@ -799,6 +816,7 @@ State ChunkStore::read_chunk(std::string_view id, std::uint64_t offset,
 
 std::string ChunkStore::read_chunk(std::string_view id, std::uint64_t offset,
                                    std::size_t length, std::uint64_t epoch) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return read_chunk(id, offset, length, epoch); });
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Read);
     auto read = impl_->pin_read(id);
     std::string output(checked_read(read.length, offset, length), '\0');
@@ -807,6 +825,7 @@ std::string ChunkStore::read_chunk(std::string_view id, std::uint64_t offset,
 }
 
 std::uint64_t ChunkStore::delete_chunk(std::string_view id, std::uint64_t epoch) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return delete_chunk(id, epoch); });
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Namespace);
     const auto handle = impl_->find(id);
     auto& chunk = *handle;
@@ -857,6 +876,7 @@ std::uint64_t ChunkStore::delete_chunk(std::string_view id, std::uint64_t epoch)
 }
 
 State ChunkStore::restore_chunk(std::string_view id, std::uint64_t timestamp, std::uint64_t epoch) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return restore_chunk(id, timestamp, epoch); });
     auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Namespace);
     if (!valid_storage_chunk_id(id) || timestamp == 0) {
         throw std::invalid_argument("invalid chunk ID or deletion timestamp");
@@ -935,6 +955,7 @@ std::uint64_t ChunkStore::seal_for_repair(std::string_view id, std::uint64_t epo
 
 std::uint64_t ChunkStore::close_chunk(std::string_view id, std::optional<std::uint64_t> expected_length,
                                      std::uint64_t epoch, std::uint64_t recovery_token, State state, bool online_repair) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return close_chunk(id, expected_length, epoch, recovery_token, state, online_repair); });
     auto pg_guard = impl_->inventory->guard(id, epoch, online_repair ? PGAccess::ScrubSeal :
         (state == State::Frozen ? PGAccess::Freeze : PGAccess::Seal), recovery_token);
     const auto handle = impl_->find(id);

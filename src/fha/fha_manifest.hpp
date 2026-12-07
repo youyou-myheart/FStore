@@ -23,6 +23,8 @@ enum class JournalOperation : std::uint8_t {
     CheckpointBarrier = 11, StepDown = 12, ChangeMember = 13,
     CheckpointSet = 15, BaseCheckpointSet = 16, StagingRef = 17,
     HeaderV3 = 14, // Requires the bounded read-lease takeover protocol.
+    Control = 18, ControlCommitted = 19, CheckpointDigest = 20,
+    HeaderV4 = 21, // Manifest controls and exact apply barriers.
 };
 
 // A newly elected V2/V3 generation is still publishing its copied baseline. A
@@ -32,6 +34,26 @@ class ActivationPending : public Unavailable {
 public:
     using Unavailable::Unavailable;
 };
+
+enum class ControlType : std::uint8_t { Checkpoint = 1, StepDown = 2, TransferLeader = 3, ChangeMember = 4 };
+struct SnapshotDigest {
+    std::uint64_t bytes = 0;
+    std::uint32_t crc = 0;
+    bool operator==(const SnapshotDigest&) const = default;
+};
+struct ControlCommand {
+    ControlType type = ControlType::Checkpoint;
+    std::string id;
+    std::optional<std::uint64_t> at_lsn;
+    std::string target, payload;
+    // Set by the reader, not supplied by the caller. IDs are scoped to this
+    // immutable generation; stale leadership actions are never replayed in a successor.
+    std::string manifest;
+    std::optional<SnapshotDigest> digest;
+    bool operator==(const ControlCommand&) const = default;
+};
+std::string encode_control(const ControlCommand&);
+ControlCommand decode_control(std::string_view);
 
 struct LogEntry {
     std::uint64_t lsn = 0;
@@ -48,6 +70,7 @@ struct Recovery {
     std::uint64_t last_lsn = 0;
     // Internal control state, never delivered to the user FSM as a command.
     std::optional<MembershipChange> transfer;
+    std::vector<ControlCommand> controls;
 };
 
 class MembershipPending : public Conflict {
@@ -93,19 +116,22 @@ public:
     // Apply returned recovery to the state machine before serving requests.
     Recovery activate(std::string_view consumed_change = {});
     void change_member(const MembershipChange& change);
+    void transfer_leader(std::string id, std::string target);
     void append(std::uint64_t lsn, std::string_view data);
+    async::Task<void> append_async(std::uint64_t lsn, std::string data);
     // Durable liveness record, retaining the current business LSN.
     void heartbeat();
     // Terminal record for this generation. Does not consume a user LSN. A
     // failed/ambiguous step-down still prohibits all subsequent local writes.
     void step_down();
-    // Emits CheckpointBarrier before publishing the sealed snapshot/reference.
-    // A barrier alone does not mean checkpoint completion and is never applied
-    // as a user command, nor re-executed by a follower.
+    // Seal the old log, publish an exact-LSN Manifest command and continuation
+    // LogRef, then publish sealed snapshot parts. Followers execute the command
+    // at the same apply boundary; only the leader publishes shared references.
     void checkpoint(std::uint64_t lsn, std::string_view data);
     using SnapshotSink = std::function<void(std::string_view)>;
     void checkpoint_stream(std::uint64_t lsn, const std::function<void(const SnapshotSink&)>& producer,
-                           const std::function<void()>& maintenance = {});
+                           const std::function<void()>& maintenance = {},
+                           const std::function<void(const ControlCommand&)>& started = {});
 
     // Bounded owner-thread maintenance. Retries incomplete retirement on all
     // five current PG positions; no foreground append depends on GC success.
@@ -131,8 +157,13 @@ public:
     // never exposes a bare minority suffix. Prepared generations are unavailable.
     static Recovery tail(const std::vector<std::shared_ptr<Replica>>& replicas,
                          const std::string& manifest_id, Tail* progress = nullptr);
+    // Reads only durable control history, including after referenced WAL is GC'd.
+    static std::vector<ControlCommand> controls(const std::vector<std::shared_ptr<Replica>>&, const std::string& manifest);
+    // A matching immediate control returns before Log IO. That result carries
+    // controls only: dispatch it instead of treating it as complete FSM recovery.
     static Recovery tail_incremental(const std::vector<std::shared_ptr<Replica>>&, const std::string& manifest,
-                                     TailCursor&, std::uint64_t applied, Tail* progress = nullptr);
+                                     TailCursor&, std::uint64_t applied, Tail* progress = nullptr,
+                                     const std::function<bool(const ControlCommand&)>& interrupt_for_control = {});
     static Tail observe_tail(const std::vector<std::shared_ptr<Replica>>& replicas,
                              const std::string& manifest_id);
 

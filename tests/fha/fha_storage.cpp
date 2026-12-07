@@ -33,6 +33,42 @@ void save(const fs::path& file, std::string_view content) {
     output.write(content.data(), static_cast<std::streamsize>(content.size()));
     if (!output) throw std::runtime_error("fixture write failed");
 }
+void identifier_alphabet_is_unchanged() {
+    using chunkstore::metaspace::valid_chunk_id;
+    const std::string_view alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        std::string id = "log-"; id.push_back(static_cast<char>(byte));
+        check(valid_chunk_id(id) == (alphabet.find(static_cast<char>(byte)) != alphabet.npos),
+              "metadata ID validation changed a byte, including NUL/high-bit bytes");
+    }
+    for (const auto id : {"", ".", "..", "../log", "log/path", "log\\path"})
+        check(!valid_chunk_id(id), "unsafe metadata ID accepted");
+    check(valid_chunk_id(std::string(128, 'x')) && !valid_chunk_id(std::string(129, 'x')),
+          "metadata ID length boundary changed");
+}
+void legacy_crc_format_is_unchanged() {
+    // Golden bytes produced by the pre-optimization bitwise CRC implementation,
+    // independent of the writer under test. Includes a NUL and a high-bit byte.
+    const auto unhex = [](std::string_view hex) {
+        std::string result;
+        const auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        for (std::size_t i = 0; i < hex.size(); i += 2) result.push_back(static_cast<char>((digit(hex[i]) << 4) | digit(hex[i + 1])));
+        return result;
+    };
+    const auto prefix = unhex("464d45544130303100000000000000802dce51a400000000464d5752303030310000000000000000000000000000000f0000000052d3eb7b464a4d3131323334353637383900ff2f74a218444f4e45");
+    const auto suffix = unhex("464d575230303031000000000000000f000000000000000400000000cec44cfc6d6f7265cc0c05cf444f4e45");
+    const std::string payload("FJM1123456789\0\xff", 15);
+    Directory legacy; save(legacy.path / "legacy.meta", prefix);
+    {
+        fha::FileReplica replica(legacy.path);
+        check(replica.read_range("legacy", 0, 15).data == payload, "optimized CRC cannot read legacy frame");
+        replica.write("legacy", 15, "more");
+        check(bytes(legacy.path / "legacy.meta") == prefix + suffix, "optimized CRC changed persisted bytes");
+    }
+    Directory fresh;
+    fha::FileReplica replica(fresh.path); replica.create("new", 128); replica.write("new", 0, payload);
+    check(bytes(fresh.path / "new.meta") == prefix, "new file/frame header CRC differs from legacy encoding");
+}
 void conditional_append_and_retry() {
     Directory root; fha::FileReplica replica(root.path);
     replica.create("paxos.1", 16); replica.create("paxos.1", 16);
@@ -400,6 +436,8 @@ void metaspace_pg_migration_and_restart() {
 }
 int main() {
     return unit::run({{"cached range, eviction and replaced inode", cached_ranges_retry_eviction_and_replacement},{"metaspace PG migration and restart", metaspace_pg_migration_and_restart}, {"conditional_append_and_retry", conditional_append_and_retry},
+        {"legacy CRC format is unchanged", legacy_crc_format_is_unchanged},
+        {"metadata identifier alphabet is unchanged", identifier_alphabet_is_unchanged},
         {"head_length_and_default_compatibility", head_length_and_default_compatibility}, {"concurrent_cas", concurrent_cas},
         {"seal_and_restart", seal_and_restart}, {"incomplete_tail_recovery", incomplete_tail_recovery},
         {"corruption_fails_closed", corruption_fails_closed}, {"directory_lock_and_symlinks", directory_lock_and_symlinks},

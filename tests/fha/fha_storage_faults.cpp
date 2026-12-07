@@ -64,6 +64,13 @@ void hot_append_and_stat_do_not_read_history() {
     check(injection.calls.reads == 0 && injection.calls.file_syncs == 1024,
           "hot append/Stat read historical payloads or skipped durability");
 }
+void range_read_coalesces_frame_io() {
+    Directory root; fha::FileReplica replica(root.path); replica.create("log", 8192);
+    const std::string payload(4096, 'x'); replica.write("log", 0, payload);
+    Inject injection;
+    check(replica.read_range("log", 0, payload.size()).data == payload, "buffered range changed bytes");
+    check(injection.calls.reads == 1, "small frame header, payload and trailer were not read together");
+}
 
 void interrupted_and_short_syscalls_complete_record() {
     Directory root;
@@ -269,6 +276,7 @@ extern "C" int __wrap_fsync(int fd) {
 
 int main() {
     return unit::run({{"hot append and Stat avoid historical reads", hot_append_and_stat_do_not_read_history},
+        {"range read coalesces frame IO", range_read_coalesces_frame_io},
         {"paxos_creation_guards_recover_each_failed_durability_barrier", paxos_creation_guards_recover_each_failed_durability_barrier},
         {"interrupted_and_short_syscalls_complete_record", interrupted_and_short_syscalls_complete_record},
         {"partial_write_error_or_zero_progress_never_acknowledges", partial_write_error_or_zero_progress_never_acknowledges},

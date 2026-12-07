@@ -1,6 +1,14 @@
-#define main fserver_program_main_for_blob_writer_test
-#include "fserver/chunk_server.cpp"
-#undef main
+#include "fserver/chunk_service.hpp"
+#include "fserver/chunk_store.hpp"
+#include "fha/fha_storage_rpc.hpp"
+#include "common/chunk_id.hpp"
+#include "common/metaspace.hpp"
+#include <brpc/server.h>
+#include <brpc/controller.h>
+#include <brpc/closure_guard.h>
+#include <butil/files/scoped_file.h>
+#include <mutex>
+#include <thread>
 #include "sdk/blob_writer.hpp"
 #include "sdk/space_client.hpp"
 #include "support/unit.hpp"
@@ -18,10 +26,10 @@ struct Directory {
 };
 struct Node {
     chunkstore::ChunkStore store;
-    Service service;
+    std::unique_ptr<chunkstore::rpc::v1::ChunkService> service;
     brpc::Server server;
-    explicit Node(const std::filesystem::path& root) : store(root), service(store, 2, 32, {}) {
-        check(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) == 0 && server.Start("127.0.0.1:0", nullptr) == 0, "start FServer");
+    explicit Node(const std::filesystem::path& root) : store(root), service(chunkstore::make_chunk_service(store, 2, 32, {})) {
+        check(server.AddService(service.get(), brpc::SERVER_DOESNT_OWN_SERVICE) == 0 && server.Start("127.0.0.1:0", nullptr) == 0, "start FServer");
     }
     ~Node() { server.Stop(0); server.Join(); }
     std::string endpoint() const { return butil::endpoint2str(server.listen_address()).c_str(); }

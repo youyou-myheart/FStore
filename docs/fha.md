@@ -1,6 +1,6 @@
 # FHA：分片选主、日志与 KV 状态机
 
-普通元数据 Chunk 现已接入 [在线副本巡检](chunk-scrub.md)：写入达到固定 3/5 quorum 后确认，失败位置从当前 Chunk 的后续写入集合移除，LogChunk 到 4 MiB 再轮换；封存后由 RecoveryMonitor 补齐。LogChunk 轮换仍使用当前 Manifest，不触发 Paxos 选主。PaxosChunk 的投票历史独立管理，不使用普通复制修复；成员替换通过 [ChangeMember](fha-membership.md) 的旧日志意图、旧 Root 终止记录和新 Root 初始化完成。
+普通元数据 Chunk 现已接入 [在线副本巡检](chunk-scrub.md)：写入达到固定 3/5 quorum 后确认，失败位置从当前 Chunk 的后续写入集合移除，LogChunk 到 4 MiB 再轮换；封存后由 RecoveryMonitor 补齐。LogChunk 轮换仍使用当前 Manifest，不触发 Paxos 选主。PaxosChunk 的投票历史独立管理，不使用普通复制修复；成员替换通过 [ChangeMember](fha-membership.md) 的 Manifest 意图、旧 Root 终止记录和新 Root 初始化完成。
 
 部署已拆分：FMaster 使用一组 FHA 保存集群资源，FMeta 每个 shard 使用独立 FHA 保存 Blob/Chunk；FConfigSync 负责推送资源投影。下文历史 FMaster 多 shard 启动/控制示例须显式加 `--role=legacy`。新部署见 [FMaster/FMeta 说明](fmeta.md)。
 
@@ -34,11 +34,15 @@ FServer 的 `MetaChunkService` 数据接口是 `Create`、`Read`、`Write`，另
 
 每个文件使用带长度、offset、CRC32C 和完成标记的记录。写入完整记录并 fsync 后才发布内存结果和确认；不完整物理尾部在恢复时截断，完整记录校验错误则拒绝服务。文件和目录创建也完成持久化。普通 `--append-sync=none` **不会**降低 metaspace 的确认强度。
 
-`MetaChunkService` 的文件操作在独立的固定 OS 线程执行，RPC handler 通过 bthread 可让出的等待交接结果，避免 `fsync` 阻塞共享的网络工作线程和超时回调。Chunk 请求按完整 ID 的元数据桶映射到工作线程，同一队列按入队顺序执行；不是按客户端发送时间排序。PG 范围的 fence/inventory 也进入 I/O 队列，跨队列的访问顺序仍由 FileReplica 的 PG gate 和桶锁保证。慢盘仍可能让同一工作线程或需要同一 PG gate/桶锁的请求排队；这不是磁盘延迟保证，也没有修改 bRPC 的内部调度器。
+`MetaChunkService` 的文件操作在独立的固定 OS 线程执行，RPC handler 在有界队列入队后直接返回，由 I/O worker 完成框架响应，避免 `fsync` 阻塞共享的网络工作线程和超时回调。Chunk 的全部读写按完整 ID 的元数据桶映射到同一个固定 OS owner，空闲后不迁移。同一队列按发布顺序执行；不是按客户端发送时间排序。PG 范围的 fence/inventory 使用独立协调线程，单 Chunk I/O 回到 owner，跨队列仍由 FileReplica 的 PG gate 和桶锁保证隔离。慢盘仍可能让同一工作线程或需要同一 PG gate/桶锁的请求排队；这不是磁盘延迟保证，也没有修改 bRPC 的内部调度器。
 
-FServer 提供三个启动参数：`--meta-io-workers=4`（1～64）、`--meta-io-requests=256`、`--meta-io-mib=64`。后两项是**每个工作线程**的在途请求数和字节预算，包含正在执行的请求以及尚未消费的结果，不只是等待队列。预算按请求编码长度、固定描述符开销和预计响应数据计费，读取预留结果及网络副本的空间；它不是整个进程 RSS 上限，bRPC 解析/发送内存和 FileReplica 缓存另计。满额立即返回 `UNAVAILABLE`，不会调用底层写入，也不会自动重试。`MetaService::io_stats()` 提供在途请求、在途预算和拒绝次数的汇总快照。
+FServer 默认 `--meta-io-workers=16`（1～64）、`--meta-read-workers=0`（兼容参数，0～64，非零时增加读写共享 owner，不再建立独立读池）、`--meta-io-poll-us=50`（0～1000，0 关闭轮询）、`--meta-io-requests=256`、`--meta-io-mib=64`。owner 只在同一 owner 连续完成短读后的短暂空闲期轮询；多个 owner 交替完成读批次时跳过本次忙等，每个 MetaService 同时最多一个轮询线程；fsync 后通过 MPSC 通知等待。最后两项是**每个工作线程**的在途请求数和字节预算，包含正在执行的请求，不只是等待队列。预算按请求编码长度、固定描述符开销和预计响应数据计费，读取预留结果及网络副本的空间；它不是整个进程 RSS 上限，bRPC 解析/发送内存和 FileReplica 缓存另计。满额立即返回 `UNAVAILABLE`，不会调用底层写入，也不会自动重试。`MetaService::io_stats()` 提供在途请求、在途预算和拒绝次数的汇总快照。
 
-RPC 超时不取消已经接收的条件写，结果可能稍后持久化；仍由 FHA 的 quorum/CAS 语义处理不确定结果。关闭时必须先 `Server::Stop/Join`，在网络调度器仍可运行时完成已接收请求和结果交接，再析构服务、join I/O 线程。操作的临时缓冲区和临时响应由 I/O 线程创建并在原线程销毁，handler 只借用并复制到框架响应；不会将存储线程申请的字符串直接移交网络线程释放。共享 FileReplica 缓存、回收线程以及普通 Chunk 数据面的既有内存归属差距仍见 `thread-memory.md`。
+网络分发线程通过 `--rpc-workers=8` 单独配置（4～256），与需要等待磁盘的 I/O 线程数分开。RpcReplica 为固定 OS owner 选择 8 个命名长连接组之一；同一 endpoint 最多使用这 8 组 FHA 连接，避免所有并发请求共用一条连接，也没有每次 RPC 借还连接池的互斥开销。owner 数量超过 8 时共享连接组，组内仍支持并发 RPC。连接组只影响传输，不改变副本身份、PG epoch、CAS 或重试规则。
+
+读取单次使用最多 64 KiB 的局部缓冲，合并相邻帧头、数据、帧尾的 pread；跨越多个帧或缓冲区仍验证完整相交帧的校验和。CRC32C 使用 bRPC/butil 的平台优化实现，磁盘格式和增量 CRC 语义不变，旧格式 golden 测试逐字节验证。缓冲不在请求之间缓存数据。
+
+RPC 超时不取消已经接收的条件写，结果可能稍后持久化；仍由 FHA 的 quorum/CAS 语义处理不确定结果。关闭时必须先 `Server::Stop/Join`，在网络调度器仍可运行时完成已接收请求，再析构服务、join I/O 线程。操作的临时缓冲区由 I/O 线程创建并在原线程销毁，同一线程复制到框架响应；不会将存储线程申请的字符串直接移交网络线程释放。后台 Chunk I/O 已回到固定 owner；共享缓存最终析构与普通 Chunk 数据面的内存归属差距仍见 `thread-memory.md`。
 
 PaxosRoot 使用递增轮次和带随机启动身份的 proposer 构成 ballot，以单副本读状态、条件追加实现 promise/accept。普通 slot 选定 Manifest ID；最后一个 slot 也可以选定指向新 Root 的终止转移记录。阶段推进要求三个不同固定副本的有效确认；Prepare 恢复最高 accepted 值，不能用新的 Manifest 覆盖已选定的值。成功后追加 chosen 协议标记，稳定状态的恢复不反复写入所有历史 slot；丢失标记时仍按 Paxos 恢复。
 
@@ -109,7 +113,7 @@ WriteBatch 支持 `Put/Delete/Clear/Count/Empty/Contains`，同一 key 多次出
 
 默认 `ReadOptions` 使用 `Linearizable`：KV Get/Scan 先检查 leader、有效读 Lease 并保存 term，读取 FSM 后再次检查角色、Lease 和 term，全部通过才返回。Blob 元数据查询只在读取 FSM 前检查 leader 和 Lease。两条路径均为本地检查，不再为每条查询写心跳。显式 `Local` / `allow_stale` 保留 follower 陈旧读；刚启动尚未恢复或 apply 失败时 Local 也不可读。Scan 每页独立检查，不提供跨页快照。完整协议、时钟条件和升级边界见 [读 Lease](fha-read-lease.md)。
 
-这是类似 RocksDB 常用操作的 C++ 封装，没有依赖 RocksDB，也没有实现其 ABI、线程安全共享 DB、Column Family、事务、MVCC Iterator 或内存读快照。DB 借用 FHA Instance，后者必须活得更久；上层 ShardService 按 `Instance → DB → meta::Shard` 创建、反序销毁，均在同一个固定 OS 线程上。跨 shard 原子写、自动 leader 重定向和异步写接口尚未提供，checkpoint 已支持分段写入，恢复仍需与快照大小成比例的内存，见 [性能与回收](fha-performance.md)。
+这是类似 RocksDB 常用操作的 C++ 封装，没有依赖 RocksDB，也没有实现其 ABI、线程安全共享 DB、Column Family、事务、MVCC Iterator 或内存读快照。DB 借用 FHA Instance，后者必须活得更久；上层 ShardService 按 `Instance → DB → meta::Shard` 创建、反序销毁，均在同一个固定 OS 线程上。跨 shard 原子写和 KV 层的自动 leader 重定向尚未提供；业务异步入口与同步等待适配器见 [异步接口](async-data-path.md)，checkpoint 已支持分段写入，恢复仍需与快照大小成比例的内存，见 [性能与回收](fha-performance.md)。
 
 普通 Put 和不同 key 的纯 Put 批次继续生成原有 `FKS1` Set/Batch Set 格式；Delete 或含重复 key 的批次使用新增 opcode 3，附每项 Put/Delete 类型。新程序兼容旧日志与快照；首次使用这些新操作前须升级承载该 shard 的全部 FMaster，旧程序不能解析 opcode 3。KV 层负责编码，业务无需了解字节格式。
 
@@ -117,20 +121,18 @@ WriteBatch 支持 `Put/Delete/Clear/Count/Empty/Contains`，同一 key 多次出
 
 所有记录继续使用 `FJM1 | operation:u8 | payload_length:u32 | payload | CRC32`。外层类型由公开的 `JournalOperation` 定义；用户命令里的 `FKS1` Put/Delete/Batch 属于 KV 自己的类型空间，FHA 不解释它们。
 
-| 日志外层类型 | 编号 | 内容 | 处理方 |
-|---|---:|---|---|
-| UserCommand | 4 | 新的用户 LSN + 原始 command | 提交后必须进入 `Fsm::apply` |
-| Heartbeat | 6 | 最近已提交的用户 LSN | FHA 更新日志进度 |
-| CheckpointBarrier | 11 | 快照覆盖的用户 LSN | FHA 记录 checkpoint 边界 |
-| StepDown | 12 | 最近已提交的用户 LSN | FHA 结束当前写入代次 |
+| 位置 | 类型 | 内容 |
+|---|---|---|
+| Log | UserCommand=4 | 新的业务 LSN + command，提交后进入 FSM apply |
+| Log | Heartbeat=6 | 最近业务 LSN；物理日志位置增长，用于续约 |
+| Manifest | Control=18 / ControlCommitted=19 | 控制命令及其提交证明 |
+| Manifest | CheckpointDigest=20 | checkpoint 命令 ID、快照长度和 CRC32C |
 
-例如物理日志顺序可以是 `Put(LSN=1) → Heartbeat(1) → CheckpointBarrier(1) → Delete(LSN=2) → StepDown(2)`。用户 LSN 只在用户命令上增加；内部控制记录依靠 LogChunk 序号和字节位置排序，不制造 FSM LSN 空洞。用户的 Put、Delete 和整批 WriteBatch 都通过 propose，在多数派持久化后调用 apply，apply 成功后才确认；follower/选主恢复重放未被 checkpoint 覆盖的用户命令。Get/Scan 是读操作，不进入 apply。
+Checkpoint、StepDown、TransferLeader、ChangeMember 统一走 Manifest。Checkpoint 带 `at_lsn=N`，主备在 apply(N) 后、apply(N+1) 前各自生成本地快照；其他三种不带 LSN，确认后立即处理。只有 leader 发布共享快照。命令意图不等于快照完成，必须发布完整 CheckpointSet 才能回收旧 WAL。
 
-CheckpointBarrier 只是持久意图，不表示快照已经完成。当前 owner 串行取得 FSM 快照，先追加 barrier，再流式写入并封存多个 CheckpointChunk，最后发布完整 CheckpointSet 引用。只有引用发布后才采用这个 checkpoint。追尾遇到 barrier 不调用用户 apply，也不重新触发一次 snapshot；恢复由 checkpoint 的 `restore` 和后续用户日志的 `apply` 完成。
+`StepDown` 先撤销本地主写，再发布终止意图，失败或丢回复也保持退主。指定接班节点使用 `TransferLeader` RPC / CLI，目标 follower 发现 Manifest 意图后执行正常选主和 Lease 排空流程。FMaster 调度器采用这条链路。
 
-`Instance::step_down()` / `StepDown` RPC / `fha_cli HOST:PORT step-down SHARD` 先停止本地主写，再将退主记录提交到多数派。即使写入失败或确认丢失，也保持本地退主，禁止在不确定位置继续写。退主后的同一代日志不能追加任何记录，接管必须通过新的 Paxos 选主和 Manifest。退主不是指定接班节点或永久禁选；开启自动选主时，本节点经过正常超时后仍可能再次当选。
-
-内部类型、载荷长度和引用的用户 LSN 都严格校验，未知类型或 StepDown 后还有日志会拒绝恢复，不能静默跳过。新程序读取旧日志；旧程序不认识 11/12，因此启用新版 checkpoint/退主写入前应升级同一 shard 的所有 FMaster 读写节点。原 Put 和旧日志的字节编码保持不变。
+新 Manifest 使用 HeaderV4，旧 Log 控制记录保留读取兼容；升级边界、编码、执行队列、幂等恢复和本地快照目录见 [Manifest 控制命令](fha-manifest-controls.md)。业务 LSN 只在用户命令上增加，不因内部控制出现 FSM LSN 空洞。
 
 ## Propose 与状态机
 
@@ -150,11 +152,11 @@ Propose(shard, key, value)
 
 follower 定时读取已选定 Manifest 及其日志，只应用多数派确认的完整连续记录。单个副本提前写入的尾部不能直接进入 follower FSM。日志滚动时继续读取前后 LogChunk；有 checkpoint 时恢复其覆盖的状态，再应用后续日志。已应用的 LSN 不重复执行，较旧的观察结果或 checkpoint 不会使本地状态回退。此过程不写日志、不封存 Chunk，也不会发起 Prepare/Accept；选主另走接管流程。
 
-“多数派确认”可以由三个副本上相同的完整记录直接证明，也可以由随后发布的心跳/checkpoint barrier/退主携带的 LSN、checkpoint 引用或下一个 LogChunk 的起始 LSN 证明：协议仅在此前的日志追加成功后才允许发布这些记录。追尾仍要求至少三个副本响应并校验它们的前缀相容，因此两个投票节点失联、可读副本集合变化时，不必要求所有旧日志再次同时出现在当前三个可读副本上。没有确认依据的少数派尾部保持未应用。
+“多数派确认”可以由三个副本上相同的完整记录直接证明，也可以由随后发布的心跳携带的 LSN、checkpoint 引用或下一个 LogChunk 的起始 LSN 证明：协议仅在此前的日志追加成功后才允许发布这些记录。追尾仍要求至少三个副本响应并校验它们的前缀相容，因此两个投票节点失联、可读副本集合变化时，不必要求所有旧日志再次同时出现在当前三个可读副本上。没有确认依据的少数派尾部保持未应用。
 
 `LocalGet(shard, key)` 返回本地 FSM 的 `found`、`value` 和 `last_applied`，leader 和 follower 均可调用。它允许陈旧结果，不提供线性一致性；刚启动尚未完成恢复或 FSM apply 失败时返回不可用。`status` 中的 `last_applied` 是已完成 apply 的位置，`leader` 和剩余检测窗口均不能作为强一致读取凭证。
 
-`Snapshot(shard)` 只允许 leader 调用，从当前 FSM 生成快照，先将其精确 `last_applied` 作为 CheckpointBarrier 写入日志，再写入 CheckpointChunk 并发布 Manifest 引用。快照不增加业务 LSN。重启和选主先恢复 checkpoint、重放后续日志，完成 FSM 恢复后才允许 leader 提交。
+`Snapshot(shard)` 只允许 leader 调用，先封存旧 Log，将精确 `last_applied` 写成 Manifest 控制命令，再发布新 LogRef；主备在同一 LSN 生成快照，leader 写入 CheckpointChunk 并发布完整引用。快照不增加业务 LSN。重启和选主先恢复 checkpoint、重放后续日志，完成 FSM 恢复后才允许 leader 提交。
 
 C++ 接口在 `src/fha/fha_fsm.hpp` 与 `src/fha/fha_instance.hpp`：
 
@@ -197,7 +199,7 @@ seq_id 仍为非零 **48 位**，没有增加 shard 位段。每个 shard 从自
 
 FHA 模式下，`AllocateChunks` 省略 `start_cursor` 时使用 Blob 已保存的 `next_cursor`。显式传入当前 next_cursor 可继续分配；传入已提交批次的起点且数量一致则返回原批次，PG 后续新增绑定不会改写这些 ID。其他游标或已用批次的不同数量返回冲突。SDK、CLI 和分页示例见 [Space 与 PG](spaces.md)。
 
-`GetBlob` 和 `ListBlobChunks` 默认要求 leader 先成功写入一次多数派日志心跳作为读取屏障，再读取已应用的 Blob 状态。`LocateChunk` 也执行这个屏障，并要求 ID 在 Blob 清单中真实登记。两种 Blob 查询可用 `allow_stale=true`（CLI 为 `--stale`）读取本地 follower 状态，返回 `applied_lsn` 和本地角色；刚启动未恢复完成时仍不可读。分页每次建立各自的读取点，不提供跨多页快照。通用 `LocalGet`/`fha_cli get` 仍始终是本地读。
+`GetBlob` 和 `ListBlobChunks` 默认在读 FSM 前检查 leader 和有效读 Lease。`LocateChunk` 也执行同样检查，并要求 ID 在 Blob 清单中真实登记。两种 Blob 查询可用 `allow_stale=true`（CLI 为 `--stale`）读取本地 follower 状态，返回 `applied_lsn` 和本地角色；刚启动未恢复完成时仍不可读。分页每次建立各自的读取点，不提供跨多页快照。通用 `LocalGet`/`fha_cli get` 仍始终是本地读。
 
 本地 `spaces.pb` 一旦启用 Blob 目录，就用 `FSPACE05`（同时复制配置时为 `FSPACE06`）持久保存 FHA 所有权标记，阻止以后重启改走旧分配器而重复发号。已有旧式 `reserved_blob_sequence > 0` 的目录不能直接启用 FHA：旧记录没有准确的逐 Blob/Chunk 历史，需要显式迁移，本版没有迁移工具。未启用 FHA 的新旧分配接口保持原行为，新 Blob 查询接口则要求 FHA。
 
@@ -221,13 +223,13 @@ Blob 保存创建时的 Space 身份和规格，续分配/定位发现内存投�
 
 ## 日志心跳与自动选主
 
-主节点在固定 shard 工作线程上定期向当前 LogChunk 追加心跳，默认间隔 **100 ms**，仍要求 3/5 持久化确认。心跳是独立类型的完整记录，不增加业务 LSN，重放时校验后跳过。正常路径只发送新记录及其期望 offset；不修改 PaxosChunk，不需要重新读取整块日志。心跳失败则停止本轮主节点服务。
+主节点在固定 shard 工作线程上检查续约；默认最近 **100 ms** 没有成功用户日志写时，才向当前 LogChunk 追加心跳，仍要求 3/5 持久化确认。重复心跳抑制从确认时间计算，读 Lease 仍从发送时间计算。心跳是独立类型的完整记录，不增加业务 LSN，重放时校验后跳过。正常路径只发送新记录及其期望 offset；不修改 PaxosChunk，不需要重新读取整块日志。心跳失败则停止本轮主节点服务。
 
 单个存储位置失败不会让后续心跳反复选主。每个普通元数据 Chunk 独立保存本地可写位置集合；失败或丢回复的位置不再参与该 Chunk 的后续追加，只有新 Chunk 才重新尝试配置中的全部位置。集合缩小不会降低 quorum：剩余两份确认仍然失败且不 apply。新 leader 创建新的 Manifest/Log，不恢复旧 Chunk 的本地追加状态。
 
 LogChunk 的轮换目标为 `min(4 MiB, 配置容量)`，计入 FJM1 帧头、LSN、载荷与校验和。下一条完整记录将越过目标时先封存旧日志的 quorum，再发布新 LogRef、写新日志，不拆分 entry。为兼容既有请求上限，单条超过 4 MiB 但不超过配置容量的记录单独占一块，下一次追加再轮换。Manifest 容量接近轮换水位时才需要新世代，并预留 LogRef/CheckpointRef 的空间；FSM Checkpoint 使用分段封存和整组引用发布，见 [性能与回收](fha-performance.md)。
 
-follower 默认每隔 100 ms 只读追尾并 apply，然后观察已选定 Manifest、当前 LogChunk 的 ID 和长度来更新进度。KV 模式需要读取日志正文；当前会扫描所需 Manifest 和日志，没有实现按 offset 增量读取或游标缓存。旧的任意字节模式只观察长度，使用 `Read(head_only=true)` RPC，返回容量、封存状态和逻辑长度；存储端仍扫描校验文件，尚未实现常数时间的长度缓存。
+follower 默认每隔 100 ms 只读追尾并 apply，然后观察已选定 Manifest、当前 LogChunk 的 ID 和长度来更新进度。KV 模式需要读取增量日志正文；保存已验证 Manifest 前缀和 Log 游标，只读取新增字节。旧的任意字节模式只观察长度，使用 `Read(head_only=true)` RPC，返回容量、封存状态和逻辑长度；存储端已有 FD、长度和定位索引缓存，冷加载仍校验文件。
 
 只有多数派可确认的进度增长才更新本地计时器：
 
@@ -247,7 +249,7 @@ progress = (root slot, LogChunk 序号, 多数派前缀长度)
 
 ## 初始化、接管和持久化顺序
 
-首次部署的 seed root 必须显式 `bootstrap`，要求五个节点可访问，且各自的 root 不存在或为空。已有历史则拒绝 bootstrap。ChangeMember 使用独立的目标准备流程：先在新配置中确认至少三个有持久化创建保护的 Root 文件，再写旧日志意图、选定旧 Root 终止记录，最后在新 Root 选定 Manifest。普通竞选和读取不会自动重建丢失的投票历史；失去本地历史的节点不能作为空白投票副本重新加入。单个根文件丢失或成员替换使用 ChangeMember，不能直接重建旧根。新建 Paxos 根持久化 `.paxos` 创建保护文件，根丢失后普通 Create、bootstrap 和 journal repair 均不能将其补成空白投票者。整盘丢失时不能将空盘直接复用为旧成员身份。
+首次部署的 seed root 必须显式 `bootstrap`，要求五个节点可访问，且各自的 root 不存在或为空。已有历史则拒绝 bootstrap。ChangeMember 使用独立的目标准备流程：先在新配置中确认至少三个有持久化创建保护的 Root 文件，再写旧 Manifest 意图、选定旧 Root 终止记录，最后在新 Root 选定 Manifest。普通竞选和读取不会自动重建丢失的投票历史；失去本地历史的节点不能作为空白投票副本重新加入。单个根文件丢失或成员替换使用 ChangeMember，不能直接重建旧根。新建 Paxos 根持久化 `.paxos` 创建保护文件，根丢失后普通 Create、bootstrap 和 journal repair 均不能将其补成空白投票者。整盘丢失时不能将空盘直接复用为旧成员身份。
 
 竞选者先生成唯一 Manifest ID，在多数派写入包含前驱 Manifest 的头部，再通过 Paxos 竞争新的 root slot。只有自己的 Manifest 被选中才激活：
 

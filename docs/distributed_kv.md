@@ -48,6 +48,10 @@ Space 按名称、规格和初始 PG 数幂等；Pool 按名称、绑定 Space �
 
 ## SDK 与 bRPC 接口
 
+业务主接口为 `PutAsync/DeleteAsync/WriteAsync/GetAsync/ScanAsync` 和 Blob API 的 `_async` 版本；原有名字是同步等待适配器。固定 owner 驱动、生命周期和并发示例见 [异步数据路径](async-data-path.md)。
+
+Blob / KV 写在 propose 前获取内存行锁，覆盖读改写、去重判断直到 quorum 与 FSM apply 完成。同一行后续请求注册 FIFO 等待者并挂起，不阻塞 owner 线程；释放时唤醒下一个操作。批量写统一排序取锁，Blob 分配和定稿按 Blob 串行更新。不同 key 可并发准备和排队，同一 FHA 日志仍按序提交；去重回执使用提交时确定的实际 LSN。详细范围见 [异步行锁](async-data-path.md#blob--kv-异步行锁)。
+
 `src/sdk/fmeta_distributed_client.hpp` 提供 Pool 级 SDK，自动从 FMaster 查询配置并缓存路由、复用 bRPC channel。正常缓存命中的访问直接发给 FMeta。
 
 ```cpp

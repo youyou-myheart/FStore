@@ -14,29 +14,24 @@ public:
     const std::string& id() const noexcept { return route_.chunk_id(); }
     ChunkId decoded_id() const { return ChunkId::parse(id()); }
     const master::wire::ChunkRoute& route() const noexcept { return route_; }
-    State create() const { writable(); return replicas_->create_chunk(id(), route_.space().spec().chunk_size()); }
-    AppendResult append(std::uint64_t offset, const butil::IOBuf& data, std::uint32_t wait_ms) const {
-        writable();
-        return replicas_->append(id(), offset, data, wait_ms);
+    State create() const { return create_async().get(); }
+    AppendResult append(std::uint64_t offset, const butil::IOBuf& data, std::uint32_t wait_ms) const { return append_async(offset, data, wait_ms).get(); }
+    AppendResult append(std::uint64_t offset, std::string_view data, std::uint32_t wait_ms) const { return append_async(offset, std::string(data), wait_ms).get(); }
+    butil::IOBuf read(std::uint64_t offset, std::size_t length) const { return read_async(offset, length).get(); }
+    std::vector<ReplicaReadResult> read_replicas(std::uint64_t offset, std::size_t length) const { return read_replicas_async(offset, length).get(); }
+    std::uint64_t freeze(std::uint64_t expected_length) const { return freeze_async(expected_length).get(); }
+    std::uint64_t sync(std::optional<std::uint64_t> expected_length = std::nullopt) const { return sync_async(expected_length).get(); }
+    async::Task<State> create_async() const { writable(); return replicas_->create_chunk_async(id(), route_.space().spec().chunk_size()); }
+    async::Task<AppendResult> append_async(std::uint64_t offset, butil::IOBuf data, std::uint32_t wait_ms) const {
+        writable(); return replicas_->append_async(id(), offset, std::move(data), wait_ms);
     }
-    AppendResult append(std::uint64_t offset, std::string_view data, std::uint32_t wait_ms) const {
-        writable();
-        return replicas_->append(id(), offset, data, wait_ms);
+    async::Task<AppendResult> append_async(std::uint64_t offset, std::string data, std::uint32_t wait_ms) const {
+        writable(); return replicas_->append_async(id(), offset, std::move(data), wait_ms);
     }
-    butil::IOBuf read(std::uint64_t offset, std::size_t length) const {
-        readable(offset, length);
-        return replicas_->read_chunk(id(), offset, length);
-    }
-    std::vector<ReplicaReadResult> read_replicas(std::uint64_t offset, std::size_t length) const {
-        readable(offset, length);
-        return replicas_->read_replicas(id(), offset, length);
-    }
-    std::uint64_t freeze(std::uint64_t expected_length) const {
-        return replicas_->freeze_chunk(id(), expected_length);
-    }
-    std::uint64_t sync(std::optional<std::uint64_t> expected_length = std::nullopt) const {
-        return replicas_->sync_chunk(id(), expected_length);
-    }
+    async::Task<butil::IOBuf> read_async(std::uint64_t offset, std::size_t length) const { readable(offset, length); return replicas_->read_chunk_async(id(), offset, length); }
+    async::Task<std::vector<ReplicaReadResult>> read_replicas_async(std::uint64_t offset, std::size_t length) const { readable(offset, length); return replicas_->read_replicas_async(id(), offset, length); }
+    async::Task<std::uint64_t> freeze_async(std::uint64_t expected_length) const { return replicas_->freeze_chunk_async(id(), expected_length); }
+    async::Task<std::uint64_t> sync_async(std::optional<std::uint64_t> expected_length = std::nullopt) const { return replicas_->sync_chunk_async(id(), expected_length); }
 private:
     friend class SpaceClient;
     void writable() const {
@@ -102,7 +97,19 @@ public:
                                std::string_view request_id = {}) const;
     SpaceChunk open_chunk(std::string_view id) const;
     master::wire::FinalizeChunkResponse finalize_chunk(std::string_view id, std::uint64_t length, bool freeze_pending) const;
+    async::Task<std::vector<SpaceChunk>> allocate_chunks_async(std::uint32_t count) const;
+    async::Task<CreatedBlob> create_blob_async(std::uint32_t preallocate_chunks = 1, std::string request_id = {}, std::optional<std::uint32_t> shard_id = std::nullopt) const;
+    async::Task<std::vector<master::wire::Blob>> allocate_blobs_async(std::uint32_t count, std::string request_id = {}, std::optional<std::uint32_t> shard_id = std::nullopt) const;
+    async::Task<master::wire::Blob> allocate_blob_async(std::string request_id = {}, std::optional<std::uint32_t> shard_id = std::nullopt) const;
+    async::Task<ChunkBatch> allocate_chunks_async(std::uint64_t seq_id, std::uint64_t start_cursor, std::uint32_t count, std::string request_id = {}) const;
+    async::Task<ChunkBatch> allocate_chunks_async(std::uint64_t seq_id, std::uint32_t count, std::string request_id = {}) const;
+    async::Task<master::wire::GetBlobResponse> get_blob_async(std::uint64_t seq_id, bool allow_stale = false) const;
+    async::Task<master::wire::ListBlobChunksResponse> list_blob_chunks_async(std::uint64_t seq_id, std::optional<std::uint64_t> after_cursor = std::nullopt, std::uint32_t limit = 100, bool allow_stale = false) const;
+    async::Task<SpaceChunk> allocate_chunk_async() const;
+    async::Task<SpaceChunk> open_chunk_async(std::string id) const;
+    async::Task<master::wire::FinalizeChunkResponse> finalize_chunk_async(std::string id, std::uint64_t length, bool freeze_pending) const;
 private:
+    async::Task<ChunkBatch> allocate_chunks_impl_async(std::uint64_t seq_id, std::optional<std::uint64_t> start_cursor, std::uint32_t count, std::string request_id) const;
     struct ReplicaPool;
     SpaceChunk make_chunk(master::wire::ChunkRoute route, const std::vector<std::string>& endpoints) const;
     ChunkBatch allocate_chunks_impl(std::uint64_t seq_id, std::optional<std::uint64_t> start_cursor,

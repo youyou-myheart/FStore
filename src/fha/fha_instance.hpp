@@ -19,6 +19,9 @@ struct InstanceStatus {
     std::string root_id;
     std::uint64_t config_epoch = 0;
     std::array<std::string, 5> members;
+    std::uint64_t local_checkpoint_lsn = 0, local_checkpoint_bytes = 0, control_commands_executed = 0;
+    std::uint32_t local_checkpoint_crc = 0;
+    std::string local_checkpoint_id;
 };
 
 struct CampaignResult {
@@ -72,15 +75,23 @@ public:
     // failure leaves this instance a follower. A new election is required to
     // write again; the record is not delivered to the application FSM.
     void step_down();
+    void transfer_leader(const std::string& command_id, const std::string& target, const std::string& expected_manifest);
+    void configure_local_checkpoints(std::filesystem::path directory);
     // Non-mutating quorum observation for failure detection, not a read lease.
     std::optional<Progress> observe();
     // Ordinary quorum tail is read-only. A durable membership intent/redirect
-    // can trigger helper completion of that transfer before ordered FSM apply.
+    // triggers helper completion; a targeted transfer intent triggers campaign.
+    // Checkpoint controls generate local artifacts at the exact apply boundary.
     std::optional<Progress> catch_up();
     // Acknowledges only after quorum-durable append AND successful FSM apply.
     std::uint64_t propose(std::string_view command);
+    async::Task<std::uint64_t> propose_async(std::string command);
     // Local KV view, possibly stale; does not establish a read barrier.
     std::optional<std::string> get(std::string_view key) const;
+    async::Task<std::optional<std::string>> get_async(std::string key) const;
+    struct ScanResult { std::vector<SetEntry> entries; bool has_more; };
+    async::Task<ScanResult> scan_async(std::string prefix, std::optional<std::string> start_after,
+                                      std::size_t limit, std::size_t max_bytes = SIZE_MAX) const;
     std::vector<SetEntry> scan(std::string_view prefix, std::optional<std::string_view> start_after,
                                std::size_t limit, std::size_t max_bytes = SIZE_MAX, bool* has_more = nullptr) const;
     // Persists the current FSM snapshot and its exact applied LSN.
@@ -89,6 +100,7 @@ public:
     bool checkpoint_due() const;
     // Legacy opaque operations are rejected when an FSM is attached.
     std::uint64_t append(std::string_view data);
+    async::Task<std::uint64_t> append_async(std::string data);
     void checkpoint(std::string_view data);
     InstanceStatus status() const;
     bool has_kv_fsm() const;

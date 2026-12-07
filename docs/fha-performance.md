@@ -8,7 +8,7 @@
 - Journal 同时向五个位置发起 bRPC 写，三个成功即可推进已提交长度。每个位置仅有一个在途写，后续按 offset 排队，最多 64 条；失败或长期落后的位置退出本 Chunk，下一 Chunk 重新尝试。Paxos Prepare/Accept 协议没有改变。
 - 异步请求、请求/响应对象、日志缓冲和队列节点由固定 FHA owner 创建和销毁；完成回调只发布完成标志并唤醒 owner，不执行 delete。销毁会 Join 剩余 RPC，避免回调访问失效内存。
 - follower 保存已验证 Manifest 前缀及各 Log 的 offset/LSN，仅取新尾部。未确认数据不推进游标；apply 失败、Manifest 变更和读取失败会重建游标。若读取过程中日志刚被 GC，下次追尾重新读取当前 Manifest 并恢复新快照。
-- 近期成功的业务日志写代替重复心跳。默认 100 ms 内没有成功写才追加 Heartbeat。后一个 UserCommand 的 LSN 证明前一个用户命令已经提交，避免忙碌时缺少独立心跳而阻塞 follower apply。读 Lease 仍从发出写请求时计时，不使用收到响应时刻延长窗口。
+- 近期成功的业务日志写代替重复心跳。默认从最近一次成功确认起 100 ms 内没有成功写才追加 Heartbeat。后一个 UserCommand 的 LSN 证明前一个用户命令已经提交，避免忙碌时缺少独立心跳而阻塞 follower apply。读 Lease 仍从发出写请求时计时，不使用收到响应时刻延长窗口。
 
 ## Chunk ID 元数据分桶
 
@@ -38,7 +38,7 @@ Scan 对各桶执行 lower_bound/upper_bound，以最多 64 个栈上游标作�
 
 `Fsm::snapshot_to(sink)` 提供流式输出，KvFsm 每次最多输出 64 KiB。每段不超过 `min(4 MiB, Chunk capacity)`（含记录开销），最多 4096 段；不再受单个 8 MiB Chunk 的总快照上限限制。每段仍使用原有 Checkpoint 帧及 CRC。
 
-发布顺序：CheckpointBarrier → Manifest StagingRef 预登记每段 ID → 各段写入并封存 quorum → 新建从 `checkpoint_lsn + 1` 开始的 Log → 一条 CheckpointSet 发布完整段列表、长度和 LSN。最后的引用达到 quorum 后，旧日志和旧快照才能进入回收。中间失败会停止本世代服务；后继从已提交日志或完整快照恢复，未发布的分段不会被当成快照。StagingRef 让后继能够回收中途失败的快照段。
+发布顺序：封存旧 Log → Manifest Checkpoint 控制命令及提交 marker → 新建从 `checkpoint_lsn + 1` 开始的 Log → StagingRef 预登记各段 ID → 各段写入并封存 quorum → CheckpointDigest → CheckpointSet 发布完整段列表、长度和 LSN。主备各自在指定 LSN 生成本地快照并比较摘要，见 [Manifest 控制命令](fha-manifest-controls.md)。最后的引用达到 quorum 后，旧日志和旧快照才能进入回收。中间失败会停止本世代服务；后继从已提交日志或完整快照恢复，未发布的分段不会被当成快照。StagingRef 让后继能够回收中途失败的快照段。
 
 新操作号：CheckpointSet=15、BaseCheckpointSet=16、StagingRef=17。旧版本遇到新操作会拒绝解析；启用前应升级 FHA 读写端和 FServer/FMaster 的回收协议，不能将生成新格式的数据降级给旧版本读取。
 

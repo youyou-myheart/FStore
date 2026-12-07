@@ -18,6 +18,18 @@ template<class Response, class Fn> void complete(google::protobuf::Closure* done
     catch (const std::invalid_argument& error) { response->mutable_status()->set_code(wire::INVALID_ARGUMENT); response->mutable_status()->set_message(error.what()); }
     catch (const std::exception& error) { response->mutable_status()->set_code(wire::STORAGE_ERROR); response->mutable_status()->set_message(error.what()); }
 }
+template<class Response, class Fn>
+void dispatch(meta::Runtime& runtime, google::protobuf::Closure* done, Response* response, Fn fn) {
+    bool acquired = false;
+    try {
+        auto& service = runtime.acquire_call(); acquired = true;
+        fn(service, chunkstore::rpc::Completion{done, &runtime, [](void* p) noexcept { static_cast<meta::Runtime*>(p)->release_call(); }});
+        return;
+    } catch (const chunkstore::master::Error& error) { response->mutable_status()->set_code(error.code()); response->mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response->mutable_status()->set_code(wire::STORAGE_ERROR); response->mutable_status()->set_message(error.what()); }
+    if (acquired) runtime.release_call();
+    if (done) done->Run();
+}
 class Sync final : public meta::wire::FConfigSyncService {
     meta::Runtime& runtime_;
 public:
@@ -36,7 +48,7 @@ public:
     }
 #define DATA_RPC(Method, method) \
     void Method(google::protobuf::RpcController*, const wire::Method##Request* request, wire::Method##Response* response, google::protobuf::Closure* done) override { \
-        complete(done, response, [&] { meta::Runtime::Call call(runtime_); call.control().method(*request, *response); }); \
+        dispatch(runtime_, done, response, [&](auto& service, auto completion) { service.method##_async(*request, *response, completion); }); \
     }
     DATA_RPC(CreateBlob, create_blob)
     DATA_RPC(AllocateBlobs, allocate_blobs)
@@ -47,7 +59,7 @@ public:
     DATA_RPC(LocateChunk, locate_chunk)
 #define KV_RPC(Method, method, Request, Response) \
     void Method(google::protobuf::RpcController*, const meta::wire::Request* request, meta::wire::Response* response, google::protobuf::Closure* done) override { \
-        complete(done, response, [&] { meta::Runtime::Call call(runtime_); call.control().method(*request, *response); }); \
+        dispatch(runtime_, done, response, [&](auto& service, auto completion) { service.method##_async(*request, *response, completion); }); \
     }
     KV_RPC(PutKV, put_kv, KVPutRequest, KVWriteResponse)
     KV_RPC(DeleteKV, delete_kv, KVDeleteRequest, KVWriteResponse)
@@ -72,13 +84,24 @@ public:
     FHA_RPC(ChangeMember, ChangeMemberRequest, StatusResponse)
     FHA_RPC(DrainPG, DrainPGRequest, StatusResponse)
     FHA_RPC(StepDown, ShardRequest, StatusResponse)
+    FHA_RPC(TransferLeader, TransferLeaderRequest, StatusResponse)
     FHA_RPC(Status, ShardRequest, StatusResponse)
-    FHA_RPC(Propose, ProposeRequest, DataResponse)
-    FHA_RPC(LocalGet, LocalGetRequest, LocalGetResponse)
     FHA_RPC(Snapshot, ShardRequest, DataResponse)
-    FHA_RPC(Append, DataRequest, DataResponse)
     FHA_RPC(Checkpoint, DataRequest, DataResponse)
     FHA_RPC(RouteBlob, RouteBlobRequest, RouteBlobResponse)
+#define FHA_DATA_RPC(Method, Request, Response) \
+    void Method(google::protobuf::RpcController* controller, const control::Request* request, control::Response* response, google::protobuf::Closure* done) override { \
+        bool acquired = false; \
+        try { auto& service = runtime_.acquire_call(); acquired = true; \
+            service.Method##Async(controller, request, response, {done, &runtime_, [](void* p) noexcept { static_cast<meta::Runtime*>(p)->release_call(); }}); return; \
+        } catch (const std::exception& error) { response->mutable_status()->set_code(fha_wire::UNAVAILABLE); response->mutable_status()->set_message(error.what()); } \
+        if (acquired) runtime_.release_call(); \
+        if (done) done->Run(); \
+    }
+    FHA_DATA_RPC(Propose, ProposeRequest, DataResponse)
+    FHA_DATA_RPC(LocalGet, LocalGetRequest, LocalGetResponse)
+    FHA_DATA_RPC(Append, DataRequest, DataResponse)
+#undef FHA_DATA_RPC
 #undef FHA_RPC
 };
 }

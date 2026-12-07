@@ -1,11 +1,10 @@
 #include "sdk/chunk_client.hpp"
+#include "common/rpc/async_rpc.hpp"
 #include "common/rpc/chunk_wire_state.hpp"
 #include "common/rpc/chunk_rpc_limits.hpp"
 
 #include <brpc/channel.h>
 #include <brpc/controller.h>
-#include <bthread/bthread.h>
-#include <bthread/butex.h>
 #include <butil/endpoint.h>
 
 #include <algorithm>
@@ -166,58 +165,64 @@ rpc::v1::PGInventoryResponse ChunkClient::pg_chunks(std::uint32_t pg, std::strin
     check_response(controller, response); return response;
 }
 
-State ChunkClient::create_chunk(std::string_view id, std::uint64_t capacity) const {
+State ChunkClient::create_chunk(std::string_view id, std::uint64_t capacity) const { return create_chunk_async(std::string(id), capacity).get(); }
+async::Task<State> ChunkClient::create_chunk_async(std::string id, std::uint64_t capacity) const {
     wire::CreateRequest request;
     wire::CreateResponse response;
     brpc::Controller controller;
     request.set_chunk_id(std::string(id));
     request.set_pg_epoch(impl_->pg_epoch);
     request.set_capacity(capacity);
-    impl_->stub.CreateChunk(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.CreateChunk(&controller, &request, &response, done); });
     check_response(controller, response);
     if (response.capacity() != capacity) {
         throw RpcError(EPROTO, "create response capacity mismatch");
     }
-    return response_state(response);
+    co_return response_state(response);
 }
 
 AppendResult ChunkClient::append(std::string_view id, std::uint64_t offset,
-                                 std::string_view data, std::uint32_t wait_timeout_ms) const {
-    return append(id, offset, append_buffer(data), wait_timeout_ms);
+                                 std::string_view data, std::uint32_t wait_timeout_ms) const { return append_async(std::string(id), offset, std::string(data), wait_timeout_ms).get(); }
+async::Task<AppendResult> ChunkClient::append_async(std::string id, std::uint64_t offset, std::string data, std::uint32_t wait_timeout_ms) const {
+    co_return co_await append_async(std::move(id), offset, append_buffer(data), wait_timeout_ms);
 }
 
 AppendResult ChunkClient::append(std::string_view id, std::uint64_t offset,
-                                 const butil::IOBuf& data, std::uint32_t wait_timeout_ms) const {
+                                 const butil::IOBuf& data, std::uint32_t wait_timeout_ms) const { return append_async(std::string(id), offset, data, wait_timeout_ms).get(); }
+async::Task<AppendResult> ChunkClient::append_async(std::string id, std::uint64_t offset, butil::IOBuf data, std::uint32_t wait_timeout_ms) const {
     check_append(data.size(), wait_timeout_ms);
     wire::AppendResponse response;
     brpc::Controller controller;
     auto request = append_request(id, offset, data.size(), wait_timeout_ms);
     request.set_pg_epoch(impl_->pg_epoch);
     prepare_append(controller, data, impl_->timeout_ms, wait_timeout_ms);
-    impl_->stub.Append(&controller, &request, &response, nullptr);
-    return append_result(controller, response, offset, data.size());
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.Append(&controller, &request, &response, done); });
+    co_return append_result(controller, response, offset, data.size());
 }
 
-std::uint64_t ChunkClient::sync_chunk(std::string_view id, std::optional<std::uint64_t> expected_length) const {
+std::uint64_t ChunkClient::sync_chunk(std::string_view id, std::optional<std::uint64_t> expected_length) const { return sync_chunk_async(std::string(id), expected_length).get(); }
+async::Task<std::uint64_t> ChunkClient::sync_chunk_async(std::string id, std::optional<std::uint64_t> expected_length) const {
     wire::SyncRequest request;
     wire::SyncResponse response;
     brpc::Controller controller;
     request.set_chunk_id(std::string(id));
     request.set_pg_epoch(impl_->pg_epoch);
     if (expected_length) request.set_expected_length(*expected_length);
-    impl_->stub.SyncChunk(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.SyncChunk(&controller, &request, &response, done); });
     check_response(controller, response);
     if (expected_length && response.length() != *expected_length) throw RpcError(EPROTO, "sync response length mismatch");
-    return response.length();
+    co_return response.length();
 }
 
 butil::IOBuf ChunkClient::read_chunk(std::string_view id, std::uint64_t offset,
-                                      std::size_t length) const {
-    return read_with_state(id, offset, length).data;
+                                      std::size_t length) const { return read_chunk_async(std::string(id), offset, length).get(); }
+async::Task<butil::IOBuf> ChunkClient::read_chunk_async(std::string id, std::uint64_t offset, std::size_t length) const {
+    co_return (co_await read_with_state_async(std::move(id), offset, length)).data;
 }
 
 ChunkClient::ReadResult ChunkClient::read_with_state(std::string_view id, std::uint64_t offset,
-                                                      std::size_t length) const {
+                                                      std::size_t length) const { return read_with_state_async(std::string(id), offset, length).get(); }
+async::Task<ChunkClient::ReadResult> ChunkClient::read_with_state_async(std::string id, std::uint64_t offset, std::size_t length, async::Cancellation* cancellation) const {
     check_size(length);
     wire::ReadRequest request;
     wire::ReadResponse response;
@@ -226,70 +231,75 @@ ChunkClient::ReadResult ChunkClient::read_with_state(std::string_view id, std::u
     request.set_pg_epoch(impl_->pg_epoch);
     request.set_offset(offset);
     request.set_length(length);
-    impl_->stub.ReadChunk(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.ReadChunk(&controller, &request, &response, done); }, cancellation);
     check_read_response(controller, response, length);
     butil::IOBuf result;
     result.swap(controller.response_attachment());
-    return {std::move(result), read_state(response)};
+    co_return {std::move(result), read_state(response), response.has_frozen() ? std::optional(response.frozen()) : std::nullopt};
 }
 
-std::uint64_t ChunkClient::delete_chunk(std::string_view id) const {
+std::uint64_t ChunkClient::delete_chunk(std::string_view id) const { return delete_chunk_async(std::string(id)).get(); }
+async::Task<std::uint64_t> ChunkClient::delete_chunk_async(std::string id) const {
     wire::ChunkRequest request;
     wire::DeleteResponse response;
     brpc::Controller controller;
     request.set_chunk_id(std::string(id));
     request.set_pg_epoch(impl_->pg_epoch);
-    impl_->stub.DeleteChunk(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.DeleteChunk(&controller, &request, &response, done); });
     check_response(controller, response);
-    return response.deleted_at_ns();
+    co_return response.deleted_at_ns();
 }
 
-State ChunkClient::restore_chunk(std::string_view id, std::uint64_t deleted_at_ns) const {
+State ChunkClient::restore_chunk(std::string_view id, std::uint64_t deleted_at_ns) const { return restore_chunk_async(std::string(id), deleted_at_ns).get(); }
+async::Task<State> ChunkClient::restore_chunk_async(std::string id, std::uint64_t deleted_at_ns) const {
     wire::RestoreRequest request;
     wire::RestoreResponse response;
     brpc::Controller controller;
     request.set_chunk_id(std::string(id));
     request.set_pg_epoch(impl_->pg_epoch);
     request.set_deleted_at_ns(deleted_at_ns);
-    impl_->stub.RestoreChunk(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.RestoreChunk(&controller, &request, &response, done); });
     check_response(controller, response);
-    return response_state(response);
+    co_return response_state(response);
 }
 
-std::uint64_t ChunkClient::freeze_chunk(std::string_view id) const {
+std::uint64_t ChunkClient::freeze_chunk(std::string_view id) const { return freeze_chunk_async(std::string(id)).get(); }
+async::Task<std::uint64_t> ChunkClient::freeze_chunk_async(std::string id) const {
     wire::ChunkRequest request;
     wire::FreezeResponse response;
     brpc::Controller controller;
     request.set_chunk_id(std::string(id));
     request.set_pg_epoch(impl_->pg_epoch);
-    impl_->stub.FreezeChunk(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.FreezeChunk(&controller, &request, &response, done); });
     check_response(controller, response);
-    return response.length();
+    co_return response.length();
 }
 
-std::uint64_t ChunkClient::freeze_chunk(std::string_view id, std::uint64_t expected_length) const {
+std::uint64_t ChunkClient::freeze_chunk(std::string_view id, std::uint64_t expected_length) const { return freeze_chunk_async(std::string(id), expected_length).get(); }
+async::Task<std::uint64_t> ChunkClient::freeze_chunk_async(std::string id, std::uint64_t expected_length) const {
     wire::FreezeAtLengthRequest request;
     wire::FreezeResponse response;
     brpc::Controller controller;
     request.set_chunk_id(std::string(id));
     request.set_pg_epoch(impl_->pg_epoch);
     request.set_expected_length(expected_length);
-    impl_->stub.FreezeChunkAtLength(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.FreezeChunkAtLength(&controller, &request, &response, done); });
     check_response(controller, response);
     if (response.length() != expected_length) throw RpcError(EPROTO, "freeze response length mismatch");
-    return response.length();
+    co_return response.length();
 }
 
 std::uint64_t ChunkClient::seal_chunk(std::string_view id, std::uint64_t recovery_token,
-                                     std::optional<std::uint64_t> expected_length) const {
+                                     std::optional<std::uint64_t> expected_length) const { return seal_chunk_async(std::string(id), recovery_token, expected_length).get(); }
+async::Task<std::uint64_t> ChunkClient::seal_chunk_async(std::string id, std::uint64_t recovery_token, std::optional<std::uint64_t> expected_length) const {
     if (!recovery_token) throw std::invalid_argument("SealChunk requires a recovery token");
     wire::SealChunkRequest request; wire::SealResponse response; brpc::Controller controller;
     request.set_chunk_id(std::string(id)); request.set_recovery_token(recovery_token);
     if (expected_length) request.set_expected_length(*expected_length);
-    impl_->stub.SealChunk(&controller, &request, &response, nullptr);
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.SealChunk(&controller, &request, &response, done); });
     check_response(controller, response);
     if (expected_length && response.length() != *expected_length) throw RpcError(EPROTO, "seal response length mismatch");
-    return response.length();
+    co_return response.length();
 }
 
 namespace {
@@ -339,329 +349,185 @@ ReplicatedChunkClient::ReplicatedChunkClient(const std::vector<std::string>& end
 }
 
 template<class Operation>
-auto ReplicatedChunkClient::commit(const Operation& operation, std::size_t required) const {
-    using Value = std::invoke_result_t<Operation, const ChunkClient&, std::size_t>;
-    struct Call {
-        const ChunkClient* client;
-        const Operation* operation;
-        std::size_t index;
-        Value value{};
-        std::exception_ptr error;
-        bthread_t thread{};
-        bool started = false;
-    };
-    std::vector<Call> calls(nodes_.size());
-    auto run = [](void* arg) -> void* {
-        auto& call = *static_cast<Call*>(arg);
-        try {
-            call.value = (*call.operation)(*call.client, call.index);
-        } catch (...) {
-            call.error = std::current_exception();
-        }
-        return nullptr;
-    };
-    // Allocate before launching. The calling thread handles the last replica.
-    for (std::size_t i = 0; i < calls.size(); ++i) {
-        auto& call = calls[i];
-        call.client = nodes_[i].client.get();
-        call.operation = &operation;
-        call.index = i;
-        if (i + 1 < calls.size()) {
-            call.started = bthread_start_background(&call.thread, nullptr, run, &call) == 0;
-        }
+auto ReplicatedChunkClient::commit_async(Operation operation, std::size_t required) const
+    -> async::Task<typename std::invoke_result_t<Operation, const ChunkClient&, std::size_t>::value_type> {
+    using Value = typename std::invoke_result_t<Operation, const ChunkClient&, std::size_t>::value_type;
+    std::vector<async::Task<Value>> tasks; tasks.reserve(nodes_.size());
+    std::vector<std::optional<Value>> values(nodes_.size());
+    std::vector<std::exception_ptr> errors(nodes_.size());
+    for (std::size_t i = 0; i < nodes_.size(); ++i) tasks.push_back(operation(*nodes_[i].client, i));
+    for (std::size_t i = 0; i < tasks.size(); ++i) {
+        try { values[i] = co_await tasks[i]; } catch (...) { errors[i] = std::current_exception(); }
     }
-    for (auto& call : calls) {
-        if (!call.started) run(&call);
+    if (!required) required = tasks.size();
+    for (const auto& candidate : values) {
+        if (!candidate) continue;
+        const auto matches = std::count(values.begin(), values.end(), candidate);
+        if (static_cast<std::size_t>(matches) >= required) co_return *candidate;
     }
-    for (const auto& call : calls) {
-        if (call.started) bthread_join(call.thread, nullptr);
-    }
-    if (!required) required = calls.size();
-    for (const auto& candidate : calls) {
-        if (candidate.error) continue;
-        const auto matches = std::count_if(calls.begin(), calls.end(), [&](const Call& call) {
-            return !call.error && call.value == candidate.value;
-        });
-        if (static_cast<std::size_t>(matches) >= required) return candidate.value;
-    }
-
     std::vector<ReplicaReply> replies;
-    for (std::size_t i = 0; i < calls.size(); ++i) {
-        const auto& call = calls[i];
-        replies.push_back({nodes_[i].endpoint, call.error ? "" : describe(call.value), call.error});
-    }
+    for (std::size_t i = 0; i < tasks.size(); ++i)
+        replies.push_back({nodes_[i].endpoint, values[i] ? describe(*values[i]) : "", errors[i]});
     throw ReplicaCommitError(std::move(replies));
 }
 
-butil::IOBuf ReplicatedChunkClient::read_chunk(std::string_view id, std::uint64_t offset,
-                                              std::size_t length) const {
-    check_size(length);
-    ChunkClient::ReadResult first;
-    std::exception_ptr first_error;
-    try {
-        first = nodes_.front().client->read_with_state(id, offset, length);
-        if (first.closed() || nodes_.size() == 1) return std::move(first.data);
-    } catch (...) {
-        first_error = std::current_exception();
-    }
-
-    // Each callback owns the batch until it finishes. This lets a successful
-    // read cancel pending calls and return without joining slow replicas.
-    struct Batch {
-        struct Call : google::protobuf::Closure {
-            brpc::Controller controller;
-            wire::ReadResponse response;
-            ChunkClient::ReadResult result;
-            std::exception_ptr error;
-            std::shared_ptr<Batch> owner;
-            std::atomic<bool> ready{false};
-            brpc::CallId call_id{};
-            bool started = false;
-            bool consumed = false;
-
-            void Run() override {
-                auto batch = std::move(owner);
-                try {
-                    check_read_response(controller, response, batch->request.length());
-                    result.state = read_state(response);
-                    result.data.swap(controller.response_attachment());
-                } catch (...) {
-                    error = std::current_exception();
-                }
-                ready.store(true, std::memory_order_release);
-                batch->completed->fetch_add(1, std::memory_order_release);
-                bthread::butex_wake(batch->completed);
-            }
-        };
-
-        explicit Batch(std::size_t size) : calls(size) {
-            completed = bthread::butex_create_checked<std::atomic<int>>();
-            if (!completed) throw std::bad_alloc();
-            completed->store(1, std::memory_order_relaxed);
-        }
-        ~Batch() { bthread::butex_destroy(completed); }
-
-        wire::ReadRequest request;
-        std::vector<Call> calls;
-        std::atomic<int>* completed;
-    };
-    const auto batch = std::make_shared<Batch>(nodes_.size());
-    batch->request.set_chunk_id(std::string(id));
-    batch->request.set_pg_epoch(nodes_.front().client->impl_->pg_epoch);
-    batch->request.set_offset(offset);
-    batch->request.set_length(length);
-    batch->calls.front().result = std::move(first);
-    batch->calls.front().error = first_error;
-    batch->calls.front().ready.store(true, std::memory_order_relaxed);
-
-    struct Vote {
-        std::size_t representative;
-        std::size_t count;
-    };
-    std::vector<Vote> votes;
-    votes.reserve(nodes_.size());
-    struct CancelPending {
-        const std::shared_ptr<Batch>& batch;
-        ~CancelPending() {
-            for (auto& call : batch->calls) {
-                if (call.started && !call.ready.load(std::memory_order_acquire)) {
-                    brpc::StartCancel(call.call_id);
-                }
-            }
-        }
-    } cancel{batch};
-    for (std::size_t i = 1; i < nodes_.size(); ++i) {
-        auto& call = batch->calls[i];
-        call.call_id = call.controller.call_id();
-        call.owner = batch;
-        call.started = true;
-        nodes_[i].client->impl_->stub.ReadChunk(&call.controller, &batch->request, &call.response, &call);
-    }
-
-    const auto quorum = nodes_.size() / 2 + 1;
-    std::size_t remaining = nodes_.size();
-    while (remaining != 0) {
-        const auto completed = batch->completed->load(std::memory_order_acquire);
-        for (std::size_t i = 0; i < batch->calls.size(); ++i) {
-            auto& call = batch->calls[i];
-            if (call.consumed || !call.ready.load(std::memory_order_acquire)) continue;
-            call.consumed = true;
-            --remaining;
-            if (call.error) continue;
-            if (call.result.closed()) return std::move(call.result.data);
-            const auto match = std::find_if(votes.begin(), votes.end(), [&](const Vote& vote) {
-                return batch->calls[vote.representative].result.data.equals(call.result.data);
-            });
-            if (match == votes.end()) votes.push_back({i, 1});
-            else ++match->count;
-        }
-        // Prefer any frozen response already received over the open votes.
-        for (const auto& vote : votes) {
-            if (vote.count >= quorum) return std::move(batch->calls[vote.representative].result.data);
-        }
-        if (remaining != 0) bthread::butex_wait(batch->completed, completed, nullptr);
-    }
-
-    std::vector<ReplicaReply> replies;
-    for (std::size_t i = 0; i < batch->calls.size(); ++i) {
-        const auto& call = batch->calls[i];
-        std::string acknowledgement;
-        if (!call.error) {
-            const auto match = std::find_if(votes.begin(), votes.end(), [&](const Vote& vote) {
-                return batch->calls[vote.representative].result.data.equals(call.result.data);
-            });
-            acknowledgement = "read " + std::to_string(length) + " bytes, matching replicas " +
-                              std::to_string(match->count) + "/" + std::to_string(nodes_.size());
-        }
-        replies.push_back({nodes_[i].endpoint, std::move(acknowledgement), call.error});
-    }
-    throw ReplicaCommitError(std::move(replies),
-                             "replica read quorum not reached, required " + std::to_string(quorum));
+namespace {
+struct ReadCall {
+    ChunkClient::ReadResult value;
+    std::exception_ptr error;
+    async::Cancellation cancel;
+    bool finished = false, consumed = false;
+    async::Task<void> task;
+};
+async::Task<void> collect_read(async::Task<ChunkClient::ReadResult> task, ReadCall& result, async::Event& event) {
+    try { result.value = co_await task; } catch (...) { result.error = std::current_exception(); }
+    result.finished = true;
+    event.notify();
+}
 }
 
-std::vector<ReplicaReadResult> ReplicatedChunkClient::read_replicas(
-        std::string_view id, std::uint64_t offset, std::size_t length) const {
+butil::IOBuf ReplicatedChunkClient::read_chunk(std::string_view id, std::uint64_t offset, std::size_t length) const {
+    return read_chunk_async(std::string(id), offset, length).get();
+}
+async::Task<butil::IOBuf> ReplicatedChunkClient::read_chunk_async(std::string id, std::uint64_t offset, std::size_t length) const {
     check_size(length);
-    std::vector<ReplicaReadResult> replies(nodes_.size());
-    for (std::size_t i = 0; i < nodes_.size(); ++i) {
-        replies[i].endpoint = nodes_[i].endpoint;
-    }
-    wire::ReadRequest request;
-    request.set_chunk_id(std::string(id));
-    request.set_pg_epoch(nodes_.front().client->impl_->pg_epoch);
-    request.set_offset(offset);
-    request.set_length(length);
-    struct Call {
-        brpc::Controller controller;
-        wire::ReadResponse response;
-        bool started = false;
-        void join() {
-            if (started) {
-                brpc::Join(controller.call_id());
-                started = false;
-            }
+    async::Event event;
+    std::vector<ReadCall> calls(nodes_.size());
+    try {
+        calls[0].value = co_await nodes_[0].client->read_with_state_async(id, offset, length);
+        if (calls[0].value.closed() || nodes_.size() == 1) co_return std::move(calls[0].value.data);
+    } catch (...) { calls[0].error = std::current_exception(); }
+    calls[0].finished = true;
+    for (std::size_t i = 1; i < nodes_.size(); ++i)
+        calls[i].task = collect_read(nodes_[i].client->read_with_state_async(id, offset, length, &calls[i].cancel), calls[i], event);
+    struct Vote { std::size_t representative, count; };
+    std::vector<Vote> votes; votes.reserve(nodes_.size());
+    const auto quorum = nodes_.size() / 2 + 1;
+    std::size_t remaining = nodes_.size();
+    std::optional<std::size_t> winner;
+    while (remaining && !winner) {
+        for (std::size_t i = 0; i < calls.size(); ++i) {
+            auto& call = calls[i];
+            if (call.consumed || !call.finished) continue;
+            call.consumed = true; --remaining;
+            if (call.error) continue;
+            if (call.value.closed()) { winner = i; break; }
+            const auto match = std::find_if(votes.begin(), votes.end(), [&](const Vote& vote) {
+                return calls[vote.representative].value.data.equals(call.value.data);
+            });
+            if (match == votes.end()) votes.push_back({i, 1}); else ++match->count;
         }
-        ~Call() { join(); }
-    };
-    // Start every RPC before waiting. Keep the request and all controllers live
-    // through completion, including if a later launch throws.
-    std::vector<Call> calls(nodes_.size());
-    for (std::size_t i = 0; i < nodes_.size(); ++i) {
-        auto& call = calls[i];
-        nodes_[i].client->impl_->stub.ReadChunk(&call.controller, &request, &call.response, brpc::DoNothing());
-        call.started = true;
+        if (!winner) for (const auto& vote : votes) if (vote.count >= quorum) { winner = vote.representative; break; }
+        if (!winner && remaining) co_await event;
     }
+    // Cancel transport waits, then consume completion on this owner. Unlike
+    // shared callback batches, no application object is deleted by bRPC.
+    for (auto& call : calls) if (!call.finished) call.cancel.request();
+    for (std::size_t i = 1; i < calls.size(); ++i) co_await calls[i].task;
+    if (winner) co_return std::move(calls[*winner].value.data);
+    std::vector<ReplicaReply> replies;
     for (std::size_t i = 0; i < calls.size(); ++i) {
-        auto& call = calls[i];
-        auto& reply = replies[i];
-        call.join();
-        try {
-            check_read_response(call.controller, call.response, length);
-            reply.state = read_state(call.response);
-            if (call.response.has_frozen()) reply.frozen = call.response.frozen();
-            reply.data.swap(call.controller.response_attachment());
-        } catch (...) {
-            reply.error = std::current_exception();
+        auto& call = calls[i]; std::string ack;
+        if (!call.error) {
+            const auto count = std::count_if(calls.begin(), calls.end(), [&](const ReadCall& other) {
+                return !other.error && call.value.data.equals(other.value.data);
+            });
+            ack = "read " + std::to_string(length) + " bytes, matching replicas " + std::to_string(count) + "/" + std::to_string(nodes_.size());
         }
+        replies.push_back({nodes_[i].endpoint, std::move(ack), call.error});
     }
-    return replies;
+    throw ReplicaCommitError(std::move(replies), "replica read quorum not reached, required " + std::to_string(quorum));
+}
+
+std::vector<ReplicaReadResult> ReplicatedChunkClient::read_replicas(std::string_view id, std::uint64_t offset, std::size_t length) const {
+    return read_replicas_async(std::string(id), offset, length).get();
+}
+async::Task<std::vector<ReplicaReadResult>> ReplicatedChunkClient::read_replicas_async(std::string id, std::uint64_t offset, std::size_t length) const {
+    check_size(length);
+    std::vector<async::Task<ChunkClient::ReadResult>> tasks; tasks.reserve(nodes_.size());
+    std::vector<ReplicaReadResult> replies(nodes_.size());
+    for (const auto& node : nodes_) tasks.push_back(node.client->read_with_state_async(id, offset, length));
+    for (std::size_t i = 0; i < tasks.size(); ++i) {
+        auto& reply = replies[i]; reply.endpoint = nodes_[i].endpoint;
+        try {
+            auto value = co_await tasks[i]; reply.state = value.state;
+            reply.frozen = value.frozen;
+            reply.data = std::move(value.data);
+        } catch (...) { reply.error = std::current_exception(); }
+    }
+    co_return replies;
 }
 
 State ReplicatedChunkClient::create_chunk(std::string_view id, std::uint64_t capacity) const {
-    return commit([&](const ChunkClient& client, std::size_t) { return client.create_chunk(id, capacity); });
+    return create_chunk_async(std::string(id), capacity).get();
 }
-
+async::Task<State> ReplicatedChunkClient::create_chunk_async(std::string id, std::uint64_t capacity) const {
+    co_return co_await commit_async([&](const ChunkClient& client, std::size_t) { return client.create_chunk_async(id, capacity); });
+}
 std::uint64_t ReplicatedChunkClient::sync_chunk(std::string_view id, std::optional<std::uint64_t> expected_length) const {
-    return commit([&](const ChunkClient& client, std::size_t) { return client.sync_chunk(id, expected_length); });
+    return sync_chunk_async(std::string(id), expected_length).get();
 }
-
-AppendResult ReplicatedChunkClient::append(std::string_view id, std::uint64_t offset,
-                                           std::string_view data, std::uint32_t wait_timeout_ms) const {
-    return append(id, offset, append_buffer(data), wait_timeout_ms);
+async::Task<std::uint64_t> ReplicatedChunkClient::sync_chunk_async(std::string id, std::optional<std::uint64_t> expected_length) const {
+    co_return co_await commit_async([&](const ChunkClient& client, std::size_t) { return client.sync_chunk_async(id, expected_length); });
 }
-
-AppendResult ReplicatedChunkClient::append(std::string_view id, std::uint64_t offset,
-                                           const butil::IOBuf& data, std::uint32_t wait_timeout_ms) const {
-    return append_impl(id, offset, data, wait_timeout_ms, true);
+AppendResult ReplicatedChunkClient::append(std::string_view id, std::uint64_t offset, std::string_view data, std::uint32_t wait_timeout_ms) const {
+    return append_async(std::string(id), offset, append_buffer(data), wait_timeout_ms).get();
 }
-
-AppendResult ReplicatedChunkClient::append_once(std::string_view id, std::uint64_t offset,
-                                               const butil::IOBuf& data, std::uint32_t wait_timeout_ms) const {
-    return append_impl(id, offset, data, wait_timeout_ms, false);
+AppendResult ReplicatedChunkClient::append(std::string_view id, std::uint64_t offset, const butil::IOBuf& data, std::uint32_t wait_timeout_ms) const {
+    return append_async(std::string(id), offset, data, wait_timeout_ms).get();
 }
-
-AppendResult ReplicatedChunkClient::append_impl(std::string_view id, std::uint64_t offset,
-                                               const butil::IOBuf& data, std::uint32_t wait_timeout_ms, bool verify_existing) const {
+AppendResult ReplicatedChunkClient::append_once(std::string_view id, std::uint64_t offset, const butil::IOBuf& data, std::uint32_t wait_timeout_ms) const {
+    return append_once_async(std::string(id), offset, data, wait_timeout_ms).get();
+}
+async::Task<AppendResult> ReplicatedChunkClient::append_async(std::string id, std::uint64_t offset, std::string data, std::uint32_t wait_timeout_ms) const {
+    co_return co_await append_impl_async(std::move(id), offset, append_buffer(data), wait_timeout_ms, true);
+}
+async::Task<AppendResult> ReplicatedChunkClient::append_async(std::string id, std::uint64_t offset, butil::IOBuf data, std::uint32_t wait_timeout_ms) const {
+    co_return co_await append_impl_async(std::move(id), offset, std::move(data), wait_timeout_ms, true);
+}
+async::Task<AppendResult> ReplicatedChunkClient::append_once_async(std::string id, std::uint64_t offset, butil::IOBuf data, std::uint32_t wait_timeout_ms) const {
+    co_return co_await append_impl_async(std::move(id), offset, std::move(data), wait_timeout_ms, false);
+}
+async::Task<AppendResult> ReplicatedChunkClient::append_impl_async(std::string id, std::uint64_t offset, butil::IOBuf data,
+                                                                std::uint32_t wait_timeout_ms, bool verify_existing) const {
     check_append(data.size(), wait_timeout_ms);
-    // Prepare every attachment before starting any RPC. The immutable request and
-    // each controller stay live until Join, including when a later launch fails.
-    struct Call {
-        brpc::Controller controller;
-        wire::AppendResponse response;
-        std::exception_ptr error;
-        bool started = false;
-        void join() {
-            if (started) {
-                brpc::Join(controller.call_id());
-                started = false;
-            }
-        }
-        ~Call() { join(); }
-    };
-    auto request = append_request(id, offset, data.size(), wait_timeout_ms);
-    request.set_pg_epoch(nodes_.front().client->impl_->pg_epoch);
-    std::vector<Call> calls(nodes_.size());
-    for (std::size_t i = 0; i < nodes_.size(); ++i) {
-        prepare_append(calls[i].controller, data, nodes_[i].client->impl_->timeout_ms, wait_timeout_ms);
-    }
-    for (std::size_t i = 0; i < nodes_.size(); ++i) {
-        auto& call = calls[i];
-        nodes_[i].client->impl_->stub.Append(&call.controller, &request, &call.response, brpc::DoNothing());
-        call.started = true;
-    }
+    std::vector<async::Task<AppendResult>> tasks; tasks.reserve(nodes_.size());
+    std::vector<std::exception_ptr> errors(nodes_.size());
+    for (const auto& node : nodes_) tasks.push_back(node.client->append_async(id, offset, data, wait_timeout_ms));
     bool all_confirmed = true;
-    for (auto& call : calls) {
-        call.join();
-        try {
-            append_result(call.controller, call.response, offset, data.size());
-        } catch (...) {
-            call.error = std::current_exception();
-            all_confirmed = false;
-        }
+    for (std::size_t i = 0; i < tasks.size(); ++i) {
+        try { co_await tasks[i]; } catch (...) { errors[i] = std::current_exception(); all_confirmed = false; }
     }
-    if (all_confirmed) return {offset, data.size()};
+    if (all_confirmed) co_return AppendResult{offset, data.size()};
     if (!verify_existing) {
         std::vector<ReplicaReply> replies;
-        for (std::size_t i = 0; i < calls.size(); ++i)
-            replies.push_back({nodes_[i].endpoint, calls[i].error ? "" : std::to_string(data.size()), calls[i].error});
+        for (std::size_t i = 0; i < tasks.size(); ++i)
+            replies.push_back({nodes_[i].endpoint, errors[i] ? "" : std::to_string(data.size()), errors[i]});
         throw ReplicaCommitError(std::move(replies), "append failed on a replica; abandon this Chunk");
     }
-
-    // Only failed range checks need a second, possibly blocking RPC. Use the
-    // same parallel verifier and per-endpoint error reporting as lifecycle calls.
-    const auto length = commit([&](const ChunkClient& client, std::size_t i) -> std::uint64_t {
-        if (!calls[i].error) return data.size();
+    auto verify = [&](const ChunkClient& client, std::size_t i) -> async::Task<std::uint64_t> {
+        if (!errors[i]) co_return data.size();
         wire::Code conflict;
-        try {
-            std::rethrow_exception(calls[i].error);
-        } catch (const RemoteChunkError& e) {
-            if (e.code() != wire::OFFSET_CONFLICT && e.code() != wire::FROZEN) throw;
-            conflict = e.code();
+        try { std::rethrow_exception(errors[i]); }
+        catch (const RemoteChunkError& error) {
+            if (error.code() != wire::OFFSET_CONFLICT && error.code() != wire::FROZEN) throw;
+            conflict = error.code();
         }
-        // A previous attempt may have committed before its acknowledgement was lost.
-        try {
-            if (client.read_chunk(id, offset, data.size()).equals(data)) return data.size();
-        } catch (const RemoteChunkError& e) {
-            if (e.code() != wire::OUT_OF_RANGE) throw;
+        try { if ((co_await client.read_chunk_async(id, offset, data.size())).equals(data)) co_return data.size(); }
+        catch (const RemoteChunkError& error) {
+            if (error.code() != wire::OUT_OF_RANGE) throw;
             throw RemoteChunkError(conflict, "requested range is not fully committed");
         }
         throw RemoteChunkError(conflict, "committed bytes differ at the requested range");
-    });
-    return {offset, length};
+    };
+    const auto length = co_await commit_async(verify);
+    co_return AppendResult{offset, length};
 }
-
 std::uint64_t ReplicatedChunkClient::freeze_chunk(std::string_view id, std::uint64_t expected_length) const {
-    return commit([&](const ChunkClient& client, std::size_t) { return client.freeze_chunk(id, expected_length); }, nodes_.size() / 2 + 1);
+    return freeze_chunk_async(std::string(id), expected_length).get();
+}
+async::Task<std::uint64_t> ReplicatedChunkClient::freeze_chunk_async(std::string id, std::uint64_t expected_length) const {
+    co_return co_await commit_async([&](const ChunkClient& client, std::size_t) { return client.freeze_chunk_async(id, expected_length); }, nodes_.size() / 2 + 1);
 }
 
 } // namespace chunkstore

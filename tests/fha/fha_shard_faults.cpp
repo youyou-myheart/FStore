@@ -122,16 +122,16 @@ constexpr std::uint64_t capacity = 8192;
 constexpr unsigned all = 0b11111;
 
 void internal_control_failure_never_applies_or_keeps_leadership() {
-    for (const auto kind : {JournalOperation::CheckpointBarrier, JournalOperation::StepDown}) {
+    for (const auto kind : {ControlType::Checkpoint, ControlType::StepDown}) {
         for (const auto fault : {WriteFault::before_write, WriteFault::lose_ack}) {
             Cluster c;
             auto machine = std::make_unique<ScriptedFsm>(); auto* spy = machine.get();
             Instance leader(c.replicas, "root-control-fault", "leader", capacity, std::move(machine), &c.clock);
             leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "committed"));
-            std::string prefix = "FJM1"; prefix.push_back(static_cast<char>(kind));
+            std::string prefix = "FJM1"; prefix.push_back(static_cast<char>(JournalOperation::Control));
             c.fault_everywhere(prefix, fault);
             unit::expect<Unavailable>([&] {
-                if (kind == JournalOperation::StepDown) leader.step_down(); else leader.snapshot();
+                if (kind == ControlType::StepDown) leader.step_down(); else leader.snapshot();
             });
             check(!leader.status().leader && spy->apply_attempts == 1 && spy->kv.get("key") == "committed",
                   "failed internal operation mutated user FSM or kept leader");

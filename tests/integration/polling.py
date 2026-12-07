@@ -37,7 +37,17 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         for mode in ("50us", "3000000us", "busy"):
             verify(Path(root) / mode, mode)
-        for options in (["--worker-poll=bogus"], ["--worker-poll=busy", "--poll-workers=0"]):
+        node = Node(Path(root) / "metadata-flags", "--meta-read-workers=0", "--meta-io-poll-us=0", "--rpc-workers=4")
+        try:
+            node.cli("create", "b" * 32, 8)
+        finally:
+            node.stop()
+        for options in (["--worker-poll=bogus"], ["--worker-poll=busy", "--poll-workers=0"],
+                        ["--meta-read-workers=65"], ["--meta-io-poll-us=1001"],
+                        ["--meta-read-workers=0", "--meta-read-workers=1"],
+                        ["--meta-io-poll-us=0", "--meta-io-poll-us=1"],
+                        ["--rpc-workers=3"], ["--rpc-workers=257"],
+                        ["--rpc-workers=4", "--rpc-workers=8"]):
             result = subprocess.run([BUILD / "chunk_server", root, *options],
                                     capture_output=True, timeout=3)
             assert result.returncode and b"--" in result.stderr, result.stderr

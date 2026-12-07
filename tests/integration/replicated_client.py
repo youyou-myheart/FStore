@@ -25,6 +25,9 @@ def cli(replicas, *args, data=None, errors=()):
 
 
 def verify(nodes):
+    result = subprocess.run([BUILD / "chunk_async_test", *(n.endpoint for n in nodes)],
+                            capture_output=True, timeout=25)
+    assert result.returncode == 0, result.stderr
     replicas = ",".join(n.endpoint for n in nodes)
     a, b, c = nodes
     key = "a" * 32

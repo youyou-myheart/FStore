@@ -1,4 +1,7 @@
 #pragma once
+#include "common/async.hpp"
+#include "common/async_mutex.hpp"
+#include <functional>
 
 #include "fha/fha_fsm.hpp"
 #include "fha/fha_lease.hpp"
@@ -58,6 +61,18 @@ public:
     std::uint64_t Put(std::string_view key, std::string_view value);
     std::uint64_t Delete(std::string_view key);
     std::uint64_t Write(const WriteBatch& batch);
+    async::Task<std::uint64_t> PutAsync(std::string key, std::string value);
+    async::Task<std::uint64_t> DeleteAsync(std::string key);
+    // Snapshots the batch before returning; no borrowed batch survives suspension.
+    async::Task<std::uint64_t> WriteAsync(const WriteBatch& batch);
+    // Replace one Put value using the actual next LSN, under the row locks and
+    // submission turn. Used by idempotent receipts; the callback owns inputs.
+    async::Task<std::uint64_t> WriteStampedAsync(const WriteBatch& batch, std::string key,
+                                               std::function<std::string(std::uint64_t)> value);
+    async::Task<std::optional<std::string>> GetAsync(std::string key, ReadOptions options = {});
+    struct ScanResult { std::vector<Entry> entries; bool has_more; };
+    async::Task<ScanResult> ScanAsync(std::string prefix, std::optional<std::string> start_after,
+                                    std::size_t limit, ReadOptions options = {});
     std::optional<std::string> Get(std::string_view key, ReadOptions options = {});
     std::vector<Entry> Scan(std::string_view prefix, std::optional<std::string_view> start_after,
                             std::size_t limit, ReadOptions options = {}, bool* has_more = nullptr);
@@ -72,7 +87,11 @@ public:
 private:
     void CheckOwner() const;
     std::optional<fha::ReadTerm> PrepareRead(ReadOptions options);
+    async::Task<std::uint64_t> SubmitAsync(std::vector<fha::KvMutation> entries, std::string stamp_key = {},
+                                         std::function<std::string(std::uint64_t)> stamp = {});
     fha::Instance& instance_;
     const std::thread::id owner_ = std::this_thread::get_id();
+    async::RowLocks rows_;
+    async::Mutex proposals_;
 };
 } // namespace chunkstore::kv

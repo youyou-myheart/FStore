@@ -37,16 +37,19 @@ void schedule_shards(Store& store, ShardService& fha) {
     wire::ListResponse current; store.list(current);
     if (current.topology().revision() != committed || !current.topology().scheduling().enabled()) return;
     std::string endpoint;
-    for (const auto& node : current.topology().fmetas()) if (node.id() == decision->campaign_target && !node.disabled() && !node.draining()) endpoint = node.endpoint();
+    for (const auto& node : current.topology().fmetas()) if (node.id() == decision->transfer_source && !node.disabled()) endpoint = node.endpoint();
     if (endpoint.empty()) return;
     brpc::Channel channel; brpc::ChannelOptions options;
     options.protocol = brpc::PROTOCOL_BAIDU_STD; options.connection_type = brpc::CONNECTION_TYPE_SINGLE;
     options.connect_timeout_ms = 200; options.timeout_ms = 1000; options.max_retry = 0;
     if (channel.Init(endpoint.c_str(), &options)) throw std::runtime_error("invalid scheduled FMeta endpoint");
     ::fstore::fha::control::v1::FhaService_Stub stub(&channel);
-    ::fstore::fha::control::v1::ShardRequest request; request.set_shard_id(decision->shard_id);
-    ::fstore::fha::control::v1::CampaignResponse response; brpc::Controller call;
-    stub.Campaign(&call, &request, &response, nullptr);
+    ::fstore::fha::control::v1::TransferLeaderRequest request; request.set_shard_id(decision->shard_id);
+    request.set_target_node_id(decision->campaign_target);
+    request.set_expected_manifest_id(decision->transfer_manifest);
+    request.set_command_id("scheduler-" + std::to_string(current.topology().schedule_state().active().id()));
+    ::fstore::fha::control::v1::StatusResponse response; brpc::Controller call;
+    stub.TransferLeader(&call, &request, &response, nullptr);
     // An error or lost ACK is uncertain, not a reason to remove a replica.
     // The next round checks actual leader/progress before retry/completion.
 }

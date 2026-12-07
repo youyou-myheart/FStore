@@ -5,6 +5,7 @@
 #include "kv/replicated_kv.hpp"
 #include "common/routing/space_shard.hpp"
 #include "support/unit.hpp"
+#include "support/paused_replica.hpp"
 #include <array>
 #include <map>
 #include <set>
@@ -34,11 +35,11 @@ struct Replication : master::ConfigurationReplication {
         saved = next; if (lost) throw master::Error(wire::STORAGE_ERROR, "reply lost");
     }
 };
-struct Voter : fha::Replica {
-    fha::FileReplica file;
+struct Voter : paused_test::Peer {
+    fha::FileReplica& file;
     bool online = true;
     unsigned calls = 0;
-    explicit Voter(const std::filesystem::path& p) : file(p) {}
+    explicit Voter(const std::filesystem::path& p) : Peer(p), file(disk) {}
     void available() { ++calls; if (!online) throw fha::Unavailable("offline"); }
     void create(const std::string& id, std::uint64_t cap) override { available(); file.create(id, cap); }
     fha::View read(const std::string& id) override { available(); return file.read(id); }
@@ -86,8 +87,78 @@ struct Fixture {
     Worker& worker(const wire::Pool& pool, unsigned id) {
         auto& result = workers[id]; if (!result) result = std::make_unique<Worker>(replicas, store, id, pool.space_id(), true, pool.id(), &clock); return *result;
     }
+    void pause() { for (auto& voter : voters) voter->paused = true; }
+    void complete() {
+        for (auto& voter : voters) if (voter->pending && !voter->pending->done) voter->pending->release(false);
+        chunkstore::async::poll();
+    }
+    template<class... Tasks> void drain(Tasks&... tasks) {
+        unsigned rounds = 0;
+        while (!(tasks.ready() && ...)) {
+            check(++rounds < 100, "queued operations did not complete");
+            complete();
+        }
+    }
     Worker& owner(const wire::Pool& pool, std::string_view key) { return worker(pool, meta::name_shard(pool, key)); }
 };
+void queued_blob_creation_extensions_and_finalize() {
+    Fixture f; const auto pool = f.create("logs", 1); auto& w = f.owner(pool, "blob");
+    wire::CreateBlobRequest create; create.set_pool("logs"); create.set_blob_name("blob"); create.set_request_id("make"); create.set_preallocate_chunks(1);
+    f.pause();
+    auto first = w.shard.create_blob_async(create);
+    auto retry = w.shard.create_blob_async(create);
+    auto changed = create; changed.set_request_id("different");
+    auto conflict = w.shard.create_blob_async(changed);
+    changed.set_blob_name("other");
+    auto other = w.shard.create_blob_async(changed);
+    check(!first.ready() && !retry.ready() && !other.ready(), "create blocked its caller or skipped sequence lock");
+    unit::expect<kv::Conflict>([&] { w.shard.collect_expired_requests(); });
+    f.drain(first, retry, conflict, other); const auto made = first.get();
+    check(retry.get().SerializeAsString() == made.SerializeAsString(), "concurrent create retry duplicated metadata");
+    unit::expect<master::Error>([&] { conflict.get(); });
+    const auto second = other.get();
+    check(made.blob().seq_id() != second.blob().seq_id() && w.instance.status().last_applied == 2,
+          "concurrent creates reused sequence or logged retry");
+    wire::AllocateChunksRequest extend; extend.set_pool("logs"); extend.set_seq_id(made.blob().seq_id()); extend.set_count(2); extend.set_request_id("extend-1");
+    auto e1 = w.shard.allocate_chunks_async(extend);
+    extend.set_count(3); extend.set_request_id("extend-2"); auto e2 = w.shard.allocate_chunks_async(extend);
+    wire::FinalizeChunkRequest finish; finish.set_pool("logs"); finish.set_chunk_id(made.chunks(0).chunk_id()); finish.set_length(7); finish.set_freeze_pending(true);
+    auto closed = w.shard.finalize_chunk_async(finish);
+    finish.set_length(8); auto bad_close = w.shard.finalize_chunk_async(finish);
+    f.drain(e1, e2, closed, bad_close); auto one = e1.get(); auto two = e2.get(); closed.get();
+    unit::expect<master::Error>([&] { bad_close.get(); });
+    std::set<std::string> ids;
+    for (const auto* response : {&one, &two}) for (const auto& chunk : response->chunks()) check(ids.insert(chunk.chunk_id()).second, "queued allocation reused Chunk ID");
+    wire::GetBlobRequest get; get.set_pool("logs"); get.set_seq_id(made.blob().seq_id());
+    const auto blob = w.shard.get_blob_async(get).get().blob();
+    check(blob.chunk_count() == 6 && blob.revision() == 4 && w.instance.status().last_applied == 5,
+          "queued Blob RMW lost chunk_count/revision or committed conflicting finalize");
+}
+void queued_kv_rows_and_exact_dedup_lsn() {
+    Fixture f; const auto pool = f.create("logs", 1); auto& w = f.owner(pool, "a");
+    // Initialize the catalog before testing independent rows, so a layout Put
+    // does not incidentally serialize the first two requests.
+    mw::KVPutRequest init; init.set_pool("logs"); init.set_key("init"); w.shard.put_kv_async(init).get();
+    f.pause();
+    mw::KVPutRequest request; request.set_pool("logs"); request.set_key("a"); request.set_value("first"); request.set_request_id("same-id");
+    auto first = w.shard.put_kv_async(request); auto retry = w.shard.put_kv_async(request);
+    auto b = request; b.set_key("b"); b.set_request_id("b-id"); auto independent = w.shard.put_kv_async(b);
+    auto changed = request; changed.set_key("different"); auto conflict = w.shard.put_kv_async(changed);
+    auto last = request; last.set_value("last"); last.set_request_id("last-id"); auto overwrite = w.shard.put_kv_async(last);
+    check(!independent.ready() && !retry.ready() && !overwrite.ready(), "async KV call did not queue");
+    f.drain(first, retry, independent, conflict, overwrite); const auto lsn = first.get().lsn();
+    check(retry.get().lsn() == lsn, "same request_id got two LSNs");
+    unit::expect<master::Error>([&] { conflict.get(); });
+    const auto b_lsn = independent.get().lsn();
+    const auto last_lsn = overwrite.get().lsn();
+    check(lsn == 2 && b_lsn == 3 && last_lsn == 4, "independent/same-row submission order lost");
+    check(w.shard.put_kv_async(b).get().lsn() == b_lsn && w.shard.put_kv_async(last).get().lsn() == last_lsn,
+          "dedup receipt guessed LSN before earlier proposals completed");
+    mw::KVGetRequest get; get.set_pool("logs"); get.set_key("a");
+    check(w.shard.get_kv_async(get).get().value() == "last", "same-row updates were reordered");
+    get.set_key("different"); check(!w.shard.get_kv_async(get).get().found(), "conflicting idempotency token mutated a row");
+}
+
 void blob_precheck_and_kv_double_check() {
     Fixture f; const auto pool = f.create("logs", 1); auto& w = f.owner(pool, "item");
     wire::CreateBlobRequest create; create.set_pool("logs"); create.set_blob_name("item");
@@ -383,7 +454,8 @@ void pool_picker_balances_creates_extensions_and_retries() {
 }
 
 }
-int main() { return unit::run({{"legacy dedup migration and permanent retention", legacy_dedup_gets_a_full_retention_window}, {"replicated dedup expiration and failed quorum", dedup_expiration_is_replicated_and_atomic}, {"Blob precheck and KV double check without storage IO", blob_precheck_and_kv_double_check}, {"legacy named Space remains readable", legacy_named_space_keeps_its_namespace}, {"atomic Pool/Shard allocation and retries", atomic_space_resources_and_retry},
+int main() { return unit::run({{"queued Blob create, allocation and finalize", queued_blob_creation_extensions_and_finalize},
+    {"queued KV rows and exact dedup LSN", queued_kv_rows_and_exact_dedup_lsn},{"legacy dedup migration and permanent retention", legacy_dedup_gets_a_full_retention_window}, {"replicated dedup expiration and failed quorum", dedup_expiration_is_replicated_and_atomic}, {"Blob precheck and KV double check without storage IO", blob_precheck_and_kv_double_check}, {"legacy named Space remains readable", legacy_named_space_keeps_its_namespace}, {"atomic Pool/Shard allocation and retries", atomic_space_resources_and_retry},
     {"Pool picker: shared Space, retries and takeover", pool_picker_balances_creates_extensions_and_retries},
     {"named Blob routing and user namespace isolation", named_blobs_and_namespace_isolation},
     {"binary KV, atomic batches, pagination, follower and failover", kv_batches_binary_paging_and_failover},

@@ -6,10 +6,14 @@
 
 namespace chunkstore::fha {
 struct MetaIoOptions {
-    unsigned workers = 4;
-    // Per worker, including executing requests and results awaiting consumption.
+    unsigned workers = 16;
+    // Per worker, including queued and executing requests.
     unsigned max_requests = 256;
     std::uint64_t max_bytes = 64 * 1024 * 1024;
+    // Compatibility setting: additional fixed owners, shared by reads/writes.
+    // There is no independent read pool. Prefer setting workers directly.
+    unsigned read_workers = 0;
+    unsigned idle_poll_us = 50;
 };
 struct MetaIoStats {
     std::uint64_t pending_requests = 0, pending_bytes = 0, rejected_requests = 0;
@@ -57,6 +61,14 @@ public:
     RangeView read_range(const std::string&, std::uint64_t offset, std::uint64_t length) override;
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal = false) override;
     std::unique_ptr<PendingWrite> begin_write(const std::string&, std::uint64_t, std::string_view, bool, CompletionSignal&) override;
+    async::Task<void> create_async(std::string id, std::uint64_t capacity) override;
+    async::Task<void> create_paxos_async(std::string id, std::uint64_t capacity) override;
+    async::Task<View> read_async(std::string id) override;
+    async::Task<RangeView> read_range_async(std::string id, std::uint64_t offset, std::uint64_t length) override;
+    async::Task<void> create_journal_async(std::string id, std::uint64_t capacity) override;
+    async::Task<Head> head_async(std::string id) override;
+    async::Task<void> write_async(std::string id, std::uint64_t offset, std::string data, bool seal = false) override;
+    async::Task<void> retire_journal_async(std::string id) override;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

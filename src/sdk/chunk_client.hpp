@@ -1,4 +1,5 @@
 #pragma once
+#include "common/async.hpp"
 
 #include "chunk.pb.h"
 #include "common/chunk_types.hpp"
@@ -11,6 +12,7 @@
 #include <exception>
 #include <optional>
 #include <vector>
+#include <type_traits>
 
 namespace chunkstore {
 
@@ -70,9 +72,23 @@ public:
     struct ReadResult {
         butil::IOBuf data;
         std::optional<State> state;
+        std::optional<bool> frozen;
         bool closed() const { return state && is_closed(*state); }
     };
     ReadResult read_with_state(std::string_view id, std::uint64_t offset, std::size_t length) const;
+
+    // Inputs are owned until completion. Drive tasks with async::poll() or co_await.
+    async::Task<State> create_chunk_async(std::string id, std::uint64_t capacity) const;
+    async::Task<AppendResult> append_async(std::string id, std::uint64_t offset, std::string data, std::uint32_t wait_timeout_ms) const;
+    async::Task<AppendResult> append_async(std::string id, std::uint64_t offset, butil::IOBuf data, std::uint32_t wait_timeout_ms) const;
+    async::Task<std::uint64_t> sync_chunk_async(std::string id, std::optional<std::uint64_t> expected_length = std::nullopt) const;
+    async::Task<butil::IOBuf> read_chunk_async(std::string id, std::uint64_t offset, std::size_t length) const;
+    async::Task<ReadResult> read_with_state_async(std::string id, std::uint64_t offset, std::size_t length, async::Cancellation* cancellation = nullptr) const;
+    async::Task<std::uint64_t> delete_chunk_async(std::string id) const;
+    async::Task<State> restore_chunk_async(std::string id, std::uint64_t deleted_at_ns) const;
+    async::Task<std::uint64_t> freeze_chunk_async(std::string id) const;
+    async::Task<std::uint64_t> freeze_chunk_async(std::string id, std::uint64_t expected_length) const;
+    async::Task<std::uint64_t> seal_chunk_async(std::string id, std::uint64_t recovery_token, std::optional<std::uint64_t> expected_length = std::nullopt) const;
 
 private:
     friend class ReplicatedChunkClient;
@@ -104,7 +120,7 @@ private:
     std::vector<ReplicaReply> replies_;
 };
 
-// Synchronous all-replica writes. Share across callers and assign offsets externally.
+// Concurrent all-replica writes; synchronous methods explicitly wait on async tasks. Share across callers and assign offsets externally.
 class ReplicatedChunkClient {
 public:
     explicit ReplicatedChunkClient(const std::vector<std::string>& endpoints, ClientOptions options = {});
@@ -129,15 +145,25 @@ public:
     std::vector<ReplicaReadResult> read_replicas(std::string_view id, std::uint64_t offset,
                                               std::size_t length) const;
 
+    async::Task<State> create_chunk_async(std::string id, std::uint64_t capacity) const;
+    async::Task<AppendResult> append_async(std::string id, std::uint64_t offset, std::string data, std::uint32_t wait_timeout_ms) const;
+    async::Task<AppendResult> append_async(std::string id, std::uint64_t offset, butil::IOBuf data, std::uint32_t wait_timeout_ms) const;
+    async::Task<AppendResult> append_once_async(std::string id, std::uint64_t offset, butil::IOBuf data, std::uint32_t wait_timeout_ms) const;
+    async::Task<std::uint64_t> freeze_chunk_async(std::string id, std::uint64_t expected_length) const;
+    async::Task<std::uint64_t> sync_chunk_async(std::string id, std::optional<std::uint64_t> expected_length = std::nullopt) const;
+    async::Task<butil::IOBuf> read_chunk_async(std::string id, std::uint64_t offset, std::size_t length) const;
+    async::Task<std::vector<ReplicaReadResult>> read_replicas_async(std::string id, std::uint64_t offset, std::size_t length) const;
+
 private:
     struct Node {
         std::string endpoint;
         std::unique_ptr<ChunkClient> client;
     };
     std::vector<Node> nodes_;
-    AppendResult append_impl(std::string_view id, std::uint64_t offset, const butil::IOBuf& data,
+    async::Task<AppendResult> append_impl_async(std::string id, std::uint64_t offset, butil::IOBuf data,
                              std::uint32_t wait_timeout_ms, bool verify_existing) const;
-    template<class Operation> auto commit(const Operation& operation, std::size_t required = 0) const;
+    template<class Operation> auto commit_async(Operation operation, std::size_t required = 0) const
+        -> async::Task<typename std::invoke_result_t<Operation, const ChunkClient&, std::size_t>::value_type>;
 };
 
 } // namespace chunkstore

@@ -8,7 +8,8 @@ namespace master_wire = ::fstore::master::v1;
 namespace control = ::fstore::fha::control::v1;
 Runtime::Runtime(const std::filesystem::path& directory, std::string node, std::string cluster, std::string endpoint,
                  std::chrono::milliseconds timeout)
-    : node_(std::move(node)), cluster_(std::move(cluster)), endpoint_(std::move(endpoint)), timeout_(timeout),
+    : node_(std::move(node)), cluster_(std::move(cluster)), endpoint_(std::move(endpoint)),
+      checkpoint_directory_(directory / "fha-checkpoints"), timeout_(timeout),
       store_(directory, {}, timeout, std::chrono::milliseconds(100)) {
     if (node_.empty() || cluster_.empty() || endpoint_.empty() || timeout < std::chrono::milliseconds(500))
         throw std::invalid_argument("FMeta requires node/cluster IDs and config timeout >= 500 ms");
@@ -22,15 +23,17 @@ bool Runtime::ready() const {
     return !updating_ && control_ && !local_.empty() &&
         std::chrono::steady_clock::now() - refreshed_ < timeout_;
 }
-Runtime::Call::Call(Runtime& runtime) : runtime_(runtime) {
-    std::lock_guard lock(runtime_.mutex_);
-    if (!runtime_.ready()) throw master::Error(master_wire::CONFLICT, "FMeta is awaiting current configuration or has no assigned shards");
-    ++runtime_.active_;
+ShardService& Runtime::acquire_call() {
+    std::lock_guard lock(mutex_);
+    if (!ready()) throw master::Error(master_wire::CONFLICT, "FMeta is awaiting current configuration or has no assigned shards");
+    ++active_; return *control_;
 }
-Runtime::Call::~Call() {
-    std::lock_guard lock(runtime_.mutex_);
-    if (!--runtime_.active_) runtime_.idle_.notify_all();
+void Runtime::release_call() noexcept {
+    std::lock_guard lock(mutex_);
+    if (!--active_) idle_.notify_all();
 }
+Runtime::Call::Call(Runtime& runtime) : runtime_(runtime) { runtime_.acquire_call(); }
+Runtime::Call::~Call() { runtime_.release_call(); }
 void Runtime::status_locked(wire::MetaStatus& response) {
     response.Clear(); response.mutable_status(); response.set_node_id(node_);
     response.set_configuration_revision(revision_); response.set_ready(ready());
@@ -86,6 +89,7 @@ void Runtime::push(const wire::PushConfigurationRequest& request, wire::MetaStat
         if (install) {
             const auto& snapshot = next->snapshot;
             control::Config config;
+            config.set_local_checkpoint_directory(checkpoint_directory_.string());
             config.set_node_id(node_); config.set_kv_fsm(true); config.set_replicate_configuration(false);
             config.set_routing_version(topology.metadata().routing_version());
             if (topology.metadata().has_checkpoint_interval_ms()) config.set_checkpoint_interval_ms(topology.metadata().checkpoint_interval_ms());

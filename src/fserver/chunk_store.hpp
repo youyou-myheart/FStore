@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/chunk_owner.hpp"
+
 #include "fserver/traffic_limiter.hpp"
 #include "fserver/pg_inventory.hpp"
 #include "fserver/chunk_state.hpp"
@@ -78,10 +80,14 @@ public:
 // Owns an existing Linux directory. IDs are 30 lowercase hex digits (120 bits).
 // Existing 24/32-digit IDs remain supported for compatibility.
 // Operations are thread-safe. Finish them before destroying the store.
-class ChunkStore {
+class ChunkStore : public OwnerBound {
 public:
     explicit ChunkStore(const std::filesystem::path& directory, std::uint64_t rate = TrafficLimiter::default_rate,
                         AppendSync append_sync = AppendSync::Always);
+    // Binding changes require quiesced foreground callers; joins the collector.
+    void bind_owner(ChunkOwner* owner);
+    void stop_background();
+    void collect_trash(std::uint64_t now_ns, std::stop_token stop = {});
     TrafficLimiter& traffic();
     PGInventory& inventory();
     ReplicaInfo inspect_chunk(std::string_view id, std::uint64_t epoch = 0);
