@@ -89,9 +89,11 @@ struct WriteCall final : google::protobuf::Closure {
     bool started = false;
     ~WriteCall() override { if (started) brpc::Join(controller.call_id()); }
     void Run() override { completion.set_value(); }
-    void start(Node& node, const std::string& id, std::uint64_t offset, std::string_view data, int timeout = 3000) {
+    void start(Node& node, const std::string& id, std::uint64_t offset, std::string_view data, int timeout = 3000,
+               unsigned gap_timeout = 0) {
         request.set_space("metaspace"); request.set_pg_id(chunkstore::metaspace::pg(id)); request.set_chunk_id(id);
         request.set_offset(offset); request.set_length(data.size()); request.set_data(data.data(), data.size());
+        request.set_wait_timeout_ms(gap_timeout);
         controller.set_timeout_ms(timeout); started = true;
         node.stub.Write(&controller, &request, &response, this);
     }
@@ -261,6 +263,39 @@ void concurrent_producers_reuse_all_descriptor_words() {
     }
 }
 
+void ordered_journal_appends_never_create_holes() {
+    Node node({2, 32, 32 * 1024 * 1024}); fha::RpcReplica peer(node.endpoint);
+    peer.create_journal("ordered", 4096);
+    std::array<WriteCall, 16> calls;
+    std::array<std::string, 16> data;
+    std::string expected;
+    for (unsigned i = 0; i < calls.size(); ++i) {
+        data[i] = i ? std::string(4, static_cast<char>('a' + i)) : "FJM1";
+        expected += data[i];
+    }
+    for (unsigned i = 15; i; --i) calls[i].start(node, "ordered", i * 4, data[i], 3000, 2000);
+    pending(node, 15);
+    check(peer.head("ordered").length == 0, "out-of-order tail created a hole");
+    for (unsigned i = 1; i < calls.size(); ++i)
+        check(calls[i].future.wait_for(0ms) != std::future_status::ready, "tail completed before prefix");
+    calls[0].start(node, "ordered", 0, data[0], 3000, 2000);
+    for (auto& call : calls) call.status(wire::OK);
+    check(peer.read("ordered").data == expected, "reordering lost or rearranged bytes");
+    WriteCall duplicate, overlap, expired, strict, forbidden;
+    duplicate.start(node, "ordered", 0, data[0], 3000, 1000); duplicate.status(wire::OK);
+    overlap.start(node, "ordered", 1, data[0], 3000, 1000); overlap.status(wire::CONFLICT);
+    expired.start(node, "ordered", 68, "tail", 3000, 30); expired.status(wire::UNAVAILABLE);
+    check(peer.head("ordered").length == 64, "gap timeout published the missing region");
+    peer.write("ordered", 64, "head");
+    check(peer.head("ordered").length == 68, "expired tail resurrected after prefix arrived");
+    strict.start(node, "ordered", 72, "tail"); strict.status(wire::CONFLICT);
+    peer.create_paxos("paxos-ordering-forbidden", 4096);
+    forbidden.start(node, "paxos-ordering-forbidden", 0, "FHP1", 3000, 1000);
+    forbidden.status(wire::CONFLICT);
+    check(peer.head("paxos-ordering-forbidden").length == 0, "ordered journal path modified Paxos");
+    pending(node, 0);
+}
+
 void invalid_executor_configuration() {
     Directory directory;
     for (const auto options : {fha::MetaIoOptions{0, 1, 1}, fha::MetaIoOptions{65, 1, 1},
@@ -291,6 +326,7 @@ int main() {
         {"shutdown drains accepted requests", shutdown_drains_accepted_requests},
         {"coroutine timeout preserves live server request", coroutine_timeout_keeps_server_request_alive},
         {"concurrent producers reuse all descriptor bitmap words", concurrent_producers_reuse_all_descriptor_words},
+        {"ordered journal appends, gaps, expiry and Paxos separation", ordered_journal_appends_never_create_holes},
         {"invalid executor configuration", invalid_executor_configuration},
     });
 }

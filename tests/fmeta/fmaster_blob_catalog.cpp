@@ -239,7 +239,7 @@ void snapshot_and_takeover_restore_catalog_and_dedup() {
 }
 
 void follower_reads_are_explicitly_stale_and_old_leader_is_fenced() {
-    Fixture f; const auto created = create(*f.catalog, 2, "cached-create");
+    Fixture f; const auto created = create(*f.catalog, 2, "cached-create"); f.primary->heartbeat();
     auto follower = f.make_shard("follower"); follower->catch_up();
     chunkstore::kv::DB database(*follower);
     chunkstore::meta::Shard standby(database, f.store, 0, 16, {{0, 16}}, "catalog-layout-all-v1");
@@ -248,7 +248,7 @@ void follower_reads_are_explicitly_stale_and_old_leader_is_fenced() {
     unit::expect<std::exception>([&] { (void)get(standby, created.blob().seq_id()); });
     extend(*f.catalog, extension(created.blob().seq_id(), 1));
     check(get(standby, created.blob().seq_id(), true).blob().chunk_count() == 2, "stale read silently queried primary state");
-    follower->catch_up();
+    f.primary->heartbeat(); follower->catch_up();
     check(get(standby, created.blob().seq_id(), true).blob().chunk_count() == 3, "follower did not apply Blob extension");
     follower->campaign();
     extend(standby, extension(created.blob().seq_id(), 1));

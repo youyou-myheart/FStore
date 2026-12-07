@@ -88,14 +88,14 @@ void exact_boundary_and_local_snapshots() {
     Instance leader(c.nodes, "root", "a", 65536, std::move(a), &c.clock);
     Instance follower(c.nodes, "root", "b", 65536, std::move(b), &c.clock);
     leader.configure_local_checkpoints(d.path / "a"); follower.configure_local_checkpoints(d.path / "b");
-    leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "one")); follower.catch_up();
+    leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "one")); leader.heartbeat(); follower.catch_up();
     leader.propose(encode_set("key", "two"));
     const auto manifest = leader.status().manifest_id;
     // Fetch the control before the leader's snapshot publication. This exercises
     // follower snapshot generation from its own applied commands, not a restore.
     first->on_snapshot = [&] { follower.catch_up(); check(follower.status().local_checkpoint_lsn == 2, "pending command did not execute at N"); };
     leader.snapshot(); first->on_snapshot = {};
-    leader.propose(encode_set("key", "three")); follower.catch_up();
+    leader.propose(encode_set("key", "three")); leader.heartbeat(); follower.catch_up();
     check(first->snapshots == std::vector<std::uint64_t>{2} && second->snapshots == std::vector<std::uint64_t>{2}, "snapshot crossed apply boundary or ran twice");
     check(first->kv.get("key") == "three" && second->kv.get("key") == "three", "post-checkpoint apply lost data");
     check(leader.status().local_checkpoint_crc == follower.status().local_checkpoint_crc &&
@@ -116,8 +116,8 @@ void batch_tail_stops_before_next_apply() {
     Cluster c; auto b = std::make_unique<Spy>(); auto* spy = b.get();
     Instance leader(c.nodes, "root", "a", 65536, std::make_unique<KvFsm>(), &c.clock);
     Instance follower(c.nodes, "root", "b", 65536, std::move(b), &c.clock);
-    leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "one")); follower.catch_up();
-    leader.propose(encode_set("key", "two")); leader.snapshot(); leader.propose(encode_set("key", "three"));
+    leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "one")); leader.heartbeat(); follower.catch_up();
+    leader.propose(encode_set("key", "two")); leader.snapshot(); leader.propose(encode_set("key", "three")); leader.heartbeat();
     const auto manifest = leader.status().manifest_id;
     // A reader sampled Manifest while the snapshot was being generated, then
     // reads Log after the writer resumed. It must execute N before apply N+1.
@@ -155,7 +155,7 @@ void interrupted_checkpoint_replays_request() {
     follower.campaign(); check(follower.propose(encode_set("after", "v")) == 2, "snapshot failure blocked takeover");
     auto cold_fsm = std::make_unique<Spy>(); auto* cold = cold_fsm.get();
     Instance restart(c.nodes, "root", "c", 65536, std::move(cold_fsm), &c.clock);
-    restart.catch_up();
+    follower.heartbeat(); restart.catch_up();
     check(cold->snapshots == std::vector<std::uint64_t>{1} && cold->last_applied() == 2,
           "new generation lost unfinished checkpoint before its cold follower applied N+1");
     follower.campaign(); restart.catch_up();
@@ -206,7 +206,7 @@ void targeted_transfer_idempotency_and_stale_generation() {
     for (unsigned i = 0; i < 5; ++i) c.peer(i).on_read = {};
     target.catch_up(); check(target.status().leader && target.get("keep") == "v", "target failed to recover and campaign");
     const auto slot = target.status().slot; target.catch_up(); check(target.status().slot == slot, "intent executed twice");
-    target.propose(encode_set("new", "leader")); leader.catch_up();
+    target.propose(encode_set("new", "leader")); target.heartbeat(); leader.catch_up();
     // Retrying after referenced WAL reclamation needs only Manifest history.
     for (unsigned i = 0; i < 5; ++i) std::erase_if(c.peer(i).chunks, [&](const auto& p) { return p.first.starts_with(manifest + "-l"); });
     leader.transfer_leader("transfer-1", "b", manifest);

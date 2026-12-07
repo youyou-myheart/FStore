@@ -96,9 +96,10 @@ public:
         std::unique_ptr<PendingWrite> request_;
     public:
         RoutedWrite(Position& position, std::string id, std::shared_ptr<RpcReplica> transport,
-                    std::uint64_t offset, std::string_view data, bool seal, CompletionSignal& signal)
+                    std::uint64_t offset, std::string_view data, bool seal, CompletionSignal& signal, bool ordered = false)
             : position_(position), id_(std::move(id)), transport_(std::move(transport)),
-              request_(transport_->begin_write(id_, offset, data, seal, signal)) {}
+              request_(ordered ? transport_->begin_append(id_, offset, data, signal)
+                               : transport_->begin_write(id_, offset, data, seal, signal)) {}
         bool ready() const override { return request_->ready(); }
         void finish() override {
             try { request_->finish(); }
@@ -108,6 +109,11 @@ public:
     std::unique_ptr<PendingWrite> begin_write(const std::string& id, std::uint64_t offset,
                                              std::string_view data, bool seal, CompletionSignal& signal) override {
         try { return std::make_unique<RoutedWrite>(*this, id, resolve(id, true), offset, data, seal, signal); }
+        catch (const Conflict&) { owner_.refresh(id); throw; }
+    }
+    std::unique_ptr<PendingWrite> begin_append(const std::string& id, std::uint64_t offset,
+                                              std::string_view data, CompletionSignal& signal) override {
+        try { return std::make_unique<RoutedWrite>(*this, id, resolve(id, true), offset, data, false, signal, true); }
         catch (const Conflict&) { owner_.refresh(id); throw; }
     }
     void retire_journal(const std::string& id) override { retire_journal_async(id).get(); }

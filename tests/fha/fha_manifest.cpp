@@ -92,9 +92,9 @@ std::string control_record(unsigned kind, std::uint64_t lsn, std::string_view su
 }
 void internal_control_rollover_and_terminal_validation() {
     Cluster c; ShardJournal writer(c.replicas, "control", 2048); writer.prepare(); writer.activate();
-    writer.append(1, std::string(2014, 'x')); // Leaves less than a control record.
+    writer.append(1, std::string(1990, 'x')); // Leaves less than a control record.
     writer.checkpoint(1, "snapshot");
-    check(writer.current_tail().log_sequence == 2 && writer.last_lsn() == 1, "checkpoint barrier did not roll LogChunk");
+    check(writer.current_tail().log_sequence == 3 && writer.last_lsn() == 1, "checkpoint barrier did not roll LogChunk");
     writer.append(2, "tail"); writer.step_down();
     unit::expect<Conflict>([&] { writer.append(3, "bad"); });
     unit::expect<Conflict>([&] { writer.heartbeat(); });
@@ -127,16 +127,14 @@ void parallel_quorum_orders_slow_lanes_and_bounds_backlog() {
     {
         ShardJournal writer(c.replicas, "parallel"); writer.prepare(); writer.activate();
         c.nodes[0]->delay = c.nodes[1]->delay = true;
-        for (unsigned i = 1; i <= 20; ++i) writer.append(i, "entry-" + std::to_string(i));
-        check(writer.last_lsn() == 20 && c.nodes[0]->started_async == 1 && c.nodes[1]->started_async == 1,
-              "slow replicas stalled quorum or reordered their pending writes");
+        for (unsigned i = 1; i <= 120; ++i) writer.append(i, "entry-" + std::to_string(i));
+        check(writer.last_lsn() == 120 && c.nodes[0]->started_async == 16 && c.nodes[1]->started_async == 16,
+              "slow positions exceeded their window or stalled a healthy quorum");
         c.nodes[0]->delay = c.nodes[1]->delay = false; writer.heartbeat();
-        for (const auto& node : c.nodes) check(node->chunks.at("parallel-l0").data == c.nodes[2]->chunks.at("parallel-l0").data,
-                                              "late lane did not catch up in offset order");
-        c.nodes[0]->delay = c.nodes[1]->delay = true;
-        for (unsigned i = 21; i <= 120; ++i) writer.append(i, "entry-" + std::to_string(i));
-        check(writer.last_lsn() == 120 && c.nodes[0]->started_async == 2,
-              "bounded backlog stalled or launched multiple writes on one lane");
+        check(c.nodes[0]->started_async == c.nodes[0]->released_async,
+              "completed late requests were not reclaimed by owner");
+        check(c.nodes[0]->chunks.at("parallel-l0").data.size() < c.nodes[2]->chunks.at("parallel-l0").data.size(),
+              "excluded position unexpectedly resumed writes in the same Chunk");
     }
     for (const auto& node : c.nodes) check(node->started_async == node->released_async, "late requests leaked owner memory");
 }
@@ -172,7 +170,7 @@ void lease_generation_header_and_legacy_takeover() {
     // Manufacture the exact older V2 empty header, including its valid CRC.
     for (auto& node : c.nodes) {
         auto& bytes = node->chunks.at("legacy").data;
-        check(bytes.size() == 13 && static_cast<unsigned char>(bytes[4]) == static_cast<unsigned>(JournalOperation::HeaderV4),
+        check(bytes.size() == 13 && static_cast<unsigned char>(bytes[4]) == static_cast<unsigned>(JournalOperation::HeaderV5),
               "new generation omitted the read-lease protocol version");
         bytes[4] = static_cast<char>(JournalOperation::HeaderV2);
         std::uint32_t crc = ~0U;
@@ -188,7 +186,7 @@ void lease_generation_header_and_legacy_takeover() {
     const auto restored = next.activate();
     check(restored.last_lsn == 1 && restored.entries.size() == 1 && restored.entries[0].data == "legacy-data",
           "V3 takeover lost V2 committed data");
-    for (const auto& node : c.nodes) check(static_cast<unsigned char>(node->chunks.at("lease-generation").data[4]) == static_cast<unsigned>(JournalOperation::HeaderV4),
+    for (const auto& node : c.nodes) check(static_cast<unsigned char>(node->chunks.at("lease-generation").data[4]) == static_cast<unsigned>(JournalOperation::HeaderV5),
                                          "takeover reused an unsafe old header");
     next.heartbeat(); next.append(2, "new-data");
     check(ShardJournal::tail(c.replicas, "lease-generation").last_lsn == 2, "V3 generation cannot be tailed");
@@ -207,6 +205,33 @@ void checkpoint_and_takeover() {
     second.append(4, "d");
     const auto all = ShardJournal::recover(c.replicas, "second");
     check(all.last_lsn == 4 && all.entries.size() == 2 && all.entries.back().data == "d", "new generation did not extend recovered history");
+}
+
+void maximum_legacy_command_survives_upgrade() {
+    Cluster c; constexpr std::uint64_t capacity = 2048;
+    ShardJournal old(c.replicas, "old-max", capacity); old.prepare(); old.activate(); old.append(1, "placeholder");
+    const std::string command(capacity - 21, 'x');
+    for (auto& node : c.nodes) {
+        // Exact empty HeaderV4 frame and a legacy command filling its Chunk.
+        node->chunks.at("old-max").data.replace(0, 13, std::string("FJM1\x15\0\0\0\0\xb1\x26\x68\x45", 13));
+        node->chunks.at("old-max-l0").data = control_record(4, 1, command);
+    }
+    ShardJournal next(c.replicas, "new-max", capacity); next.prepare("old-max");
+    const auto recovered = next.activate();
+    check(recovered.last_lsn == 1 && recovered.entries.at(0).data == command,
+          "upgrade cannot recover a maximum-size legacy command");
+    TailCursor cursor;
+    auto tailed = ShardJournal::tail_incremental(c.replicas, "new-max", cursor, 0);
+    check(tailed.last_lsn == 1 && tailed.entries.at(0).data == command,
+          "single reader rejected the certified legacy baseline");
+    next.append(2, "new-envelope"); next.heartbeat();
+    tailed = ShardJournal::tail_incremental(c.replicas, "new-max", cursor, 1);
+    check(tailed.last_lsn == 2 && tailed.entries.at(0).data == "new-envelope",
+          "upgrade failed to continue with explicit commit records");
+    // Legacy records are only legal inside the quorum-certified baseline.
+    const auto log = next.current_tail().log_sequence - 1;
+    for (auto& node : c.nodes) node->chunks.at("new-max-l" + std::to_string(log)).data += control_record(4, 3, "unsafe");
+    unit::expect<Corrupt>([&] { ShardJournal::tail_incremental(c.replicas, "new-max", cursor, 2); });
 }
 
 void quorum_intersection_keeps_committed_prefix() {
@@ -300,7 +325,7 @@ void observer_requires_quorum_progress_and_never_writes() {
     check(ShardJournal::observe_tail(c.replicas, "observe").length == 0, "two advanced replicas renewed heartbeat");
     c.nodes[1]->offline = false;
     tail = ShardJournal::observe_tail(c.replicas, "observe");
-    check(tail.length == 21, "quorum heartbeat length was not observed");
+    check(tail.length == 45, "quorum heartbeat length was not observed");
     for (unsigned i = 0; i < 5; ++i) {
         check(c.nodes[i]->writes == before_writes[i] && c.nodes[i]->creates == before_creates[i], "standby observer mutated storage");
         check(c.nodes[i]->heads != 0, "standby did not use head-only log observation");
@@ -310,7 +335,7 @@ void observer_requires_quorum_progress_and_never_writes() {
 }
 
 void heartbeat_rollover_identity_and_sealed_observation() {
-    Cluster c; ShardJournal first(c.replicas, "hbroll", 128); first.prepare(); first.activate();
+    Cluster c; ShardJournal first(c.replicas, "hbroll", 272); first.prepare(); first.activate();
     for (unsigned i = 0; i < 6; ++i) first.heartbeat();
     const auto before = ShardJournal::observe_tail(c.replicas, "hbroll");
     const auto cached_before = first.current_tail();
@@ -321,7 +346,7 @@ void heartbeat_rollover_identity_and_sealed_observation() {
     const auto cached_after = first.current_tail();
     check(cached_after.log_id == after.log_id && cached_after.log_sequence == after.log_sequence &&
           cached_after.length == after.length && !cached_after.sealed, "cached rollover progress disagrees with quorum tail");
-    check(before.log_sequence == 1 && before.length == 126 && after.log_sequence == 2 && after.length == 21 &&
+    check(before.log_sequence == 1 && before.length == 270 && after.log_sequence == 2 && after.length == 45 &&
           before.log_id != after.log_id && first.last_lsn() == 0, "heartbeat rollover lost ordinal or changed LSN");
     for (unsigned i = 0; i < 3; ++i) c.nodes[i]->chunks.at("hbroll-l1").sealed = true;
     check(ShardJournal::observe_tail(c.replicas, "hbroll").sealed, "sealed log quorum was not observed");
@@ -505,6 +530,7 @@ int main() {
         {"parallel quorum and bounded ordered slow lanes", parallel_quorum_orders_slow_lanes_and_bounds_backlog},{"lease protocol header and V2 takeover", lease_generation_header_and_legacy_takeover},{"internal_control_rollover_and_terminal_validation", internal_control_rollover_and_terminal_validation},
         {"malformed_internal_operations_fail_closed", malformed_internal_operations_fail_closed},
         {"checkpoint_and_takeover", checkpoint_and_takeover},
+        {"maximum legacy command upgrade", maximum_legacy_command_survives_upgrade},
         {"quorum_intersection", quorum_intersection_keeps_committed_prefix},
         {"interrupted_takeover", interrupted_takeover_and_late_activation},
         {"uncertain_write", uncertain_write_is_adopted_and_generation_poisoned},

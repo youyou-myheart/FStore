@@ -92,6 +92,5 @@ private:
     fha::Instance& instance_;
     const std::thread::id owner_ = std::this_thread::get_id();
     async::RowLocks rows_;
-    async::Mutex proposals_;
 };
 } // namespace chunkstore::kv

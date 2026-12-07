@@ -1,4 +1,5 @@
 #include "fha/fha_manifest.hpp"
+#include "common/async_mutex.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,13 +30,20 @@ void id_valid(std::string_view id) {
     }
 }
 std::uint32_t crc32(std::string_view bytes) {
+    static constexpr auto table = [] {
+        std::array<std::uint32_t, 256> result{};
+        for (unsigned i = 0; i < result.size(); ++i) {
+            auto value = static_cast<std::uint32_t>(i);
+            for (unsigned bit = 0; bit < 8; ++bit) value = (value >> 1) ^ (0xedb88320U & (0U - (value & 1U)));
+            result[i] = value;
+        }
+        return result;
+    }();
     std::uint32_t value = ~0U;
-    for (const unsigned char byte : bytes) {
-        value ^= byte;
-        for (int bit = 0; bit != 8; ++bit) value = (value >> 1) ^ (0xedb88320U & (0U - (value & 1U)));
-    }
+    for (const unsigned char byte : bytes) value = (value >> 8) ^ table[(value ^ byte) & 255];
     return ~value;
 }
+
 void u32(std::string& output, std::uint32_t value) {
     for (int shift = 24; shift >= 0; shift -= 8) output.push_back(static_cast<char>(value >> shift));
 }
@@ -86,6 +94,28 @@ std::pair<std::uint64_t, std::string> decode_reference(std::string_view payload)
     return {lsn, std::string(payload)};
 }
 
+// Transport LSN includes every record, including idle heartbeats. Apply LSN
+// retains the public FSM/KV revision sequence (user commands only). Both commit
+// frontiers describe a previously quorum-durable contiguous prefix.
+struct Watermark {
+    std::uint64_t lsn, commit_lsn, apply_lsn, commit_apply_lsn;
+};
+bool explicit_commit(Kind kind) { return kind == Kind::UserCommandV2 || kind == Kind::HeartbeatV2; }
+Watermark watermark(const Record& record) {
+    auto payload = record.payload;
+    Watermark value{take64(payload), take64(payload), take64(payload), take64(payload)};
+    if (!value.lsn || value.commit_lsn >= value.lsn || value.commit_apply_lsn > value.apply_lsn ||
+        (record.kind == Kind::UserCommandV2 && value.commit_apply_lsn == value.apply_lsn) ||
+        (record.kind == Kind::HeartbeatV2 && !payload.empty())) throw Corrupt("invalid explicit log commit watermark");
+    return value;
+}
+std::string log_record(Kind kind, Watermark w, std::string_view command = {}) {
+    std::string payload; payload.reserve(32 + command.size());
+    u64(payload, w.lsn); u64(payload, w.commit_lsn); u64(payload, w.apply_lsn); u64(payload, w.commit_apply_lsn);
+    payload.append(command); return frame(kind, payload);
+}
+std::string_view user_payload(const Record& record) { return record.payload.substr(explicit_commit(record.kind) ? 32 : 8); }
+
 struct SnapshotSet {
     struct Part { std::string id; std::uint32_t bytes; };
     std::uint64_t lsn = 0, bytes = 0;
@@ -119,8 +149,8 @@ std::string encode_snapshot(const SnapshotSet& set) {
 class Journal {
 public:
     Journal(const std::vector<std::shared_ptr<Replica>>& replicas, std::string id, std::uint64_t capacity,
-            const std::array<bool, 5>* available = nullptr)
-        : replicas_(replicas), id_(std::move(id)), capacity_(capacity), available_(available) {}
+            const std::array<bool, 5>* available = nullptr, bool pipelined = false)
+        : replicas_(replicas), id_(std::move(id)), capacity_(capacity), pipelined_(pipelined), available_(available) {}
 
     void create() { create_async().get(); }
     async::Task<void> create_async() {
@@ -137,6 +167,7 @@ public:
 
     void append(std::string_view bytes) { append_async(std::string(bytes)).get(); }
     async::Task<void> append_async(std::string bytes) {
+        if (pipelined_) { co_await append_pipeline(std::move(bytes)); co_return; }
         if (bytes.size() > capacity_ - size_) throw Conflict("metadata journal capacity exhausted");
         poll();
         auto batch = std::make_shared<Batch>(Batch{size_, std::move(bytes), 0});
@@ -159,6 +190,7 @@ public:
     }
 
     std::size_t size() const noexcept { return size_; }
+    std::size_t reserved_size() const noexcept { return pipelined_ ? reserved_ : size_; }
     const std::string& id() const noexcept { return id_; }
 private:
     const std::vector<std::shared_ptr<Replica>>& replicas_;
@@ -209,6 +241,71 @@ private:
                 // RouteChanged/Corrupt abort the operation, never mixing epochs.
             }
         }
+    }
+
+    struct PipelineBatch {
+        std::uint64_t offset = 0;
+        std::string bytes;
+        CompletionSignal signal; // Outlives every transport callback below.
+        std::array<std::unique_ptr<PendingWrite>, 5> calls;
+        unsigned acks = 0;
+        bool returned = false;
+    };
+    bool pipelined_ = false;
+    std::size_t reserved_ = 0;
+    std::deque<std::unique_ptr<PipelineBatch>> pipeline_;
+    std::map<std::uint64_t, std::uint64_t> completed_;
+    void poll_pipeline(PipelineBatch& b) {
+        for (unsigned i = 0; i < 5; ++i) if (b.calls[i] && b.calls[i]->ready()) {
+            auto call = std::move(b.calls[i]);
+            try { call->finish(); ++b.acks; }
+            catch (const Unavailable& e) { retire(i, e.what()); }
+            catch (const NotFound& e) { retire(i, e.what()); }
+            catch (const Conflict& e) { retire(i, e.what()); }
+        }
+    }
+    async::Task<void> append_pipeline(std::string bytes) {
+        if (bytes.size() > capacity_ - reserved_) throw Conflict("metadata journal capacity exhausted");
+        for (auto it = pipeline_.begin(); it != pipeline_.end();) {
+            poll_pipeline(**it);
+            if ((*it)->returned && std::none_of((*it)->calls.begin(), (*it)->calls.end(), [](const auto& c) { return bool(c); }))
+                it = pipeline_.erase(it);
+            else ++it;
+        }
+        // Bound late RPC ownership even when the quorum is consistently fast.
+        if (pipeline_.size() >= 64) throw Unavailable("journal outstanding RPC window exhausted");
+        auto batch = std::make_unique<PipelineBatch>();
+        batch->offset = reserved_; batch->bytes = std::move(bytes);
+        reserved_ += batch->bytes.size();
+        auto& b = *batch; pipeline_.push_back(std::move(batch));
+        try {
+            for (unsigned i = 0; i < 5; ++i) {
+                if ((available_ && !(*available_)[i]) || !writable_[i]) continue;
+                const auto pending = std::count_if(pipeline_.begin(), pipeline_.end(),
+                    [&](const auto& prior) { return bool(prior->calls[i]); });
+                if (pending >= 16) { retire(i, "journal replica pipeline exhausted"); continue; }
+                try {
+                    b.calls[i] = replicas_[i]->begin_append(id_, b.offset, b.bytes, b.signal);
+                    if (!b.calls[i]) ++b.acks;
+                } catch (const Unavailable& e) { retire(i, e.what()); }
+                catch (const NotFound& e) { retire(i, e.what()); }
+                catch (const Conflict& e) { retire(i, e.what()); }
+            }
+            for (;;) {
+                const auto observed = b.signal.generation(); poll_pipeline(b);
+                if (b.acks >= quorum) {
+                    completed_.emplace(b.offset, b.offset + b.bytes.size());
+                    for (;;) {
+                        const auto it = completed_.find(size_); if (it == completed_.end()) break;
+                        size_ = it->second; completed_.erase(it);
+                    }
+                    b.returned = true; co_return;
+                }
+                const auto remaining = std::count_if(b.calls.begin(), b.calls.end(), [](const auto& c) { return bool(c); });
+                if (b.acks + remaining < quorum) throw Unavailable(failure("journal append did not reach quorum"));
+                co_await b.signal.wait_async(observed);
+            }
+        } catch (...) { b.returned = true; throw; }
     }
 
     const std::array<bool, 5>* available_;
@@ -325,8 +422,49 @@ ReadPrefix read_suffix(const std::vector<std::shared_ptr<Replica>>& replicas, co
     return {std::move(copies.front().data), static_cast<std::size_t>(copies[quorum - 1].length), sealed >= quorum};
 }
 
+
+// A LogChunk has one writer and each replica stores a continuous prefix.
+// Retain a sticky source. On failure/stall, validate the buffered suffix against
+// the replacement before accepting new bytes; a short copy cannot erase it.
+ReadPrefix read_one_suffix(const std::vector<std::shared_ptr<Replica>>& replicas,
+                           const std::string& id, TailCursor::Log& position, std::chrono::steady_clock::time_point now) {
+    if (position.last_growth == std::chrono::steady_clock::time_point{}) position.last_growth = now;
+    bool switching = position.idle >= 2 && now - position.last_growth >= std::chrono::milliseconds(200);
+    if (switching) { position.replica = (position.replica + 1) % replicas.size(); position.idle = 0; }
+    for (unsigned attempt = 0; attempt < replicas.size(); ++attempt) {
+        try {
+            const auto offset = position.offset + (switching ? 0 : position.pending.size());
+            auto value = replicas[position.replica]->read_range(id, offset, max_chunk_bytes - offset);
+            if (!value.capacity || value.capacity > max_chunk_bytes || value.length > value.capacity ||
+                value.offset != offset || value.data.size() != (offset < value.length ? value.length - offset : 0))
+                throw Corrupt("invalid single-replica journal range");
+            std::string bytes;
+            if (switching) {
+                const auto common = std::min(position.pending.size(), value.data.size());
+                if (std::string_view(value.data).substr(0, common) != std::string_view(position.pending).substr(0, common))
+                    throw Corrupt("replacement log replica diverges from buffered prefix");
+                bytes = value.data.size() < position.pending.size() ? position.pending : std::move(value.data);
+            } else { bytes = position.pending; bytes += value.data; }
+            if (bytes.size() == position.pending.size()) ++position.idle;
+            else { position.idle = 0; position.last_growth = now; }
+            return {std::move(bytes), 0, value.sealed};
+        } catch (const NotFound&) {} catch (const Unavailable&) {}
+        position.replica = (position.replica + 1) % replicas.size(); switching = true;
+    }
+    throw Unavailable("no readable log replica");
+}
+
 bool user_record(const Record& record, std::uint64_t& last, bool& stepped_down, std::optional<MembershipChange>* transfer = nullptr) {
     if (stepped_down) throw Corrupt("log record follows terminal StepDown");
+    if (explicit_commit(record.kind)) {
+        const auto w = watermark(record);
+        if (record.kind == Kind::HeartbeatV2) {
+            if (w.apply_lsn != last) throw Corrupt("heartbeat apply LSN changed");
+            return false;
+        }
+        if (last == UINT64_MAX || w.apply_lsn != last + 1) throw Corrupt("noncontiguous user log LSN");
+        last = w.apply_lsn; return true;
+    }
     auto payload = record.payload;
     const auto lsn = take64(payload);
     switch (record.kind) {
@@ -406,11 +544,11 @@ struct ManifestPlan {
     std::string parent;
 };
 ManifestPlan plan_manifest(const std::vector<Record>& records) {
-    if (records.empty() || (records.front().kind != Kind::Header && records.front().kind != Kind::HeaderV2 && records.front().kind != Kind::HeaderV3 && records.front().kind != Kind::HeaderV4)) {
+    if (records.empty() || (records.front().kind != Kind::Header && records.front().kind != Kind::HeaderV2 && records.front().kind != Kind::HeaderV3 && records.front().kind != Kind::HeaderV4 && records.front().kind != Kind::HeaderV5)) {
         throw Corrupt("manifest has no durable header");
     }
     ManifestPlan plan;
-    plan.materialized = records.front().kind == Kind::HeaderV2 || records.front().kind == Kind::HeaderV3 || records.front().kind == Kind::HeaderV4;
+    plan.materialized = records.front().kind == Kind::HeaderV2 || records.front().kind == Kind::HeaderV3 || records.front().kind == Kind::HeaderV4 || records.front().kind == Kind::HeaderV5;
     plan.parent.assign(records.front().payload);
     if (!plan.parent.empty()) {
         try { id_valid(plan.parent); } catch (const std::invalid_argument&) { throw Corrupt("invalid parent manifest ID"); }
@@ -433,7 +571,7 @@ ManifestPlan plan_manifest(const std::vector<Record>& records) {
         } else if (control_record(record.kind)) {
             // V4 candidates may carry unfinished checkpoint requests in their
             // baseline. Readers still wait for Activation/Ready before applying.
-            if (!plan.ready && (records.front().kind != Kind::HeaderV4 ||
+            if (!plan.ready && ((records.front().kind != Kind::HeaderV4 && records.front().kind != Kind::HeaderV5) ||
                 (record.kind == Kind::Control && decode_control(record.payload).type != ControlType::Checkpoint)))
                 throw Corrupt("immediate Manifest control precedes activation");
         } else if (record.kind == Kind::StagingRef) {
@@ -506,7 +644,7 @@ Recovery recover_generation(const std::vector<std::shared_ptr<Replica>>& replica
             if (result.last_lsn == UINT64_MAX || lsn != result.last_lsn + 1) throw Corrupt("noncontiguous LogChunk reference");
             for (const auto& entry : entries) {
                 if (user_record(entry, result.last_lsn, stepped_down, &result.transfer)) {
-                    result.entries.push_back({result.last_lsn, std::string(entry.payload.substr(8))});
+                    result.entries.push_back({result.last_lsn, std::string(user_payload(entry))});
                 }
             }
         } else {
@@ -532,8 +670,8 @@ Recovery tail_generation(const std::vector<std::shared_ptr<Replica>>& replicas, 
     const auto prefix = read_prefix(replicas, manifest);
     const auto records = parse(prefix.bytes);
     const auto plan = plan_manifest(records);
-    if (std::any_of(records.begin(), records.end(), [](const auto& record) { return snapshot_set(record.kind) || control_record(record.kind); })) {
-        TailCursor cursor; return ShardJournal::tail_incremental(replicas, manifest, cursor, 0, progress);
+    if (records.front().kind == Kind::HeaderV5 || std::any_of(records.begin(), records.end(), [](const auto& record) { return snapshot_set(record.kind) || control_record(record.kind); })) {
+        TailCursor cursor; cursor.quorum_read = true; return ShardJournal::tail_incremental(replicas, manifest, cursor, 0, progress);
     }
     // Legacy live journals lack a stable materialized baseline. They remain
     // recoverable by an election, which upgrades them before FSM tailing.
@@ -616,6 +754,8 @@ struct ShardJournal::Impl {
     std::vector<std::shared_ptr<Replica>> replicas;
     std::string id, parent;
     std::uint64_t capacity, last = 0, next_log = 0, next_checkpoint = 0;
+    std::uint64_t log_lsn = 0, committed_log_lsn = 0, reserved_last = 0;
+    async::Mutex dispatch, commit;
     // An activation-only timeout bound, never a membership change. Indexing
     // remains in the original five-voter order for Journal catch-up state.
     std::array<bool, 5> available{true, true, true, true, true};
@@ -640,6 +780,10 @@ struct ShardJournal::Impl {
     void require_active() const {
         if (!active || failed) throw Conflict("journal generation is not active; recover through a new election");
     }
+    void require_idle() const {
+        require_active();
+        if (dispatch.locked() || commit.locked()) throw Conflict("journal control requires drained data batches");
+    }
     void persist_control(const ControlCommand& command) {
         const auto encoded = encode_control(command);
         const auto record = frame(Kind::Control, encoded);
@@ -652,7 +796,7 @@ struct ShardJournal::Impl {
         manifest.append(committed); // Certifies the request across changed read quorums.
     }
     void publish_control(const ControlCommand& command) {
-        require_active();
+        require_idle();
         failed = true;
         persist_control(command);
         failed = false;
@@ -668,6 +812,7 @@ struct ShardJournal::Impl {
     ControlCommand checkpoint_request(std::uint64_t lsn) {
         ControlCommand c; c.type = ControlType::Checkpoint; c.id = id + "-cp" + std::to_string(next_checkpoint);
         c.at_lsn = lsn; c.manifest = id;
+        append_control(Kind::Heartbeat); // Publish the last commit before the writer stops this log.
         close_log_async().get();
         publish_control(c);
         // A reader cannot discover data beyond N without first discovering c.
@@ -675,19 +820,22 @@ struct ShardJournal::Impl {
         return c;
     }
     void append_control(Kind operation) {
-        require_active();
-        std::string payload; u64(payload, last);
-        const auto record = frame(operation, payload);
+        require_idle();
+        if (log_lsn == UINT64_MAX) throw Conflict("transport log LSN exhausted");
+        const auto record = log_record(operation == Kind::Heartbeat ? Kind::HeartbeatV2 : operation,
+                                       {log_lsn + 1, committed_log_lsn, last, last});
         failed = true;
         if (needs_log(record.size())) open_log();
         log->append(record); bytes_since_checkpoint += record.size();
+        committed_log_lsn = ++log_lsn;
         failed = false;
     }
     bool needs_log(std::size_t bytes) const {
         const auto target = std::min(capacity, journal_rollover_bytes);
         // Never split an entry. An individual entry larger than the target is
         // allowed in an otherwise empty Chunk, up to its configured capacity.
-        return log->size() && (log->size() >= target || bytes > target - log->size());
+        const auto size = log->reserved_size();
+        return size && (size >= target || bytes > target - size);
     }
     std::string allocate(std::string base) const {
         if (replicas.front()->allocation_allowed(base)) return base;
@@ -733,7 +881,7 @@ struct ShardJournal::Impl {
         co_await close_log_async();
         const auto name = allocate(id + "-l" + std::to_string(next_log++));
         live_chunks.insert(name);
-        auto replacement = std::make_unique<Journal>(replicas, name, capacity, &available);
+        auto replacement = std::make_unique<Journal>(replicas, name, capacity, &available, true);
         co_await replacement->create_async();
         co_await manifest.append_async(reference(Kind::LogRef, last + 1, name));
         log = std::move(replacement); log_closed = false;
@@ -750,7 +898,7 @@ void ShardJournal::prepare(const std::string& parent_manifest_id) {
     if (parent_manifest_id == impl_->id) throw std::invalid_argument("manifest cannot be its own parent");
     impl_->failed = true;
     impl_->manifest.create();
-    impl_->manifest.append(frame(Kind::HeaderV4, parent_manifest_id));
+    impl_->manifest.append(frame(Kind::HeaderV5, parent_manifest_id));
     impl_->parent = parent_manifest_id; impl_->prepared = true; impl_->failed = false;
 }
 
@@ -816,11 +964,19 @@ Recovery ShardJournal::activate(std::string_view consumed_change) {
     impl_->open_log();
     for (const auto& entry : recovered.entries) {
         if (impl_->last == UINT64_MAX || entry.lsn != impl_->last + 1) throw Corrupt("invalid recovered copy sequence");
-        std::string payload; u64(payload, entry.lsn); payload.append(entry.data);
-        const auto record = frame(Kind::UserCommand, payload);
+        auto record = log_record(Kind::UserCommandV2,
+            {impl_->log_lsn + 1, impl_->committed_log_lsn, entry.lsn, impl_->last}, entry.data);
+        // Preserve a legacy maximum-size command without increasing the Chunk
+        // capacity. Ready certifies these copied baseline records; live writes
+        // always use the explicit-watermark envelope.
+        if (record.size() > impl_->capacity) {
+            std::string payload; u64(payload, entry.lsn); payload.append(entry.data);
+            record = frame(Kind::UserCommand, payload);
+        }
         if (record.size() > impl_->capacity) throw Conflict("recovered entry exceeds Chunk capacity");
         if (impl_->needs_log(record.size())) impl_->open_log();
         impl_->log->append(record); impl_->bytes_since_checkpoint += record.size(); impl_->last = entry.lsn;
+        impl_->committed_log_lsn = ++impl_->log_lsn;
     }
     if (impl_->last != recovered.last_lsn) throw Corrupt("recovered baseline length disagrees");
     std::string boundary; u64(boundary, impl_->last);
@@ -829,28 +985,55 @@ Recovery ShardJournal::activate(std::string_view consumed_change) {
     // therefore read an intersecting copy after the reachable quorum changes.
     impl_->manifest.append(frame(Kind::Ready, boundary));
     impl_->garbage_parent = impl_->parent;
+    impl_->reserved_last = impl_->last;
     impl_->active = true; impl_->failed = false;
     return recovered;
 }
 
 void ShardJournal::append(std::uint64_t lsn, std::string_view data) { append_async(lsn, std::string(data)).get(); }
 async::Task<void> ShardJournal::append_async(std::uint64_t lsn, std::string data) {
+    std::vector<LogEntry> entries; entries.push_back({lsn, std::move(data)});
+    co_await append_batch_async(std::move(entries));
+}
+async::Task<void> ShardJournal::append_batch_async(std::vector<LogEntry> entries) {
+    if (entries.empty() || entries.size() > 128) throw std::invalid_argument("journal batch requires 1..128 commands");
+    auto admission = co_await impl_->dispatch.lock();
     impl_->require_active();
-    if (impl_->last == UINT64_MAX || lsn != impl_->last + 1) throw Conflict("append LSN must follow committed tail");
-    std::string payload; u64(payload, lsn); payload.append(data);
-    auto record = frame(Kind::UserCommand, payload);
-    if (record.size() > impl_->capacity) throw std::invalid_argument("log record exceeds Chunk capacity");
-    impl_->failed = true;
-    if (impl_->needs_log(record.size())) co_await impl_->open_log_async();
-    const auto record_size = record.size();
-    co_await impl_->log->append_async(std::move(record)); impl_->bytes_since_checkpoint += record_size;
-    impl_->last = lsn; impl_->failed = false;
+    auto expected = impl_->reserved_last;
+    std::size_t bytes = 0;
+    for (const auto& entry : entries) {
+        if (expected == UINT64_MAX || entry.lsn != ++expected) throw Conflict("append LSN must follow reserved tail");
+        if (entry.data.size() > impl_->capacity - 45 || bytes > impl_->capacity - 45 - entry.data.size())
+            throw std::invalid_argument("log batch exceeds Chunk capacity");
+        bytes += 45 + entry.data.size();
+    }
+    if (entries.size() > UINT64_MAX - impl_->log_lsn) throw Conflict("transport log LSN exhausted");
+    if (impl_->needs_log(bytes)) {
+        auto drained = co_await impl_->commit.lock();
+        impl_->require_active();
+        try { co_await impl_->open_log_async(); } catch (...) { impl_->failed = true; throw; }
+    }
+    std::string record; record.reserve(bytes);
+    for (const auto& entry : entries) record += log_record(Kind::UserCommandV2,
+        {++impl_->log_lsn, impl_->committed_log_lsn, entry.lsn, impl_->last}, entry.data);
+    const auto last_transport = impl_->log_lsn;
+    impl_->reserved_last = expected;
+    auto write = impl_->log->append_async(std::move(record)); // Submit before awaiting the commit turn.
+    admission.reset();
+    auto ordered = co_await impl_->commit.lock();
+    try {
+        co_await write;
+        impl_->require_active();
+        impl_->last = expected; impl_->committed_log_lsn = last_transport;
+        impl_->bytes_since_checkpoint += bytes;
+    } catch (...) { impl_->failed = true; throw; }
 }
 
 void ShardJournal::heartbeat() { impl_->append_control(Kind::Heartbeat); }
 
 void ShardJournal::step_down() {
     ControlCommand c; c.type = ControlType::StepDown; c.id = impl_->id + "-step-down";
+    impl_->append_control(Kind::Heartbeat);
     impl_->publish_control(c); impl_->active = false;
 }
 
@@ -858,12 +1041,14 @@ void ShardJournal::change_member(const MembershipChange& change) {
     impl_->require_active();
     if (change.manifest_id != impl_->id) throw Conflict("change does not name current manifest");
     ControlCommand c; c.type = ControlType::ChangeMember; c.id = change.change_id; c.payload = encode_membership(change);
+    impl_->append_control(Kind::Heartbeat);
     impl_->publish_control(c); impl_->active = false;
 
 }
 
 void ShardJournal::transfer_leader(std::string id, std::string target) {
     ControlCommand c; c.type = ControlType::TransferLeader; c.id = std::move(id); c.target = std::move(target);
+    impl_->append_control(Kind::Heartbeat);
     impl_->publish_control(c); impl_->active = false;
 }
 
@@ -874,7 +1059,7 @@ void ShardJournal::checkpoint(std::uint64_t lsn, std::string_view data) {
 void ShardJournal::checkpoint_stream(std::uint64_t lsn, const std::function<void(const SnapshotSink&)>& producer,
                                         const std::function<void()>& maintenance,
                                         const std::function<void(const ControlCommand&)>& started) {
-    impl_->require_active();
+    impl_->require_idle();
     if (lsn != impl_->last) throw Conflict("checkpoint must cover applied tail");
     try {
         const auto command = impl_->checkpoint_request(lsn);
@@ -902,7 +1087,7 @@ bool ShardJournal::checkpoint_due() const {
     return impl_->last != impl_->checkpoint_lsn || impl_->bytes_since_checkpoint >= std::min(impl_->capacity, journal_rollover_bytes) / 2;
 }
 unsigned ShardJournal::collect_garbage(unsigned budget) {
-    impl_->require_active();
+    impl_->require_idle();
     if (!budget || budget > 1024) throw std::invalid_argument("invalid journal GC budget");
     if (impl_->garbage.empty() && !impl_->garbage_parent.empty()) {
         const auto parent = impl_->garbage_parent;
@@ -992,8 +1177,18 @@ Recovery ShardJournal::tail(const std::vector<std::shared_ptr<Replica>>& replica
 Recovery ShardJournal::tail_incremental(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& manifest,
                                           TailCursor& cursor, std::uint64_t applied, Tail* progress,
                                           const std::function<bool(const ControlCommand&)>& interrupt_for_control) {
-    replicas_valid(replicas); id_valid(manifest);
-    if (cursor.manifest != manifest || cursor.expected_applied != applied) { cursor = {}; cursor.manifest = manifest; }
+    if (replicas.size() < quorum || replicas.size() > 5) throw Unavailable("invalid readable journal quorum");
+    for (std::size_t i = 0; i < replicas.size(); ++i) {
+        if (!replicas[i]) throw std::invalid_argument("null journal reader");
+        for (std::size_t j = 0; j < i; ++j)
+            if (replicas[i] == replicas[j]) throw std::invalid_argument("duplicate journal reader");
+    }
+    id_valid(manifest);
+    const bool quorum_read = cursor.quorum_read;
+    const auto preferred = cursor.preferred_replica;
+    const auto observation_time = cursor.observation_time;
+    const auto now = observation_time.value_or(std::chrono::steady_clock::now());
+    if (cursor.manifest != manifest || cursor.expected_applied != applied) { cursor = {}; cursor.quorum_read = quorum_read; cursor.preferred_replica = preferred; cursor.observation_time = observation_time; cursor.manifest = manifest; }
     try {
         auto suffix = read_suffix(replicas, manifest, cursor.manifest_prefix.size());
         std::string bytes = cursor.manifest_prefix + suffix.bytes;
@@ -1060,41 +1255,70 @@ Recovery ShardJournal::tail_incremental(const std::vector<std::shared_ptr<Replic
             if (i < log_floor) { cursor.logs.erase(log.id); continue; }
             const auto next = i + 1 < logs.size() ? logs[i + 1].lsn : 0;
             if (next && next - 1 <= result.last_lsn) { cursor.logs.erase(log.id); continue; }
-            auto [it, inserted] = cursor.logs.try_emplace(log.id, TailCursor::Log{0, log.lsn - 1, false});
-            (void)inserted; auto& position = it->second;
-            const auto content = read_suffix(replicas, log.id, position.offset);
+            auto [it, inserted] = cursor.logs.try_emplace(log.id);
+            auto& position = it->second;
+            if (inserted) { position.lsn = log.lsn - 1; position.replica = cursor.preferred_replica % replicas.size(); }
+            const bool single = records.front().kind == Kind::HeaderV5 && !cursor.quorum_read;
+            const auto content = single ? read_one_suffix(replicas, log.id, position, now) : read_suffix(replicas, log.id, position.offset);
             if (progress && (log.end <= suffix.confirmed || content.confirmed != 0))
                 *progress = {log.id, i + 1, content.confirmed, suffix.sealed || content.sealed};
+            cursor.preferred_replica = position.replica;
             const auto entries = parse(content.bytes);
             auto observed = position.lsn; bool terminal = position.terminal;
+            auto transport_lsn = position.transport_lsn;
             if (next) certified = std::max(certified, next - 1);
             for (const auto& record : entries) {
                 const auto previous = observed;
-                if (user_record(record, observed, terminal)) {
+                const bool user = user_record(record, observed, terminal);
+                if (explicit_commit(record.kind)) {
+                    const auto w = watermark(record);
+                    if (transport_lsn && w.lsn != transport_lsn + 1) throw Corrupt("noncontiguous transport log LSN");
+                    transport_lsn = w.lsn;
+                    position.committed_transport_lsn = std::max(position.committed_transport_lsn, w.commit_lsn);
+                    certified = std::max(certified, w.commit_apply_lsn);
+                } else if (single) {
+                    if (!user || observed > plan.activation_lsn)
+                        throw Corrupt("legacy record outside certified activation baseline");
+                    transport_lsn = 0; // Old envelopes have no transport LSN.
+                }
+                else if (user) {
                     // The single writer cannot submit command N until N-1 has
                     // reached quorum. This carries the commit watermark while busy.
                     certified = std::max(certified, previous);
                 } else certified = std::max(certified, observed);
             }
+            const auto start_offset = position.offset;
             auto offset = position.offset; auto lsn = position.lsn; terminal = position.terminal;
             for (const auto& record : entries) {
                 offset += 13 + record.payload.size();
                 const bool user = user_record(record, lsn, terminal);
-                const bool confirmed = offset <= content.confirmed;
+                const bool confirmed = single ? (explicit_commit(record.kind)
+                    ? watermark(record).lsn <= position.committed_transport_lsn
+                    : user && lsn <= plan.activation_lsn) : offset <= content.confirmed;
                 if (user && lsn > certified && !confirmed) break;
                 if (user && lsn > result.last_lsn) {
                     if (lsn != result.last_lsn + 1) throw Unavailable("incremental tail has a gap");
-                    result.entries.push_back({lsn, std::string(record.payload.substr(8))}); result.last_lsn = lsn;
+                    result.entries.push_back({lsn, std::string(user_payload(record))}); result.last_lsn = lsn;
                 }
                 if (!user && !confirmed) break;
                 if (record.kind == Kind::ChangeMember) result.transfer = cursor.transfer = decode_membership(record.payload.substr(8));
-                position = {offset, lsn, terminal};
+                position.offset = offset; position.lsn = lsn; position.terminal = terminal;
+                if (single) position.transport_lsn = explicit_commit(record.kind) ? watermark(record).lsn : 0;
             }
+            if (single) {
+                position.pending.assign(content.bytes, position.offset - start_offset);
+                if (progress) *progress = {log.id, i + 1, position.offset, suffix.sealed || content.sealed};
+            }
+            if (single && next && result.last_lsn < next - 1) break;
         }
-        if (result.last_lsn < certified) throw Unavailable("incremental tail cannot read a certified prefix");
+        if ((cursor.quorum_read || records.front().kind != Kind::HeaderV5) && result.last_lsn < certified)
+            throw Unavailable("incremental tail cannot read a certified prefix");
         cursor.expected_applied = result.last_lsn;
         return result;
-    } catch (...) { cursor = {}; throw; }
+    } catch (...) {
+        const auto retry = (cursor.preferred_replica + 1) % replicas.size();
+        cursor = {}; cursor.quorum_read = quorum_read; cursor.preferred_replica = retry; cursor.observation_time = observation_time; throw;
+    }
 }
 
 std::vector<ControlCommand> ShardJournal::controls(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& manifest) {

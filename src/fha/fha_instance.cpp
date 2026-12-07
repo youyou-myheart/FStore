@@ -1,6 +1,7 @@
 #include "fha/fha_instance.hpp"
 #include "fha/fha_local_checkpoint.hpp"
 #include <map>
+#include <deque>
 #include <set>
 
 #include <algorithm>
@@ -43,12 +44,86 @@ struct Instance::Impl {
     std::unique_ptr<ShardJournal> journal;
     RootEntry chosen{};
     bool leader = false, mutation_in_flight = false;
-    void check_idle() const { check_owner(); if (mutation_in_flight) throw Conflict("FHA requires serialized mutations"); }
+    void check_idle() const { check_owner(); if (mutation_in_flight || proposal_count) throw Conflict("FHA control requires drained proposals"); }
     struct Mutation {
         Impl& state;
         explicit Mutation(Impl& s) : state(s) { s.check_idle(); s.mutation_in_flight = true; }
         ~Mutation() { state.mutation_in_flight = false; }
     };
+    struct Proposal {
+        std::string command;
+        std::uint64_t lsn = 0;
+        std::exception_ptr error;
+        async::Event done;
+    };
+    std::deque<Proposal*> proposals;
+    std::array<std::optional<async::Task<void>>, 16> batches;
+    unsigned proposal_count = 0, active_batches = 0;
+    std::size_t proposal_bytes = 0;
+    std::uint64_t assigned_lsn = 0;
+    bool pump_posted = false;
+    struct Pump : async::Loop::Node {
+        Impl& state;
+        explicit Pump(Impl& s) : state(s) { run = [](async::Loop::Node* n) noexcept {
+            auto& s = static_cast<Pump*>(n)->state; s.pump_posted = false; s.pump();
+        }; }
+    } pump_node{*this};
+    void kick() {
+        if (!pump_posted) { pump_posted = true; async::Loop::current().post(pump_node); }
+    }
+    void complete(Proposal& request, std::exception_ptr error = {}) {
+        request.error = error; --proposal_count; proposal_bytes -= request.command.size(); request.done.notify();
+    }
+    async::Task<void> run_batch(std::vector<Proposal*> requests) {
+        std::exception_ptr error;
+        const auto sent = clock.now();
+        try {
+            std::vector<LogEntry> entries; entries.reserve(requests.size());
+            for (const auto* r : requests) entries.push_back({r->lsn, r->command});
+            co_await journal->append_batch_async(std::move(entries));
+            if (fsm_failed) throw Conflict("FHA state machine requires recovery");
+            for (auto* r : requests) {
+                try { fsm->apply(r->lsn, r->command); }
+                catch (...) { fsm_failed = true; throw; }
+            }
+            renew(sent);
+        } catch (...) { error = std::current_exception(); demote(); }
+        --active_batches;
+        for (auto* r : requests) complete(*r, error);
+        kick(); // Cleanup the completed coroutine from a later owner turn.
+    }
+    void pump() noexcept {
+        try {
+            for (auto& batch : batches) if (batch && batch->ready()) { batch->get(); batch.reset(); }
+            while (!proposals.empty() && active_batches < batches.size()) {
+                if (!leader || fsm_failed) {
+                    auto* r = proposals.front(); proposals.pop_front();
+                    complete(*r, std::make_exception_ptr(Conflict("FHA writer lost leadership"))); continue;
+                }
+                auto slot = std::find_if(batches.begin(), batches.end(), [](const auto& b) { return !b; });
+                if (slot == batches.end()) { kick(); break; }
+                std::vector<Proposal*> selected; selected.reserve(std::min<std::size_t>(128, proposals.size()));
+                std::size_t bytes = 0;
+                const auto limit = std::min(capacity, journal_rollover_bytes);
+                while (!proposals.empty() && selected.size() < 128) {
+                    auto* r = proposals.front(); const auto size = r->command.size() + 45;
+                    if (!selected.empty() && (size > limit || bytes > limit - size)) break;
+                    bytes += size; selected.push_back(r); proposals.pop_front();
+                }
+                ++active_batches;
+                try { slot->emplace(run_batch(selected)); }
+                catch (...) {
+                    --active_batches; const auto error = std::current_exception();
+                    for (auto* r : selected) complete(*r, error);
+                    throw;
+                }
+            }
+        } catch (...) {
+            auto error = std::current_exception(); demote();
+            while (!proposals.empty()) { auto* r = proposals.front(); proposals.pop_front(); complete(*r, error); }
+        }
+    }
+
     LeaseClock& clock;
     LeaderLease lease;
     TailCursor tail_cursor;
@@ -168,7 +243,9 @@ struct Instance::Impl {
 Instance::Instance(std::vector<std::shared_ptr<Replica>> replicas, std::string root_id, std::string node_id,
              std::uint64_t capacity, std::unique_ptr<Fsm> fsm, LeaseClock* clock)
     : impl_(std::make_unique<Impl>(std::move(replicas), std::move(root_id), std::move(node_id), capacity, std::move(fsm), clock)) {}
-Instance::~Instance() = default;
+Instance::~Instance() {
+    while (impl_->proposal_count || impl_->pump_posted) async::Loop::current().run_one(true);
+}
 
 void Instance::configure_journals(std::vector<std::shared_ptr<Replica>> replicas) {
     impl_->check_idle();
@@ -426,6 +503,7 @@ std::optional<Progress> Instance::catch_up() {
     if (!current) return std::nullopt;
     Tail tail;
     Recovery recovery;
+    state.tail_cursor.observation_time = std::chrono::steady_clock::time_point(state.clock.now());
     try { recovery = ShardJournal::tail_incremental(state.replicas, current->manifest_id, state.tail_cursor,
                                                   state.fsm_failed ? 0 : state.fsm->last_applied(), &tail,
         [&](const ControlCommand& command) {
@@ -461,23 +539,28 @@ std::optional<Progress> Instance::catch_up() {
 
 std::uint64_t Instance::propose(std::string_view command) { return propose_async(std::string(command)).get(); }
 async::Task<std::uint64_t> Instance::propose_async(std::string command) {
+    co_return co_await propose_stamped_async([command = std::move(command)](std::uint64_t) mutable { return std::move(command); });
+}
+async::Task<std::uint64_t> Instance::propose_stamped_async(std::function<std::string(std::uint64_t)> encode) {
     auto& state = *impl_;
-    state.check_idle(); state.require_fsm(); state.require_primary();
-    rotate_if_needed();
-    Impl::Mutation active(state);
+    state.check_owner(); state.require_fsm(); state.require_primary();
+    if (state.mutation_in_flight) throw Conflict("FHA control mutation is in progress");
+    if (!state.proposal_count) {
+        rotate_if_needed(); state.assigned_lsn = state.journal->last_lsn();
+        if (state.assigned_lsn != state.fsm->last_applied()) throw Corrupt("FHA leader has unapplied log entries");
+    }
     if (!state.fsm_ready || state.fsm_failed) throw Conflict("FHA state machine requires recovery");
-    state.fsm->validate(command);
-    if (command.size() > state.capacity - 21) throw std::invalid_argument("FSM command exceeds configured LogChunk capacity");
-    const auto last = state.journal->last_lsn();
-    if (last == std::numeric_limits<std::uint64_t>::max()) throw Conflict("FHA log sequence exhausted");
-    if (last != state.fsm->last_applied()) throw Corrupt("FHA leader has unapplied log entries");
-    const auto sent = state.clock.now();
-    try { co_await state.journal->append_async(last + 1, command); }
-    catch (...) { state.demote(); throw; }
-    try { state.fsm->apply(last + 1, command); }
-    catch (...) { state.demote(); state.fsm_failed = true; throw; }
-    state.renew(sent);
-    co_return last + 1;
+    if (state.proposal_count >= 2048) throw Unavailable("FHA proposal queue is full");
+    if (state.assigned_lsn == UINT64_MAX) throw Conflict("FHA log sequence exhausted");
+    Impl::Proposal request; request.lsn = state.assigned_lsn + 1; request.command = encode(request.lsn);
+    state.fsm->validate(request.command);
+    if (request.command.size() > state.capacity - 45) throw std::invalid_argument("FSM command exceeds configured LogChunk capacity");
+    if (request.command.size() > 64 * 1024 * 1024 - state.proposal_bytes) throw Unavailable("FHA proposal byte limit exhausted");
+    state.proposals.push_back(&request);
+    state.assigned_lsn = request.lsn; ++state.proposal_count; state.proposal_bytes += request.command.size(); state.kick();
+    co_await request.done;
+    if (request.error) std::rethrow_exception(request.error);
+    co_return request.lsn;
 }
 
 std::optional<std::string> Instance::get(std::string_view key) const { return get_async(std::string(key)).get(); }

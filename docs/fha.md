@@ -123,16 +123,18 @@ WriteBatch 支持 `Put/Delete/Clear/Count/Empty/Contains`，同一 key 多次出
 
 | 位置 | 类型 | 内容 |
 |---|---|---|
-| Log | UserCommand=4 | 新的业务 LSN + command，提交后进入 FSM apply |
-| Log | Heartbeat=6 | 最近业务 LSN；物理日志位置增长，用于续约 |
+| Log | UserCommandV2=23 | 日志 LSN、commit_lsn、业务 apply_lsn、commit_apply_lsn、command |
+| Log | HeartbeatV2=24 | 相同四个 LSN 字段，无 command；日志 LSN 递增，业务 LSN 不变 |
 | Manifest | Control=18 / ControlCommitted=19 | 控制命令及其提交证明 |
 | Manifest | CheckpointDigest=20 | checkpoint 命令 ID、快照长度和 CRC32C |
+
+旧 UserCommand=4、Heartbeat=6 保留读取兼容；新格式的字段定义见 [流水写协议](fha-pipeline.md)。
 
 Checkpoint、StepDown、TransferLeader、ChangeMember 统一走 Manifest。Checkpoint 带 `at_lsn=N`，主备在 apply(N) 后、apply(N+1) 前各自生成本地快照；其他三种不带 LSN，确认后立即处理。只有 leader 发布共享快照。命令意图不等于快照完成，必须发布完整 CheckpointSet 才能回收旧 WAL。
 
 `StepDown` 先撤销本地主写，再发布终止意图，失败或丢回复也保持退主。指定接班节点使用 `TransferLeader` RPC / CLI，目标 follower 发现 Manifest 意图后执行正常选主和 Lease 排空流程。FMaster 调度器采用这条链路。
 
-新 Manifest 使用 HeaderV4，旧 Log 控制记录保留读取兼容；升级边界、编码、执行队列、幂等恢复和本地快照目录见 [Manifest 控制命令](fha-manifest-controls.md)。业务 LSN 只在用户命令上增加，不因内部控制出现 FSM LSN 空洞。
+新 Manifest 使用 HeaderV5，包含显式日志提交水位，见 [流水写与单副本追尾](fha-pipeline.md)；旧 Log 控制记录保留读取兼容；升级边界、编码、执行队列、幂等恢复和本地快照目录见 [Manifest 控制命令](fha-manifest-controls.md)。业务 LSN 只在用户命令上增加，不因内部控制出现 FSM LSN 空洞。
 
 ## Propose 与状态机
 
@@ -223,21 +225,21 @@ Blob 保存创建时的 Space 身份和规格，续分配/定位发现内存投�
 
 ## 日志心跳与自动选主
 
-主节点在固定 shard 工作线程上检查续约；默认最近 **100 ms** 没有成功用户日志写时，才向当前 LogChunk 追加心跳，仍要求 3/5 持久化确认。重复心跳抑制从确认时间计算，读 Lease 仍从发送时间计算。心跳是独立类型的完整记录，不增加业务 LSN，重放时校验后跳过。正常路径只发送新记录及其期望 offset；不修改 PaxosChunk，不需要重新读取整块日志。心跳失败则停止本轮主节点服务。
+主节点在固定 shard 工作线程上检查续约；默认最近 **100 ms** 没有成功用户日志写时，才向当前 LogChunk 追加心跳，仍要求 3/5 持久化确认。重复心跳抑制从确认时间计算，读 Lease 仍从发送时间计算。心跳是独立类型的完整记录，会增加日志 LSN，不增加业务 apply_lsn，重放时不交给用户 FSM。正常路径只发送新记录及其期望 offset；不修改 PaxosChunk，不需要重新读取整块日志。心跳失败则停止本轮主节点服务。
 
 单个存储位置失败不会让后续心跳反复选主。每个普通元数据 Chunk 独立保存本地可写位置集合；失败或丢回复的位置不再参与该 Chunk 的后续追加，只有新 Chunk 才重新尝试配置中的全部位置。集合缩小不会降低 quorum：剩余两份确认仍然失败且不 apply。新 leader 创建新的 Manifest/Log，不恢复旧 Chunk 的本地追加状态。
 
 LogChunk 的轮换目标为 `min(4 MiB, 配置容量)`，计入 FJM1 帧头、LSN、载荷与校验和。下一条完整记录将越过目标时先封存旧日志的 quorum，再发布新 LogRef、写新日志，不拆分 entry。为兼容既有请求上限，单条超过 4 MiB 但不超过配置容量的记录单独占一块，下一次追加再轮换。Manifest 容量接近轮换水位时才需要新世代，并预留 LogRef/CheckpointRef 的空间；FSM Checkpoint 使用分段封存和整组引用发布，见 [性能与回收](fha-performance.md)。
 
-follower 默认每隔 100 ms 只读追尾并 apply，然后观察已选定 Manifest、当前 LogChunk 的 ID 和长度来更新进度。KV 模式需要读取增量日志正文；保存已验证 Manifest 前缀和 Log 游标，只读取新增字节。旧的任意字节模式只观察长度，使用 `Read(head_only=true)` RPC，返回容量、封存状态和逻辑长度；存储端已有 FD、长度和定位索引缓存，冷加载仍校验文件。
+follower 默认每隔 100 ms 只读追尾并 apply，然后观察已选定 Manifest、当前 LogChunk 的 ID 和长度来更新进度。KV 模式的 V5 LogChunk 每轮只读一个副本的增量正文，保留待 apply 后缀，按显式 commit_lsn 释放已提交前缀。Manifest/Root 仍校验 quorum。旧的任意字节模式只观察长度，使用 `Read(head_only=true)` RPC，返回容量、封存状态和逻辑长度；存储端已有 FD、长度和定位索引缓存，冷加载仍校验文件。
 
 只有多数派可确认的进度增长才更新本地计时器：
 
 ```text
-progress = (root slot, LogChunk 序号, 多数派前缀长度)
+progress = (root slot, LogChunk 序号, 已证明提交的前缀长度)
 ```
 
-长度取至少三个副本支持的前缀，单个副本的未提交尾部不续租。日志滚动由 LogChunk 序号递增体现，不能仅比较字节长度。重复、倒退、查询失败或未决 root 的回复不续租。新任期尚未激活时，已认证的新 root 可以提供一次等待窗口，复制日志的多数派进度继续增长时也可续期。KV 模式此时只观察存活进度，不 apply、不将 FSM 标为可用；确认激活后才能应用数据。缺少 quorum、数据损坏以及 apply 失败不会走这条待激活路径。
+V5 按显式提交水位计算前缀，旧格式仍读取 quorum；单个副本的未提交尾部不续租。日志滚动由 LogChunk 序号递增体现，不能仅比较字节长度。重复、倒退、查询失败或未决 root 的回复不续租。新任期尚未激活时，已认证的新 root 可以提供一次等待窗口，复制日志的多数派进度继续增长时也可续期。KV 模式此时只观察存活进度，不 apply、不将 FSM 标为可用；确认激活后才能应用数据。缺少 quorum、数据损坏以及 apply 失败不会走这条待激活路径。
 
 默认连续 **1 s** 没有新进度，follower 加少量随机退避后发起选举；每次仍创建并持久化新的 Manifest 后才能竞争 root。失败的选举有退避，不忙循环。尚未 bootstrap 的 root 不会自动创建。新主继续完成旧 Manifest/日志的多数派封存和恢复；仅选定新 root 还不能立即服务。
 

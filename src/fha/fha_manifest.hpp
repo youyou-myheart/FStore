@@ -25,6 +25,8 @@ enum class JournalOperation : std::uint8_t {
     HeaderV3 = 14, // Requires the bounded read-lease takeover protocol.
     Control = 18, ControlCommitted = 19, CheckpointDigest = 20,
     HeaderV4 = 21, // Manifest controls and exact apply barriers.
+    HeaderV5 = 22, // Explicit commit watermark; concurrent journal appends.
+    UserCommandV2 = 23, HeartbeatV2 = 24,
 };
 
 // A newly elected V2/V3 generation is still publishing its copied baseline. A
@@ -82,14 +84,24 @@ public:
 struct Tail {
     std::string log_id;
     std::uint64_t log_sequence = 0; // 1-based LogRef ordinal, independent of business LSN.
-    std::uint64_t length = 0;       // Prefix present on at least three replicas.
+    std::uint64_t length = 0;       // Certified committed byte prefix; never raw uncommitted file length.
     bool sealed = false;
 };
 
-// Owner-local validated prefix positions. Uncommitted suffixes are never
-// retained as the next read offset. A failed apply or generation change resets it.
+// Owner-local applied positions plus validated, received-but-uncommitted bytes.
+// Next reads skip buffered bytes; apply advances only to a certified prefix.
 struct TailCursor {
-    struct Log { std::uint64_t offset = 0, lsn = 0; bool terminal = false; };
+    struct Log {
+        std::uint64_t offset = 0, lsn = 0;
+        bool terminal = false;
+        std::string pending;
+        unsigned replica = 0, idle = 0;
+        std::chrono::steady_clock::time_point last_growth{};
+        std::uint64_t transport_lsn = 0, committed_transport_lsn = 0;
+    };
+    unsigned preferred_replica = 0;
+    std::optional<std::chrono::steady_clock::time_point> observation_time;
+    bool quorum_read = false; // Explicit diagnostic compatibility path; normal followers leave false.
     std::string manifest, manifest_prefix;
     std::map<std::string, Log> logs;
     std::optional<MembershipChange> transfer;
@@ -99,7 +111,8 @@ struct TailCursor {
 
 // One writer per manifest generation. A failed mutation poisons this instance;
 // recover through a NEW election/manifest instead of trying a different value
-// at the uncertain offset. Calls must be serialized by the shard owner.
+// at the uncertain offset. Data batches may overlap on the same shard owner;
+// controls and checkpoints require all batches to have completed.
 class ShardJournal {
 public:
     ShardJournal(std::vector<std::shared_ptr<Replica>> replicas, std::string manifest_id,
@@ -119,6 +132,7 @@ public:
     void transfer_leader(std::string id, std::string target);
     void append(std::uint64_t lsn, std::string_view data);
     async::Task<void> append_async(std::uint64_t lsn, std::string data);
+    async::Task<void> append_batch_async(std::vector<LogEntry> entries);
     // Durable liveness record, retaining the current business LSN.
     void heartbeat();
     // Terminal record for this generation. Does not consume a user LSN. A

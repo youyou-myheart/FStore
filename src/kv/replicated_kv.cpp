@@ -66,10 +66,8 @@ async::Task<std::uint64_t> DB::SubmitAsync(std::vector<fha::KvMutation> entries,
     std::vector<std::string> keys; keys.reserve(entries.size());
     for (const auto& entry : entries) keys.push_back(entry.key);
     auto rows = co_await rows_.lock(std::move(keys));
-    auto turn = co_await proposals_.lock();
+    const auto encode = [&](std::uint64_t assigned) {
     if (stamp) {
-        const auto applied = instance_.status().last_applied;
-        if (applied == UINT64_MAX) throw Conflict("KV LSN exhausted");
         auto found = entries.end();
         for (auto it = entries.begin(); it != entries.end(); ++it) if (it->key == stamp_key) {
             if (found != entries.end() || it->operation != fha::KvOperation::Put)
@@ -77,12 +75,14 @@ async::Task<std::uint64_t> DB::SubmitAsync(std::vector<fha::KvMutation> entries,
             found = it;
         }
         if (found == entries.end()) throw std::invalid_argument("commit stamp key is absent from batch");
-        found->value = stamp(applied + 1);
+        found->value = stamp(assigned);
     }
     // Preserve the existing single-Put encoding as well as ordered batches.
     auto command = entries.size() == 1 && entries[0].operation == fha::KvOperation::Put
         ? fha::encode_set(entries[0].key, entries[0].value) : fha::encode_write_batch(entries);
-    co_return co_await instance_.propose_async(std::move(command));
+    return command;
+    };
+    co_return co_await instance_.propose_stamped_async(encode);
 }
 fha::ReadTerm DB::CheckReadLease() { CheckOwner(); return instance_.check_read_lease(); }
 void DB::ValidateReadLease(fha::ReadTerm term) { CheckOwner(); instance_.validate_read_lease(term); }

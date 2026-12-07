@@ -39,16 +39,16 @@ void large_checkpoint_cold_tail_takeover_and_gc() {
     Cluster c; Instance leader(c.nodes, "root", "a", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign();
     Instance follower(c.nodes, "root", "b", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
-    leader.propose(encode_set("early", "durable")); follower.catch_up();
+    leader.propose(encode_set("early", "durable")); leader.heartbeat(); follower.catch_up();
     const auto old = leader.observe()->log_id;
     for (unsigned i = 0; i < 10; ++i) leader.propose(encode_set("key" + std::to_string(i), std::string(1 << 20, 'a' + i)));
-    leader.snapshot(); leader.propose(encode_set("late", "tail"));
+    leader.snapshot(); leader.propose(encode_set("late", "tail")); leader.heartbeat();
     for (unsigned i = 0; i < 64; ++i) leader.collect_garbage(16);
     for (const auto& n : c.nodes) unit::expect<NotFound>([&] { n->read(old); });
     follower.catch_up(); check(follower.status().last_applied == 12 && follower.get("late") == "tail", "lagging follower could not cross collected WAL");
     for (unsigned i = 0; i < 10; ++i) check(follower.get("key" + std::to_string(i)) == std::string(1 << 20, 'a' + i), "segmented restore lost a value");
     auto next = follower.campaign(); check(next.recovery.checkpoint_data.size() > max_chunk_bytes, "test did not restore a large checkpoint");
-    follower.propose(encode_set("new", "term"));
+    follower.propose(encode_set("new", "term")); follower.heartbeat();
     for (unsigned i = 0; i < 128; ++i) follower.collect_garbage(16);
     Instance cold(c.nodes, "root", "c", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
     cold.catch_up(); check(cold.get("early") == "durable" && cold.get("new") == "term", "generation GC broke cold recovery");
@@ -76,7 +76,7 @@ void checkpoint_stream_renews_lease_between_parts() {
     c.peer(0).on_write = [&](const auto&, std::string_view bytes) {
         if (bytes.size() < 5 || bytes.substr(0, 4) != "FJM1") return;
         if (static_cast<unsigned char>(bytes[4]) == 5) { ++parts; c.clock.advance(std::chrono::milliseconds(120)); }
-        if (static_cast<unsigned char>(bytes[4]) == 6) ++heartbeats;
+        if (static_cast<unsigned char>(bytes[4]) == static_cast<unsigned>(JournalOperation::HeartbeatV2)) ++heartbeats;
     };
     leader.snapshot(); c.peer(0).on_write = {};
     check(parts >= 3 && heartbeats >= parts, "long checkpoint starved heartbeat renewal");

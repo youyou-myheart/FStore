@@ -70,16 +70,16 @@ void incremental_tail_transfers_only_new_committed_bytes() {
     primary.bootstrap(); primary.campaign();
     for (unsigned i = 0; i < 64; ++i) primary.propose(encode_set("key-" + std::to_string(i), std::string(4096, 'x')));
     Instance follower(c.replicas, "root", "b", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
-    follower.catch_up(); check(follower.status().last_applied == 64, "initial incremental recovery lost data");
+    primary.heartbeat(); follower.catch_up(); check(follower.status().last_applied == 64, "initial incremental recovery lost data");
     const auto transferred = [&] { std::size_t n = 0; for (unsigned i = 0; i < 5; ++i) n += c.peer(i).range_bytes; return n; };
     const auto initial = transferred();
     for (unsigned i = 0; i < 10; ++i) follower.catch_up();
     check(transferred() == initial, "idle tail retransferred old Manifest or Log payloads");
-    primary.propose(encode_set("new", "value")); follower.catch_up();
+    primary.propose(encode_set("new", "value")); primary.heartbeat(); follower.catch_up();
     check(follower.get("new") == "value" && transferred() - initial < 1024, "one new entry caused full-log transfer");
-    primary.snapshot(); primary.propose(encode_set("after", "checkpoint")); follower.catch_up();
+    primary.snapshot(); primary.propose(encode_set("after", "checkpoint")); primary.heartbeat(); follower.catch_up();
     check(follower.get("after") == "checkpoint", "checkpoint interrupted incremental cursor");
-    primary.campaign(); primary.propose(encode_set("new-term", "ok")); follower.catch_up();
+    primary.campaign(); primary.propose(encode_set("new-term", "ok")); primary.heartbeat(); follower.catch_up();
     check(follower.get("new-term") == "ok", "manifest change did not reset incremental cursor");
 }
 
@@ -131,12 +131,12 @@ void user_and_internal_operations_dispatch_separately() {
     check(leader.propose(batch) == 2 && primary->calls == 2, "batch did not apply once");
     check(leader.propose(encode_write_batch({{KvOperation::Delete, "temporary", {}}})) == 3 && primary->calls == 3,
           "Delete bypassed apply");
-    follower.catch_up(); check(standby->calls == 3 && !standby->kv.get("temporary") && standby->kv.get("last") == "y", "follower missed Delete/batch");
+    leader.heartbeat(); follower.catch_up(); check(standby->calls == 3 && !standby->kv.get("temporary") && standby->kv.get("last") == "y", "follower missed Delete/batch");
     leader.snapshot(); leader.heartbeat(); follower.catch_up();
     check(primary->calls == 3 && standby->calls == 3 && leader.status().last_applied == 3,
           "checkpoint/internal operation called apply or consumed user LSN");
     check(leader.propose(encode_set("after", "checkpoint")) == 4, "internal operation left an LSN gap");
-    follower.catch_up();
+    leader.heartbeat(); follower.catch_up();
     leader.step_down(); follower.catch_up(); follower.catch_up();
     check(!leader.status().leader && primary->calls == 4 && standby->calls == 4,
           "StepDown reached user FSM or repeated polling reapplied commands");
@@ -180,7 +180,7 @@ void follower_tails_without_storage_mutations() {
     const auto binary = std::string("v\0\xff", 3);
     check(leader.propose(encode_set("key", binary)) == 1 && leader.get("key") == binary,
           "leader state is not visible immediately after proposal");
-    leader.propose(encode_set("other", "two"));
+    leader.propose(encode_set("other", "two")); leader.heartbeat();
     const auto before = c.mutations();
     const auto progress = follower.catch_up();
     check(progress && follower.get("key") == binary && follower.get("other") == "two" &&
@@ -208,6 +208,7 @@ void checkpoint_rollover_and_restart_recovery() {
         }
         check(leader.observe()->log_id != first_log, "test did not exercise a LogChunk rollover");
         Instance follower(c.replicas, "root-snapshot", "follower", 2048, std::make_unique<KvFsm>(), &c.clock);
+        leader.heartbeat();
         const auto before = c.mutations();
         follower.catch_up();
         check(c.mutations() == before && follower.status().last_applied == 19 && follower.get("key") == final &&
@@ -222,6 +223,7 @@ void checkpoint_rollover_and_restart_recovery() {
           restarted.get("stable") == "preserved", "campaign returned leadership before checkpoint and log replay");
     check(restarted.propose(encode_set("key", "after restart")) == 20, "restart lost the next LSN");
     Instance fresh_follower(c.replicas, "root-snapshot", "fresh-follower", 2048, std::make_unique<KvFsm>(), &c.clock);
+    restarted.heartbeat();
     const auto before = c.mutations();
     fresh_follower.catch_up();
     check(c.mutations() == before && fresh_follower.get("key") == "after restart" &&
@@ -334,7 +336,7 @@ void pending_activation_reports_progress_without_applying() {
     Instance fresh(c.replicas, "root-pending", "fresh", capacity, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap();
     const auto elected = leader.campaign();
-    leader.propose(encode_set("key", "baseline"));
+    leader.propose(encode_set("key", "baseline")); leader.heartbeat();
     follower.catch_up();
     check(follower.get("key") == "baseline" && follower.status().last_applied == 1,
           "test follower did not establish its baseline");
@@ -360,7 +362,7 @@ void pending_activation_reports_progress_without_applying() {
 
     const auto recovered = pending.activate();
     check(recovered.last_lsn == 1, "activation lost acknowledged predecessor data");
-    pending.append(2, encode_set("key", "after activation"));
+    pending.append(2, encode_set("key", "after activation")); pending.heartbeat();
     const auto before_tail = c.mutations();
     follower.catch_up();
     fresh.catch_up();

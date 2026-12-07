@@ -35,10 +35,10 @@ public:
     Head head(const std::string& id) override { available(); return file_.head(id); }
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) override {
         available(); file_.write(id, offset, data, seal);
-        if (data.size() >= 21 && data.starts_with("FJM1") && static_cast<unsigned char>(data[4]) == 4) {
+        if (data.size() >= 45 && data.starts_with("FJM1") && static_cast<unsigned char>(data[4]) == static_cast<unsigned>(JournalOperation::UserCommandV2)) {
             stored_lsn = 0;
-            for (unsigned i = 9; i < 17; ++i) stored_lsn = (stored_lsn << 8) | static_cast<unsigned char>(data[i]);
-            stored_command.assign(data.substr(17, data.size() - 21));
+            for (unsigned i = 25; i < 33; ++i) stored_lsn = (stored_lsn << 8) | static_cast<unsigned char>(data[i]);
+            stored_command.assign(data.substr(41, data.size() - 45));
         }
         if (lose_log_ack && !seal && id.find("-l") != id.npos) throw Unavailable("durable log reply lost");
     }
@@ -140,7 +140,13 @@ private:
         check(!node.get("never-written"), "FSM invented an unrelated key");
     }
     void synchronize() {
-        check(nodes_[1 - leader_]->catch_up().has_value(), "follower lost initialized root");
+        nodes_[leader_]->heartbeat(); // Explicitly advertise the latest committed prefix before comparing full states.
+        for (unsigned attempt = 0; attempt < 10; ++attempt) {
+            check(nodes_[1 - leader_]->catch_up().has_value(), "follower lost initialized root");
+            if (nodes_[1 - leader_]->status().last_applied == lsn_) break;
+            clock_.advance(std::chrono::milliseconds(250));
+            nodes_[leader_]->renew_lease_if_due(std::chrono::milliseconds(100));
+        }
         verify(*nodes_[1 - leader_]);
     }
     void set(unsigned key, const std::string& data) {

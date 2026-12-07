@@ -79,13 +79,16 @@ public:
     void configure_local_checkpoints(std::filesystem::path directory);
     // Non-mutating quorum observation for failure detection, not a read lease.
     std::optional<Progress> observe();
-    // Ordinary quorum tail is read-only. A durable membership intent/redirect
+    // Normal V5 Log tail reads one replica; discovery/recovery retains quorum.
+    // A durable membership intent/redirect
     // triggers helper completion; a targeted transfer intent triggers campaign.
     // Checkpoint controls generate local artifacts at the exact apply boundary.
     std::optional<Progress> catch_up();
     // Acknowledges only after quorum-durable append AND successful FSM apply.
     std::uint64_t propose(std::string_view command);
     async::Task<std::uint64_t> propose_async(std::string command);
+    // Encode receipts using the assigned user LSN before queueing the proposal.
+    async::Task<std::uint64_t> propose_stamped_async(std::function<std::string(std::uint64_t)> encode);
     // Local KV view, possibly stale; does not establish a read barrier.
     std::optional<std::string> get(std::string_view key) const;
     async::Task<std::optional<std::string>> get_async(std::string key) const;

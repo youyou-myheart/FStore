@@ -41,6 +41,9 @@ message WriteRequest {
   bool seal = 6;
   optional uint32 pg_id = 7;
   uint64 pg_epoch = 8;
+  // Opt-in journal append reordering. Zero retains immediate CAS semantics
+  // (in particular Paxos writes); nonzero waits for a missing prefix, <=60s.
+  uint32 wait_timeout_ms = 9;
 }
 message WriteResponse { Status status = 1; }
 

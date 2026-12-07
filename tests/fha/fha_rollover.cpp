@@ -94,20 +94,20 @@ void four_mebibytes_and_whole_entry_boundary() {
     Cluster c; ShardJournal journal(c.replicas, "manifest"); journal.prepare(); journal.activate();
     const auto original = journal.current_tail();
     c.peers[4]->fail_id = original.log_id;
-    const std::string entry(journal_rollover_bytes / 4 - 21, 'x');
+    const std::string entry(journal_rollover_bytes / 4 - 45, 'x');
     for (unsigned i = 1; i <= 4; ++i) journal.append(i, entry);
     unit::check(journal.current_tail().length == journal_rollover_bytes && journal.current_tail().log_id == original.log_id,
                 "did not fill complete entries to exactly 4 MiB");
     journal.heartbeat();
-    unit::check(journal.current_tail().log_id != original.log_id && journal.current_tail().length == 21,
+    unit::check(journal.current_tail().log_id != original.log_id && journal.current_tail().length == 45,
                 "4 MiB rollover did not put whole heartbeat in new log");
     unit::check(c.peers[0]->file.head(original.log_id).sealed, "full log not sealed");
-    unit::check(c.peers[4]->file.head(journal.current_tail().log_id).length == 21, "fresh Chunk kept failed position excluded");
+    unit::check(c.peers[4]->file.head(journal.current_tail().log_id).length == 45, "fresh Chunk kept failed position excluded");
     // An oversized single entry retains the existing capacity contract and is
     // kept whole in its own Chunk. The following append must roll again.
     const std::string oversized(journal_rollover_bytes + 1, 'y');
     journal.append(5, oversized); const auto big = journal.current_tail();
-    unit::check(big.length == oversized.size() + 21 && big.log_id != original.log_id, "oversized entry was split or combined");
+    unit::check(big.length == oversized.size() + 45 && big.log_id != original.log_id, "oversized entry was split or combined");
     journal.append(6, "after");
     unit::check(journal.current_tail().log_id != big.log_id && c.peers[0]->file.head(big.log_id).sealed,
                 "oversized standalone entry did not roll on next append");

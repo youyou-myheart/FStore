@@ -112,6 +112,11 @@ public:
                                                      std::string_view data, bool seal, CompletionSignal&) {
         write(id, offset, data, seal); return {}; // Synchronous implementations already completed.
     }
+    // Only journal data uses an offset-ordered pipeline. Paxos retains CAS.
+    virtual std::unique_ptr<PendingWrite> begin_append(const std::string& id, std::uint64_t offset,
+                                                      std::string_view data, CompletionSignal& signal) {
+        return begin_write(id, offset, data, false, signal);
+    }
 };
 
 class FileReplica final : public Replica, public OwnerBound {

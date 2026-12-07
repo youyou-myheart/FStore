@@ -61,6 +61,7 @@ public:
     RangeView read_range(const std::string&, std::uint64_t offset, std::uint64_t length) override;
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal = false) override;
     std::unique_ptr<PendingWrite> begin_write(const std::string&, std::uint64_t, std::string_view, bool, CompletionSignal&) override;
+    std::unique_ptr<PendingWrite> begin_append(const std::string&, std::uint64_t, std::string_view, CompletionSignal&) override;
     async::Task<void> create_async(std::string id, std::uint64_t capacity) override;
     async::Task<void> create_paxos_async(std::string id, std::uint64_t capacity) override;
     async::Task<View> read_async(std::string id) override;
@@ -70,6 +71,7 @@ public:
     async::Task<void> write_async(std::string id, std::uint64_t offset, std::string data, bool seal = false) override;
     async::Task<void> retire_journal_async(std::string id) override;
 private:
+    std::unique_ptr<PendingWrite> start_write(const std::string&, std::uint64_t, std::string_view, bool, CompletionSignal&, bool ordered);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

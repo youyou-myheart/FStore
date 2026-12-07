@@ -67,7 +67,7 @@ void normal_transfer_and_restart() {
     leader->change_member(change);
     auto different = change; different.new_root = "wrong";
     unit::expect<Conflict>([&] { leader->change_member(different); });
-    c.nodes["E"]->offline = true;
+    leader->heartbeat(); c.nodes["E"]->offline = true;
     auto follower = c.instance("restarted-old-config"); follower->catch_up();
     check(follower->status().root_id == "root-v2" && follower->get("after") == "new", "old seed failed to follow redirect");
     leader.reset(); follower->campaign();
@@ -163,7 +163,7 @@ void transfer_with_unavailable_new_voters() {
         check(leader->status().leader && leader->status().root_id == "root-v2", "available destination quorum could not take over");
         check(leader->get("committed") == "before" && leader->propose(encode_set("tail", "after")) == 2,
               "degraded transfer lost committed state or could not write");
-        leader.reset();
+        leader->heartbeat(); leader.reset();
         auto follower = c.instance("restart"); follower->catch_up();
         check(follower->get("tail") == "after", "restart could not follow degraded transfer");
         c.nodes["C"]->offline = false; c.nodes["F"]->fail_create = false;
@@ -194,7 +194,7 @@ void failed_destination_preflight_keeps_old_leader() {
     check(leader->status().leader && leader->status().manifest_id == manifest && leader->status().root_id == "root",
           "failed destination preflight stopped old generation");
     check(leader->propose(encode_set("key", "still-serving")) == 2, "preflight failure appended terminal intent");
-    auto follower = c.instance("observer"); follower->catch_up();
+    leader->heartbeat(); auto follower = c.instance("observer"); follower->catch_up();
     check(follower->status().root_id == "root" && follower->get("key") == "still-serving", "preflight published redirect");
     for (auto& [id, node] : c.nodes) node->fail_create = false;
     leader->change_member(change);
@@ -204,7 +204,7 @@ void failed_destination_preflight_keeps_old_leader() {
 void completed_retry_after_restart_does_not_campaign() {
     Cluster c; auto leader = c.instance("leader"); leader->bootstrap(); leader->campaign();
     leader->propose(encode_set("key", "before")); const auto change = c.change(*leader);
-    leader->change_member(change); leader->propose(encode_set("key", "after"));
+    leader->change_member(change); leader->propose(encode_set("key", "after")); leader->heartbeat();
     const auto manifest = leader->status().manifest_id;
     auto follower = c.instance("restart"); follower->change_member(change);
     check(!follower->status().leader && follower->status().manifest_id == manifest && follower->get("key") == "after",

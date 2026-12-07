@@ -281,8 +281,15 @@ void membership_rpc_redirect_and_takeover() {
     const auto elected_manifest = primary->status().shard().manifest_id();
     auto restarted = cluster.master("member-restarted");
     const auto retried = restarted->call(&control::FhaService_Stub::ChangeMember, request);
-    check(!retried.shard().leader() && retried.shard().manifest_id() == elected_manifest &&
-          restarted->get("committed").value() == "after", "completed ChangeMember retry forced election or missed data");
+    check(!retried.shard().leader() && retried.shard().manifest_id() == elected_manifest,
+          "completed ChangeMember retry forced election");
+    // A successful write can precede publication of its commit watermark.
+    // Exercise the real idle-heartbeat/follower timers instead of assuming an
+    // immediate quorum tail in the ChangeMember response.
+    const auto caught_up = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (restarted->get("committed").value() != "after" && std::chrono::steady_clock::now() < caught_up)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(restarted->get("committed").value() == "after", "follower missed the published commit watermark");
     check(primary->set("healthy", "leader").lsn() == 3 && primary->status().shard().manifest_id() == elected_manifest,
           "restarted follower retry fenced healthy RPC leader");
     primary.reset(); cluster.nodes[4]->stop();

@@ -29,28 +29,97 @@ void quorum_then_apply_on_owner_and_exclusive_mutations() {
     auto other = db.PutAsync("other", "queued");
     check(!other.ready(), "different-row write did not wait asynchronously for its submission turn");
     unit::expect<Conflict>([&] { leader.campaign(); });
+    async::poll();
+    for (unsigned i = 0; i < 5; ++i) check(peer(i).calls.size() == 1, "ready requests were not grouped into one append");
     peer(0).pending->release(false); peer(1).pending->release(false); async::poll();
     check(!write.ready() && !leader.get_async("key").get(), "minority write became visible");
     peer(2).pending->release(false);
     check(write.get() == 1 && db.GetAsync("key").get() == "value", "quorum success did not apply before completion");
     peer(3).pending->release(false); peer(4).pending->release(false);
     async::poll();
-    for (unsigned i = 0; i < 5; ++i) peer(i).pending->release(false);
     check(other.get() == 2 && leader.get("other") == "queued", "queued proposal lost LSN order");
     auto failed = db.PutAsync("failed", "not-committed");
     auto same_failed = db.PutAsync("failed", "queued");
     auto other_failed = db.PutAsync("elsewhere", "queued");
+    async::poll();
     peer(0).pending->release(false); peer(1).pending->release(false);
     for (unsigned i = 2; i < 5; ++i) peer(i).pending->release(true);
     unit::expect<Unavailable>([&] { failed.get(); });
     unit::expect<Conflict>([&] { same_failed.get(); });
-    unit::expect<Conflict>([&] { other_failed.get(); });
+    unit::expect<Unavailable>([&] { other_failed.get(); });
     check(!leader.status().leader && leader.status().last_applied == 2 && !leader.get_async("failed").get(), "failed quorum applied or retained primary");
     check(leader.scan_async("", std::nullopt, 10).get().entries.size() == 2, "async scan lost committed FSM");
     for (unsigned i = 0; i < 5; ++i) peer(i).paused = false;
     leader.campaign();
     check(db.PutAsync("failed", "recovered").get() >= 3 && leader.get("failed") == "recovered",
           "failed proposal left row/submission lock held after campaign");
+}
+
+void sixteen_batches_single_tail_waits_for_explicit_commit() {
+    Directory directory; test::LeaseClock clock;
+    std::vector<std::shared_ptr<Replica>> replicas;
+    for (unsigned i = 0; i < 5; ++i) replicas.push_back(std::make_shared<Peer>(directory.path / std::to_string(i)));
+    auto peer = [&](unsigned i) -> Peer& { return static_cast<Peer&>(*replicas[i]); };
+    Instance leader(replicas, "root", "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &clock);
+    leader.bootstrap(); leader.campaign(); kv::DB db(leader);
+    for (unsigned i = 0; i < 5; ++i) peer(i).paused = true;
+    std::vector<async::Task<std::uint64_t>> writes; writes.reserve(2048);
+    for (unsigned i = 0; i < 2048; ++i) writes.push_back(db.PutAsync("key-" + std::to_string(i), "value"));
+    struct Drain {
+        std::vector<std::shared_ptr<Replica>>& replicas;
+        ~Drain() {
+            for (auto& replica : replicas) {
+                auto& p = static_cast<Peer&>(*replica); p.paused = false;
+                for (auto* c : p.calls) if (!c->done) c->release(false);
+            }
+        }
+    } drain{replicas};
+    async::poll();
+    const auto manifest = leader.status().manifest_id;
+    const auto log = peer(0).calls.front()->id;
+    for (unsigned i = 0; i < 5; ++i) {
+        check(peer(i).calls.size() == 16, "did not launch 16 batches before any completion");
+        std::uint64_t offset = peer(i).disk.head(log).length;
+        for (const auto* c : peer(i).calls) {
+            check(c->offset == offset, "pipeline reserved overlapping or discontinuous offsets");
+            offset += c->data.size();
+            std::size_t at = 0; unsigned records = 0;
+            while (at < c->data.size()) {
+                check(c->data.compare(at, 4, "FJM1") == 0, "batch lost record framing");
+                std::uint32_t size = 0;
+                for (unsigned b = 0; b < 4; ++b) size = (size << 8) | static_cast<unsigned char>(c->data[at + 5 + b]);
+                at += 13 + size; ++records;
+            }
+            check(at == c->data.size() && records == 128, "batch did not contain exactly 128 queued commands");
+        }
+    }
+    // Persist all replicas but withhold ACK delivery: a single reader must not
+    // infer commitment from a long file, the next LSN, or a complete batch.
+    for (unsigned i = 0; i < 5; ++i) for (auto* c : peer(i).calls) c->release(false, false);
+    TailCursor cursor; Tail progress;
+    unit::expect<std::invalid_argument>([&] {
+        ShardJournal::tail_incremental({replicas[0], replicas[0], replicas[0]}, manifest, cursor, 0);
+    });
+    auto pending = ShardJournal::tail_incremental(replicas, manifest, cursor, 0, &progress);
+    check(pending.entries.empty() && pending.last_lsn == 0, "single-replica tail applied unadvertised writes");
+    check(!cursor.logs.at(log).pending.empty(), "uncommitted records were not buffered");
+    for (unsigned i = 0; i < 5; ++i) check(peer(i).range_reads[log] == (i == 0 ? 1U : 0U), "normal tail read more than one log replica");
+    for (int batch = 15; batch >= 0; --batch) for (unsigned i = 0; i < 5; ++i) peer(i).calls[batch]->signal.notify();
+    async::poll();
+    for (unsigned i = 0; i < writes.size(); ++i) check(writes[i].get() == i + 1, "out-of-order ACKs changed apply order");
+    check(leader.status().last_applied == 2048, "leader did not apply the full quorum prefix");
+    pending = ShardJournal::tail_incremental(replicas, manifest, cursor, 0, &progress);
+    check(pending.entries.empty(), "follower committed without a published watermark");
+    peer(0).paused = false;
+    auto uncertain = db.PutAsync("uncertain", "minority-only"); Drain uncertain_drain{replicas}; async::poll();
+    const auto committed = ShardJournal::tail_incremental(replicas, manifest, cursor, 0, &progress);
+    check(committed.last_lsn == 2048 && committed.entries.size() == 2048, "commit watermark did not release the buffered prefix");
+    check(cursor.logs.at(log).pending.size() == 45 + encode_set("uncertain", "minority-only").size(),
+          "buffer did not retain only the uncommitted watermark carrier");
+    for (unsigned i = 1; i < 5; ++i) peer(i).pending->release(true);
+    unit::expect<Unavailable>([&] { uncertain.get(); });
+    check(!leader.get("uncertain") && leader.status().last_applied == 2048, "minority carrier reached the FSM");
+    for (unsigned i = 0; i < 5; ++i) check(peer(i).range_reads[log] == (i == 0 ? 3U : 0U), "healthy tail unnecessarily changed log replicas");
 }
 
 void queued_batch_owns_input_and_releases_on_encoding_error() {
@@ -78,6 +147,34 @@ void queued_batch_owns_input_and_releases_on_encoding_error() {
     unit::expect<std::invalid_argument>([&] { failed.get(); });
     check(db.Get("a") == "last" && db.Get("b") == "second", "queued batch borrowed caller input or failed operation mutated FSM");
 }
+void journal_controls_require_drained_pipeline() {
+    Directory directory;
+    std::vector<std::shared_ptr<Replica>> replicas;
+    for (unsigned i = 0; i < 5; ++i) replicas.push_back(std::make_shared<Peer>(directory.path / std::to_string(i)));
+    ShardJournal journal(replicas, "controls"); journal.prepare(); journal.activate();
+    for (auto& p : replicas) static_cast<Peer&>(*p).paused = true;
+    auto write = journal.append_async(1, "pending");
+    struct Drain {
+        std::vector<std::shared_ptr<Replica>>& replicas;
+        ~Drain() { for (auto& r : replicas) {
+            auto& p = static_cast<Peer&>(*r); p.paused = false;
+            for (auto* c : p.calls) if (!c->done) c->release(false);
+        } }
+    } drain{replicas};
+    unit::expect<Conflict>([&] { journal.heartbeat(); });
+    unit::expect<Conflict>([&] { journal.checkpoint(0, "snapshot"); });
+    for (auto& r : replicas) {
+        auto& p = static_cast<Peer&>(*r); p.paused = false;
+        for (auto* c : p.calls) if (!c->done) c->release(false);
+    }
+    write.get(); journal.heartbeat(); journal.append(2, "next"); journal.heartbeat();
+    TailCursor cursor;
+    const auto result = ShardJournal::tail_incremental(replicas, "controls", cursor, 0);
+    check(result.last_lsn == 2 && result.entries.size() == 2,
+          "rejected overlapping control poisoned the pipeline or lost a write");
+}
 }
 int main() { return unit::run({{"quorum_then_apply_on_owner_and_exclusive_mutations", quorum_then_apply_on_owner_and_exclusive_mutations},
+    {"16 batches, reordered ACKs and one-replica commit tail", sixteen_batches_single_tail_waits_for_explicit_commit},
+    {"journal controls drain pipeline", journal_controls_require_drained_pipeline},
     {"queued batch input, delete and encoding failure", queued_batch_owns_input_and_releases_on_encoding_error}}); }

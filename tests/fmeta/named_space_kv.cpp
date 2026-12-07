@@ -208,7 +208,7 @@ void dedup_expiration_is_replicated_and_atomic() {
     a.instance.step_down(); b.instance.campaign(); b.shard.put_kv(put, repeated); check(repeated.lsn() == first.lsn(), "takeover lost dedup");
     now = 11000;
     check(b.shard.collect_expired_requests() == 1, "deadline GC did not delete expired request");
-    a.instance.catch_up();
+    b.instance.heartbeat(); a.instance.catch_up();
     const auto before = a.db.Scan("fmaster/dedup-", {}, 100, {kv::ReadConsistency::Local});
     check(before.empty(), "follower retained expired dedup index");
     put.set_value("v2"); b.shard.put_kv(put, repeated); check(repeated.lsn() > first.lsn(), "expired request ID was not reusable");
@@ -341,6 +341,7 @@ void kv_batches_binary_paging_and_failover() {
     batch.clear_request_id(); batch.add_mutations()->set_key(other);
     const auto before = a.instance.status().last_applied;
     check(unit::expect<master::Error>([&] { a.shard.write_kv(batch, again); }).code() == wire::WRONG_SHARD && a.instance.status().last_applied == before, "cross-shard batch partially committed");
+    a.instance.heartbeat();
     Worker b(f.replicas, f.store, first.shard_id(), space.space_id(), false, space.id(), &f.clock); get.set_allow_stale(true); b.shard.get_kv(get, found); check(found.found(), "follower did not apply KV");
     get.set_allow_stale(false); check(unit::expect<master::Error>([&] { b.shard.get_kv(get, found); }).code() == wire::NOT_LEADER, "follower strong read succeeded");
     b.instance.campaign(); mw::KVDeleteRequest del; del.set_pool("logs"); del.set_key(key); del.set_request_id("delete"); b.shard.delete_kv(del, again);
@@ -401,6 +402,7 @@ void legacy_named_space_keeps_its_namespace() {
     wire::PoolResponse newer; f.store.create_pool(request, newer);
     mw::KVGetRequest get; get.set_space("data"); get.set_key("old"); mw::KVGetResponse found;
     worker.shard.get_kv(get, found); check(found.value() == "legacy-value", "Pool creation remapped legacy KV");
+    worker.instance.heartbeat();
     Worker follower(f.replicas, f.store, id, space->id(), false, {}, &f.clock);
     get.set_allow_stale(true); follower.shard.get_kv(get, found); check(found.value() == "legacy-value", "legacy replay changed namespace");
     wire::GetBlobRequest blob; blob.set_space("data"); blob.set_blob_name("old"); blob.set_allow_stale(true); wire::GetBlobResponse restored;

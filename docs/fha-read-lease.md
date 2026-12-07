@@ -43,9 +43,9 @@ term 是 `(config_epoch, slot)`。成员变更后新 PaxosRoot 的 slot 可以�
 
 ## 格式兼容
 
-当前新 Manifest 使用 `HeaderV4`（外层 operation = 21），同时承载 Manifest 控制协议和已有 V3 读 Lease 规则；保留前驱 ID payload 和 FJM1 帧结构。新版本兼容旧 Header / HeaderV2 / HeaderV3，接管时生成 V4。
+当前新 Manifest 使用 `HeaderV5`（外层 operation = 22），同时承载 Manifest 控制协议和已有 V3 读 Lease 规则；保留前驱 ID payload 和 FJM1 帧结构。新版本兼容旧 Header / HeaderV2 / HeaderV3 / HeaderV4，接管时生成 V5；日志提交水位见 [流水写协议](fha-pipeline.md)。
 
-版本头是安全边界：旧 FHA 不认识新版本头，会拒绝恢复，不能绕过接管等待继续成为可服务的新主。启用前应升级所有承载同一 shard 的 FHA 进程；生成 V4 后不支持直接降级旧二进制。FServer 只存储 opaque 帧，读 Lease 不改变其存储 RPC 格式。
+版本头是安全边界：旧 FHA 不认识新版本头，会拒绝恢复，不能绕过接管等待继续成为可服务的新主。启用前应升级所有承载同一 shard 的 FHA 进程；生成 V5 后不支持直接降级旧二进制。FServer 仍存储 opaque 帧；V5 流水写需要先升级支持 wait_timeout_ms 的 FServer，读 Lease 检查本身不发存储 RPC。
 
 ## 验证
 

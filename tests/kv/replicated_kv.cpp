@@ -111,7 +111,7 @@ void paginated_scan_consistency_and_binary_keys() {
 void follower_checkpoint_takeover_and_stale_primary_fencing() {
     Fixture f; f.db->Put("removed", "old");
     kv::WriteBatch batch; batch.Delete("removed"); batch.Put("snapshot", "value"); f.db->Write(batch);
-    f.db->Checkpoint(); f.db->Put("tail", "after-checkpoint");
+    f.db->Checkpoint(); f.db->Put("tail", "after-checkpoint"); f.shard->heartbeat();
     auto follower = f.peer("follower"); kv::DB standby(*follower);
     unit::expect<kv::Unavailable>([&] { (void)standby.Get("snapshot", local); });
     follower->catch_up();
@@ -124,7 +124,7 @@ void follower_checkpoint_takeover_and_stale_primary_fencing() {
     check(standby.Get("tail") == "after-checkpoint" && standby.Delete("snapshot") == 4, "takeover did not restore writable KV");
     unit::expect<kv::Error>([&] { (void)f.db->Get("tail"); });
     unit::expect<kv::Error>([&] { f.db->Put("stale-write", "value"); });
-    f.shard->catch_up();
+    follower->heartbeat(); f.shard->catch_up();
     check(!f.db->Get("snapshot", local) && f.db->GetState().last_applied == 4, "old leader did not replay Delete");
     standby.Checkpoint();
     auto restarted = f.peer("restart"); kv::DB recovered(*restarted); restarted->campaign();

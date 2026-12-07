@@ -194,7 +194,7 @@ void moved_root_restart() {
     }
     StorageRoute next{next_pg, 9, false, fresh, moved_member}; storage.update({next});
     MembershipChange change{"replace-E", 1, "seed-root", in_pg("new-root", next_pg), leader->status().manifest_id, seeds, fresh, 16};
-    leader->change_member(change); leader->propose(encode_set("after", "retained"));
+    leader->change_member(change); leader->propose(encode_set("after", "retained")); leader->heartbeat();
     std::vector<View> history; for (unsigned i = 0; i < 4; ++i) history.push_back(nodes[i]->service.store().read("seed-root"));
     const auto archived = terminal_root_archive("seed-root", history); validate_terminal_root("seed-root", archived);
     unit::expect<Conflict>([&] { terminal_root_archive(change.new_root, {nodes[0]->service.store().read(change.new_root)}); });

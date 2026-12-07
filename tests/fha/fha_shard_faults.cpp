@@ -163,7 +163,7 @@ void every_three_voter_quorum_commits_tails_and_restarts() {
               leader.get("quorum") == std::to_string(mask) && leader.status().last_applied == 1,
               "one three-voter membership failed to commit and apply");
         Instance follower(c.replicas, "root-matrix", "follower", capacity, std::make_unique<KvFsm>(), &c.clock);
-        const auto writes = c.mutations();
+        leader.heartbeat(); const auto writes = c.mutations();
         follower.catch_up();
         check(c.mutations() == writes && follower.get("quorum") == std::to_string(mask) &&
               follower.status().last_applied == 1, "three-voter follower tail changed storage or lost data");
@@ -247,7 +247,7 @@ void follower_apply_failure_rebuilds_on_retry_without_writes() {
     auto fsm = std::make_unique<ScriptedFsm>();
     auto* spy = fsm.get(); spy->fail_apply_once = 2;
     Instance follower(c.replicas, "root-tail-failure", "follower", capacity, std::move(fsm), &c.clock);
-    const auto writes = c.mutations();
+    leader.heartbeat(); const auto writes = c.mutations();
     unit::expect<Unavailable>([&] { follower.catch_up(); });
     check(!follower.status().leader && follower.status().last_applied == 1 && spy->kv.get("key") == "one" &&
           !spy->kv.get("other"), "failed follower apply advanced past the failed operation");
@@ -293,20 +293,20 @@ void stale_quorum_polls_never_roll_back_or_duplicate_apply() {
     Cluster c;
     Instance leader(c.replicas, "root-stale-tail", "leader", capacity, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign();
-    leader.propose(encode_set("key", "one"));
+    leader.propose(encode_set("key", "one")); leader.heartbeat();
     auto fsm = std::make_unique<ScriptedFsm>();
     auto* spy = fsm.get();
     Instance follower(c.replicas, "root-stale-tail", "follower", capacity, std::move(fsm), &c.clock);
     follower.catch_up();
     c.reachable(0b00111);
-    leader.propose(encode_set("key", "two"));
+    leader.propose(encode_set("key", "two")); leader.heartbeat();
     follower.catch_up();
     check(spy->apply_attempts == 2 && follower.status().last_applied == 2 && spy->kv.get("key") == "two",
           "follower did not apply the advanced quorum prefix");
     const auto writes = c.mutations();
     c.reachable(0b11100);
     const auto raw = ShardJournal::tail(c.replicas, leader.status().manifest_id);
-    check(raw.last_lsn == 1, "test did not expose a shorter quorum-confirmed prefix");
+    check(raw.last_lsn == 2, "explicit certificate was lost across a changed read quorum");
     for (unsigned i = 0; i != 5; ++i) follower.catch_up();
     check(follower.status().last_applied == 2 && spy->kv.get("key") == "two" && spy->apply_attempts == 2 &&
           spy->restore_attempts == 0, "stale reachable quorum rolled back or replayed the follower FSM");
@@ -340,7 +340,7 @@ void every_quorum_pair_preserves_history_and_fences_old_leader() {
             check(!leader.status().leader && leader.status().last_applied == 2 && leader.get("first") == "acknowledged",
                   "fenced old leader applied despite the successor's quorum seal");
             Instance follower(c.replicas, "root-quorum-pair", "follower", capacity, std::make_unique<KvFsm>(), &c.clock);
-            const auto writes = c.mutations(); follower.catch_up();
+            successor.heartbeat(); const auto writes = c.mutations(); follower.catch_up();
             check(c.mutations() == writes && follower.status().last_applied == 3 && follower.get("first") == "acknowledged" &&
                   follower.get("third") == "new leader", "post-takeover tail lost or mutated acknowledged history");
             ++cases;

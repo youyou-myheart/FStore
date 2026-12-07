@@ -82,7 +82,7 @@ void storage_result(Response& response, Operation& operation) {
 template<class Executor, class Response, class Operation>
 void complete(Executor& executor, std::size_t key, std::uint64_t bytes,
               google::protobuf::RpcController* controller, Response* response,
-              google::protobuf::Closure* done, Operation operation) {
+              google::protobuf::Closure* done, Operation operation, const wire::WriteRequest* ordered = nullptr) {
     brpc::ClosureGuard guard(done);
     auto& call = *static_cast<brpc::Controller*>(controller);
     // bRPC may dispatch HTTP even if enabled_protocols contains baidu_std only.
@@ -92,7 +92,8 @@ void complete(Executor& executor, std::size_t key, std::uint64_t bytes,
     }
     try {
         if (!call.request_attachment().empty()) throw std::invalid_argument("metadata RPC attachments are unsupported");
-        executor.submit(key, bytes, &call, response, done, operation);
+        if (ordered && ordered->wait_timeout_ms() > 60000) throw std::invalid_argument("journal gap timeout exceeds 60000 ms");
+        executor.submit(key, bytes, &call, response, done, operation, ordered);
         guard.release();
     } catch (const std::invalid_argument& error) {
         failure(*response, wire::INVALID_ARGUMENT, error);
@@ -124,8 +125,12 @@ void check_response(const brpc::Controller& controller, const Response& response
 // Application temporaries never leave that worker. Framework responses are
 // filled by copying, never by transferring an application-owned payload.
 struct MetaService::IoExecutor : ChunkOwner {
+    using Clock = std::chrono::steady_clock;
     struct Job : Call {
         std::uint64_t bytes = 0;
+        const wire::WriteRequest* ordered = nullptr;
+        Clock::time_point deadline = Clock::time_point::max();
+        void (*finish)(Job&, std::exception_ptr) noexcept = nullptr;
         alignas(std::max_align_t) std::array<std::byte, 128> capture;
     };
     struct alignas(64) Worker {
@@ -135,6 +140,10 @@ struct MetaService::IoExecutor : ChunkOwner {
         unsigned word_count = 0;
         std::atomic<std::uint64_t> pending{0}, bytes{0}, rejected{0};
         std::atomic<bool> stopping{false};
+        FileReplica* store = nullptr;
+        // All nodes are allocated/freed by this fixed owner. Queued jobs keep
+        // their admission credits and borrowed RPC objects until completion.
+        std::map<std::string, std::multimap<std::uint64_t, Job*>> gaps;
         std::jthread thread;
         ~Worker() {
             stopping.store(true, std::memory_order_release);
@@ -177,10 +186,54 @@ struct MetaService::IoExecutor : ChunkOwner {
             free_words[slot / 64].fetch_or(1ULL << (slot % 64), std::memory_order_release);
             pending.fetch_sub(1, std::memory_order_release);
         }
+        bool writable(Job& job) {
+            const auto& q = *job.ordered;
+            valid_request(q); valid_write(q.offset(), q.length(), q.data());
+            if (q.seal() || q.data().empty()) throw std::invalid_argument("ordered append requires nonempty journal data");
+            bool ready = false;
+            store->access(q.chunk_id(), q.pg_epoch(), true, [&] {
+                const auto head = store->journal_head(q.chunk_id());
+                if (!head) throw Conflict("ordered append requires a registered journal, never Paxos");
+                if (q.offset() > head->capacity || q.length() > head->capacity - q.offset())
+                    throw Conflict("metadata write exceeds Chunk capacity");
+                // Past offsets still run the normal exact-retry/conflict check.
+                ready = head->sealed || q.offset() <= head->length;
+            });
+            return ready;
+        }
+        void order(Job& job) noexcept {
+            try {
+                if (Clock::now() >= job.deadline) throw Unavailable("journal append gap deadline expired");
+                if (writable(job)) { job.finish(job, {}); return; }
+                const auto& q = *job.ordered;
+                gaps[q.chunk_id()].emplace(q.offset(), &job);
+            } catch (...) { job.finish(job, std::current_exception()); }
+        }
+        Clock::time_point drain_gaps() {
+            auto next_deadline = Clock::time_point::max();
+            for (auto chunk = gaps.begin(); chunk != gaps.end();) {
+                auto& queued = chunk->second;
+                for (auto it = queued.begin(); it != queued.end();) {
+                    auto* job = it->second;
+                    if (Clock::now() >= job->deadline || stopping.load(std::memory_order_relaxed)) {
+                        it = queued.erase(it);
+                        job->finish(*job, std::make_exception_ptr(Unavailable("journal append gap deadline expired or owner stopping")));
+                    } else { next_deadline = std::min(next_deadline, job->deadline); ++it; }
+                }
+                while (!queued.empty()) {
+                    auto it = queued.begin(); auto* job = it->second; std::exception_ptr error;
+                    try { if (!writable(*job)) break; } catch (...) { error = std::current_exception(); }
+                    queued.erase(it); job->finish(*job, error);
+                }
+                if (queued.empty()) chunk = gaps.erase(chunk); else ++chunk;
+            }
+            return next_deadline;
+        }
         void run(std::atomic_flag& poller, std::atomic<unsigned>& last_reader,
                  unsigned index, unsigned poll_budget) {
             unsigned idle_poll_us = 0;
             for (;;) {
+                const auto gap_deadline = drain_gaps();
                 if (auto* batch = inbox.take()) {
                     do {
                         auto* job = batch; batch = batch->next;
@@ -211,7 +264,7 @@ struct MetaService::IoExecutor : ChunkOwner {
                 }
                 idle_poll_us = 0;
                 if (!inbox.has_pending() && !stopping.load(std::memory_order_acquire))
-                    inbox.wait(std::chrono::steady_clock::time_point::max());
+                    inbox.wait(gap_deadline);
             }
         }
     };
@@ -227,12 +280,13 @@ struct MetaService::IoExecutor : ChunkOwner {
         if (worker.stopping.load(std::memory_order_acquire)) throw Unavailable("metadata owner is stopping");
         worker.inbox.push(&call);
     }
-    explicit IoExecutor(MetaIoOptions o) : options(o) {
+    explicit IoExecutor(MetaIoOptions o, FileReplica& store) : options(o) {
         if (!o.workers || o.workers > 64 || o.read_workers > 64 || o.idle_poll_us > 1000 || !o.max_requests || !o.max_bytes)
             throw std::invalid_argument("metadata I/O requires 1..64 workers and nonzero queue limits");
         workers = std::make_unique<Worker[]>(worker_count());
         for (unsigned i = 0; i < worker_count(); ++i) {
             auto& worker = workers[i];
+            worker.store = &store;
             worker.initialize(o.max_requests);
             worker.thread = std::jthread([this, i] {
                 Scope owner(*this, i == owner_count() ? coordinator_lane : i);
@@ -252,7 +306,8 @@ struct MetaService::IoExecutor : ChunkOwner {
     }
     template<class Response, class Operation>
     void submit(std::size_t key, std::uint64_t bytes, brpc::Controller* call,
-                Response* response, google::protobuf::Closure* done, Operation operation) {
+                Response* response, google::protobuf::Closure* done, Operation operation,
+                const wire::WriteRequest* ordered = nullptr) {
         struct Command { Operation operation; Response* response; google::protobuf::Closure* done; brpc::Controller* call; Worker* worker; };
         static_assert(std::is_trivially_copyable_v<Command> && std::is_trivially_destructible_v<Command>);
         static_assert(sizeof(Command) <= sizeof(Job::capture) && alignof(Command) <= alignof(std::max_align_t));
@@ -266,17 +321,24 @@ struct MetaService::IoExecutor : ChunkOwner {
         std::construct_at(reinterpret_cast<Command*>(job->capture.data()), Command{operation, response, done, call, &worker});
         job->bytes = bytes;
         job->poll_after = std::is_same_v<Response, wire::ReadResponse>;
-        job->run = [](Call& call) noexcept {
-            auto& job = static_cast<Job&>(call);
+        job->ordered = ordered && ordered->wait_timeout_ms() ? ordered : nullptr;
+        job->deadline = job->ordered ? Clock::now() + std::chrono::milliseconds(ordered->wait_timeout_ms()) : Clock::time_point::max();
+        job->finish = [](Job& job, std::exception_ptr error) noexcept {
             auto* command = std::launder(reinterpret_cast<Command*>(job.capture.data()));
             auto& worker = *command->worker;
             {
                 brpc::ClosureGuard guard(command->done);
-                try { storage_result(*command->response, command->operation); }
+                auto operation = [&](auto* response) { if (error) std::rethrow_exception(error); command->operation(response); };
+                try { storage_result(*command->response, operation); }
                 catch (...) { command->call->SetFailed("metadata I/O could not construct a response"); }
             }
             std::destroy_at(command);
             worker.release(job);
+        };
+        job->run = [](Call& call) noexcept {
+            auto& job = static_cast<Job&>(call);
+            auto* command = std::launder(reinterpret_cast<Command*>(job.capture.data()));
+            if (job.ordered) command->worker->order(job); else job.finish(job, {});
         };
         worker.inbox.push(job);
     }
@@ -284,7 +346,7 @@ struct MetaService::IoExecutor : ChunkOwner {
 
 MetaService::MetaService(const std::filesystem::path& directory,
                          std::function<bool(std::uint64_t, std::stop_token)> admission,
-                         MetaIoOptions io) : store_(directory, true), io_(std::make_unique<IoExecutor>(io)), trash_admission_(std::move(admission)) {
+                         MetaIoOptions io) : store_(directory, true), io_(std::make_unique<IoExecutor>(io, store_)), trash_admission_(std::move(admission)) {
     store_.bind_owner(io_.get());
     collector_ = std::jthread([this](std::stop_token stop) {
         std::mutex mutex; std::condition_variable_any wake; std::unique_lock lock(mutex);
@@ -379,7 +441,7 @@ void MetaService::Write(google::protobuf::RpcController* controller, const wire:
         store_.access(request->chunk_id(), request->pg_epoch(), true, [&] {
             store_.write(request->chunk_id(), request->offset(), request->data(), request->seal());
         });
-    });
+    }, request);
 }
 
 void MetaService::Fence(google::protobuf::RpcController* c, const wire::FenceRequest* q, wire::FenceResponse* r, google::protobuf::Closure* done) {
@@ -419,6 +481,7 @@ void MetaService::InstallRoot(google::protobuf::RpcController* c, const wire::In
 
 struct RpcReplica::Impl {
     const std::uint64_t epoch;
+    const int timeout;
     brpc::Channel channel;
     wire::MetaChunkService_Stub stub{&channel};
     std::atomic<std::int64_t> retry_after_ns{0};
@@ -446,7 +509,7 @@ struct RpcReplica::Impl {
         void finish() override { brpc::Join(call.call_id()); owner.after(call); check_response(call, response); }
     };
 
-    Impl(const std::string& endpoint, int timeout_ms, std::uint64_t e) : epoch(e) {
+    Impl(const std::string& endpoint, int timeout_ms, std::uint64_t e) : epoch(e), timeout(timeout_ms) {
         if (endpoint.empty() || endpoint.size() > 1024 || endpoint.find('\0') != std::string::npos || timeout_ms <= 0) {
             throw std::invalid_argument("invalid metadata endpoint or timeout");
         }
@@ -563,11 +626,20 @@ async::Task<Head> RpcReplica::head_async(std::string id) {
 
 std::unique_ptr<PendingWrite> RpcReplica::begin_write(const std::string& id, std::uint64_t offset,
                                                       std::string_view data, bool seal, CompletionSignal& signal) {
+    return start_write(id, offset, data, seal, signal, false);
+}
+std::unique_ptr<PendingWrite> RpcReplica::begin_append(const std::string& id, std::uint64_t offset,
+                                                       std::string_view data, CompletionSignal& signal) {
+    return start_write(id, offset, data, false, signal, true);
+}
+std::unique_ptr<PendingWrite> RpcReplica::start_write(const std::string& id, std::uint64_t offset,
+                                                      std::string_view data, bool seal, CompletionSignal& signal, bool ordered) {
     valid_id(id); valid_write(offset, data.size(), data); impl_->before();
     auto pending = std::make_unique<Impl::WriteCall>(*impl_, signal);
     auto& request = pending->request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id);
     request.set_offset(offset); request.set_length(data.size()); request.set_seal(seal);
+    if (ordered) request.set_wait_timeout_ms(std::min(impl_->timeout, 60000));
     if (!data.empty()) request.set_data(data.data(), data.size());
     pending->started = true;
     impl_->stub.Write(&pending->call, &request, &pending->response, pending.get());

@@ -647,8 +647,9 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 }
                 // The shard owner allocates and destroys its descriptor pool,
                 // including during live FMeta reconfiguration.
-                auto slots = std::make_unique<Job[]>(64);
-                for (unsigned i = 0; i < 64; ++i) { slots[i].next = free; free = &slots[i]; }
+                constexpr unsigned queue_capacity = 2048;
+                auto slots = std::make_unique<Job[]>(queue_capacity);
+                for (unsigned i = 0; i < queue_capacity; ++i) { slots[i].next = free; free = &slots[i]; }
                 Runtime runtime(config, spec.id(), Clock::now());
                 auto next_checkpoint = Clock::now() + std::chrono::milliseconds(config.checkpoint_interval_ms());
                 async::Notification arrivals;
@@ -657,7 +658,11 @@ struct ShardService::Impl : master::ConfigurationReplication {
                     ~Registration() { std::lock_guard lock(worker.mutex); worker.incoming = nullptr; }
                 } registration{*this};
                 struct Running { Job* job = nullptr; std::optional<async::Task<void>> task; };
-                std::array<Running, 64> running;
+                std::vector<Running> running(queue_capacity);
+                std::vector<unsigned> occupied, available;
+                occupied.reserve(queue_capacity); available.reserve(queue_capacity);
+                for (unsigned i = queue_capacity; i; --i) available.push_back(i - 1);
+                unsigned admissions = 0;
                 unsigned active = 0;
                 const auto concurrent = [](const Job& job) {
                     if (!job.reply) return false; // Legacy borrowed-stack handoff is a barrier.
@@ -681,10 +686,13 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 { std::lock_guard lock(mutex); incoming = &arrivals; started = true; }
                 changed.notify_all();
                 for (;;) {
-                    async::poll(128);
-                    for (auto& call : running) if (call.task && call.task->ready()) {
+                    if (admissions >= 128) { async::poll(128); admissions = 0; }
+                    for (std::size_t i = 0; i < occupied.size();) {
+                        const auto index = occupied[i]; auto& call = running[index];
+                        if (!call.task->ready()) { ++i; continue; }
                         call.task->get(); call.task.reset(); // Reclaim on owner before replying.
                         finish(*std::exchange(call.job, nullptr)); --active;
+                        available.push_back(index); occupied[i] = occupied.back(); occupied.pop_back();
                     }
                     Job* job = nullptr;
                     {
@@ -716,12 +724,12 @@ struct ShardService::Impl : master::ConfigurationReplication {
                             continue;
                         }
                     }
-                    if (!job) { async::Loop::current().run_one(true); continue; }
+                    if (!job) { async::Loop::current().run_one(true); admissions = 0; continue; }
                     if (concurrent(*job)) {
-                        auto& call = *std::find_if(running.begin(), running.end(), [](const auto& r) { return !r.task; });
-                        call.job = job;
+                        const auto index = available.back(); available.pop_back(); occupied.push_back(index);
+                        auto& call = running[index]; call.job = job;
                         call.task.emplace(process_async(instance, db.get(), catalog.get(), runtime, *job));
-                        ++active;
+                        ++active; ++admissions;
                     } else {
                         { auto operation = process_async(instance, db.get(), catalog.get(), runtime, *job); operation.get(); }
                         finish(*job);
@@ -736,7 +744,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
                     google::protobuf::Message* response, rpc::Completion completion,
                     void (*reply)(Job&), std::string_view data = {}, std::string_view second = {}) {
             std::lock_guard lock(mutex);
-            if (stopping || pending >= 64 || !free) throw Unavailable("FHA shard queue unavailable");
+            if (stopping || pending >= 2048 || !free) throw Unavailable("FHA shard queue unavailable");
             auto* job = free; free = job->next;
             job->shard = spec.id(); job->operation = operation; job->data = data; job->second_data = second;
             job->next = nullptr; job->error = wire::OK; job->master_error = master_wire::OK;
@@ -748,7 +756,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
         }
         void enqueue(Job& job) {
             std::lock_guard lock(mutex);
-            if (stopping || pending >= 64) throw Unavailable("FHA shard queue unavailable");
+            if (stopping || pending >= 2048) throw Unavailable("FHA shard queue unavailable");
             if (last) last->next = &job; else first = &job;
             last = &job; ++pending;
             changed.notify_one();

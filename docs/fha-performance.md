@@ -5,10 +5,10 @@
 ## 正常读写
 
 - FileReplica 按 Chunk ID 划分 64 个内存桶，每桶缓存最多 4 个文件描述符（合计 256 个）、已验证逻辑尾部和每 64 KiB 的物理定位索引。正常 Append/Stat 不再扫描历史正文；冷缓存、启动恢复和历史 offset 重试仍验证文件记录。每次访问检查 inode、长度和修改时间，防止沿用被替换文件的缓存。RangeRead 验证读取帧的 CRC。Stat 不能代替磁盘巡检。
-- Journal 同时向五个位置发起 bRPC 写，三个成功即可推进已提交长度。每个位置仅有一个在途写，后续按 offset 排队，最多 64 条；失败或长期落后的位置退出本 Chunk，下一 Chunk 重新尝试。Paxos Prepare/Accept 协议没有改变。
+- FHA 将已排队请求聚合为最多 128 条的一批，最多 16 批同时向五个位置发送；固定三个成功且所有前批已提交后才能推进提交前缀。FServer 等待乱序 offset 的缺口，连续写入。Paxos Prepare/Accept 保留即时 CAS，见 [流水写与单副本追尾](fha-pipeline.md)。
 - 异步请求、请求/响应对象、日志缓冲和队列节点由固定 FHA owner 创建和销毁；完成回调只发布完成标志并唤醒 owner，不执行 delete。销毁会 Join 剩余 RPC，避免回调访问失效内存。
-- follower 保存已验证 Manifest 前缀及各 Log 的 offset/LSN，仅取新尾部。未确认数据不推进游标；apply 失败、Manifest 变更和读取失败会重建游标。若读取过程中日志刚被 GC，下次追尾重新读取当前 Manifest 并恢复新快照。
-- 近期成功的业务日志写代替重复心跳。默认从最近一次成功确认起 100 ms 内没有成功写才追加 Heartbeat。后一个 UserCommand 的 LSN 证明前一个用户命令已经提交，避免忙碌时缺少独立心跳而阻塞 follower apply。读 Lease 仍从发出写请求时计时，不使用收到响应时刻延长窗口。
+- follower 保存已验证 Manifest 前缀及各 Log 的接收位置、已提交位置和待 apply 后缀。V5 日志正常只读一个副本，仅取新尾部，按显式 commit_lsn 提交；apply 失败、Manifest 变更和读取失败会重建游标。若读取过程中日志刚被 GC，下次追尾重新读取当前 Manifest 并恢复新快照。
+- 近期成功的业务日志写代替重复心跳。默认从最近一次成功确认起 100 ms 内没有成功写才追加 Heartbeat。用户记录和心跳携带之前已完成 quorum 的 commit_lsn；批内后一个 LSN 不能证明前一个已经提交。读 Lease 仍从发出写请求时计时，不使用收到响应时刻延长窗口。
 
 ## Chunk ID 元数据分桶
 
@@ -30,7 +30,7 @@ Inventory 每次只持一个桶锁，按 ID 合并有界结果，保留分页排
 
 Get/Put/Delete 只查一个桶。覆盖写直接用 `string_view` 查找，避免为已有 key 再分配副本；`size()` 使用提交时更新的总数，`bucket_sizes()` 可在 owner 线程查看每桶条目数。每桶仍是有序 map，点查询平均查找规模从 N 缩到 N/64，但需要计算 key 哈希。
 
-所有桶仍由同一个固定 shard owner OS 线程创建、操作和销毁，读写路径没有新增 mutex；分桶不改变 FHA 的有序 apply，也不并行执行同一 shard 的日志。WriteBatch 先在临时桶中分配全部替换节点和重试命令，再通过无分配的节点转移、字符串 swap 和删除提交，最后推进 LSN；分配失败不会暴露部分桶的新状态。恢复同样先构造完整的临时桶集合，校验通过后整体交换，旧节点在同一个 owner 上释放。
+所有桶仍由同一个固定 shard owner OS 线程创建、操作和销毁，读写路径没有新增 mutex；分桶不改变 FHA 的有序 apply；日志网络写可以流水并发，FSM 仍按连续提交前缀顺序执行。WriteBatch 先在临时桶中分配全部替换节点和重试命令，再通过无分配的节点转移、字符串 swap 和删除提交，最后推进 LSN；分配失败不会暴露部分桶的新状态。恢复同样先构造完整的临时桶集合，校验通过后整体交换，旧节点在同一个 owner 上释放。
 
 Scan 对各桶执行 lower_bound/upper_bound，以最多 64 个栈上游标作胜者树归并（每行最多更新 6 级比较），保留全局字节序、排他游标、prefix、字节预算和 has_more；不会为了排序再构造全量大 map。Snapshot 复用归并游标流式输出，继续使用原有全局有序 `FKV1` 字节格式和 CRC，旧快照可直接恢复，重放时重新分桶。恢复检查全局顺序而非仅检查桶内顺序，防止接受跨桶乱序或重复 key。分桶会增加有序 Scan 的归并成本；它仍是内存引擎，尚未变成落盘 LSM。
 
@@ -38,11 +38,11 @@ Scan 对各桶执行 lower_bound/upper_bound，以最多 64 个栈上游标作�
 
 `Fsm::snapshot_to(sink)` 提供流式输出，KvFsm 每次最多输出 64 KiB。每段不超过 `min(4 MiB, Chunk capacity)`（含记录开销），最多 4096 段；不再受单个 8 MiB Chunk 的总快照上限限制。每段仍使用原有 Checkpoint 帧及 CRC。
 
-发布顺序：封存旧 Log → Manifest Checkpoint 控制命令及提交 marker → 新建从 `checkpoint_lsn + 1` 开始的 Log → StagingRef 预登记各段 ID → 各段写入并封存 quorum → CheckpointDigest → CheckpointSet 发布完整段列表、长度和 LSN。主备各自在指定 LSN 生成本地快照并比较摘要，见 [Manifest 控制命令](fha-manifest-controls.md)。最后的引用达到 quorum 后，旧日志和旧快照才能进入回收。中间失败会停止本世代服务；后继从已提交日志或完整快照恢复，未发布的分段不会被当成快照。StagingRef 让后继能够回收中途失败的快照段。
+发布顺序：公布最终 commit_lsn → 封存旧 Log → Manifest Checkpoint 控制命令及提交 marker → 新建从 `checkpoint_lsn + 1` 开始的 Log → StagingRef 预登记各段 ID → 各段写入并封存 quorum → CheckpointDigest → CheckpointSet 发布完整段列表、长度和 LSN。主备各自在指定 LSN 生成本地快照并比较摘要，见 [Manifest 控制命令](fha-manifest-controls.md)。最后的引用达到 quorum 后，旧日志和旧快照才能进入回收。中间失败会停止本世代服务；后继从已提交日志或完整快照恢复，未发布的分段不会被当成快照。StagingRef 让后继能够回收中途失败的快照段。
 
 新操作号：CheckpointSet=15、BaseCheckpointSet=16、StagingRef=17。旧版本遇到新操作会拒绝解析；启用前应升级 FHA 读写端和 FServer/FMaster 的回收协议，不能将生成新格式的数据降级给旧版本读取。
 
-序列化和分段之间检查续约时机，必要时写同一 LSN 的心跳，不让纯 CPU 序列化持续占住 owner 而不续约。存储自身无法及时取得 quorum 时仍然不能保证读 Lease 可用。
+序列化和分段之间检查续约时机，必要时写递增日志 LSN 的心跳（不增加业务 apply_lsn），不让纯 CPU 序列化持续占住 owner 而不续约。存储自身无法及时取得 quorum 时仍然不能保证读 Lease 可用。
 
 KV 模式 Campaign 在恢复诊断载荷超过 8 MiB 时返回 `payload_omitted=true` 和 `checkpoint_bytes`，避免把整个大快照塞入一条 RPC；服务端仍完整 restore/apply 后才返回 leader。
 
