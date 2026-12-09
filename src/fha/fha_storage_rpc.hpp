@@ -49,9 +49,17 @@ private:
     std::jthread collector_;
 };
 
+struct RpcReplicaOptions {
+    // Chosen when the channel is created, never changed for in-flight RPCs.
+    // A fixed OS owner consistently selects token % connection_lanes.
+    // More lanes reduce sharing but consume more sockets; valid range 1..64.
+    unsigned connection_lanes = 8;
+};
+
 class RpcReplica final : public Replica {
 public:
     explicit RpcReplica(const std::string& endpoint, int timeout_ms = 1000, std::uint64_t epoch = 0);
+    RpcReplica(const std::string& endpoint, int timeout_ms, std::uint64_t epoch, RpcReplicaOptions options);
     ~RpcReplica() override;
     RpcReplica(const RpcReplica&) = delete;
     RpcReplica& operator=(const RpcReplica&) = delete;

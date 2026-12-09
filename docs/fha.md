@@ -38,7 +38,9 @@ FServer 的 `MetaChunkService` 数据接口是 `Create`、`Read`、`Write`，另
 
 FServer 默认 `--meta-io-workers=16`（1～64）、`--meta-read-workers=0`（兼容参数，0～64，非零时增加读写共享 owner，不再建立独立读池）、`--meta-io-poll-us=50`（0 或 16～1000，0 关闭轮询）、`--meta-io-requests=256`、`--meta-io-mib=64`。owner 只在同一 owner 连续完成短读后的短暂空闲期轮询；多个 owner 交替完成读批次时跳过本次忙等，轮询中发现其他读 owner 活跃也立即退出，每个 MetaService 同时最多一个轮询线程；持久化同步后通过 MPSC 通知等待。最后两项是**每个工作线程**的在途请求数和字节预算，包含正在执行的请求，不只是等待队列。预算按请求编码长度、固定描述符开销和预计响应数据计费，读取预留结果及网络副本的空间；它不是整个进程 RSS 上限，bRPC 解析/发送内存和 FileReplica 缓存另计。满额立即返回 `UNAVAILABLE`，不会调用底层写入，FServer 不会自行重试。`MetaService::io_stats()` 提供在途请求、在途预算、拒绝次数，以及合并写次数 `group_commits`、参与请求数 `grouped_requests`、排序等待数 `ordered_waiting` 的汇总快照。
 
-网络分发线程通过 `--rpc-workers=8` 单独配置（4～256），与需要等待磁盘的 I/O 线程数分开。RpcReplica 为固定 OS owner 选择 8 个命名长连接组之一；同一 endpoint 最多使用这 8 组 FHA 连接，避免所有并发请求共用一条连接，也没有每次 RPC 借还连接池的互斥开销。owner 数量超过 8 时共享连接组，组内仍支持并发 RPC。连接组只影响传输，不改变副本身份、PG epoch、CAS 或重试规则。
+网络分发线程通过 `--rpc-workers=8` 单独配置（4～256），与需要等待磁盘的 I/O 线程数分开。默认情况下，RpcReplica 为固定 OS owner 选择 8 个命名长连接组之一；同一 endpoint 最多使用这 8 组 FHA 连接，避免所有并发请求共用一条连接，也没有每次 RPC 借还连接池的互斥开销。owner 数量超过 8 时共享连接组，组内仍支持并发 RPC。连接组只影响传输，不改变副本身份、PG epoch、CAS 或重试规则。
+
+SDK 可在创建通道时传入 `RpcReplicaOptions{.connection_lanes = 16}`，范围 1～64，旧构造接口和默认 8 组保持兼容。更多组会增加连接资源，也可能提高尾延迟；不同配置混用时，进程对同一 endpoint 最多使用 64 个 FHA 命名组。当前参数通过 C++ 构造接口指定，FMaster/FMeta 现有默认调用仍为 8 组。分段诊断工具及吞吐/尾延迟取舍见 [RPC 分段诊断](fha-latency-performance.md)。
 
 Linux 的 MPSC 通知和睡眠登记共用一个原子状态，使用私有 futex 和单调时钟绝对超时。除上述主动轮询外，睡眠前最多做 12 次短暂停顿、两次 `sched_yield`，让已经可运行的生产者完成交接；不进行无限轮询。其他平台保留标准库信号量。
 

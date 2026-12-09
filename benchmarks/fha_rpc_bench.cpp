@@ -2,6 +2,7 @@
 #include "fha/fha_manifest.hpp"
 #include <algorithm>
 #include <barrier>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
@@ -18,6 +19,13 @@ int main(int argc,char**argv) try {
     const bool quorum=mode=="quorum", write=mode=="write" || quorum;
     if(!threads||!operations||bytes<4||bytes>1048576||threads>64||(quorum && argc!=10)) throw std::runtime_error("bad parameters");
     std::vector<std::string> endpoints(argv+5,argv+argc);
+    RpcReplicaOptions rpc_options;
+    if (const char* lanes = std::getenv("FHA_BENCH_CONNECTION_LANES")) {
+        const auto* end = lanes + std::strlen(lanes);
+        const auto [parsed, error] = std::from_chars(lanes, end, rpc_options.connection_lanes);
+        if (error != std::errc{} || parsed != end || !rpc_options.connection_lanes || rpc_options.connection_lanes > 64)
+            throw std::runtime_error("FHA_BENCH_CONNECTION_LANES must be 1..64");
+    }
     const char* run_namespace = std::getenv("FHA_BENCH_NAMESPACE");
     if (run_namespace && (std::strlen(run_namespace) > 32 ||
         !std::all_of(run_namespace, run_namespace + std::strlen(run_namespace), [](unsigned char c) {
@@ -60,10 +68,10 @@ int main(int argc,char**argv) try {
             }
             if(quorum) {
                 std::vector<std::shared_ptr<Replica>> replicas;
-                for(const auto&e:endpoints) replicas.push_back(std::make_shared<RpcReplica>(e,2000));
+                for(const auto&e:endpoints) replicas.push_back(std::make_shared<RpcReplica>(e,2000,0,rpc_options));
                 journal=std::make_unique<ShardJournal>(std::move(replicas),id); journal->prepare(); journal->activate();
             } else {
-                peer=std::make_unique<RpcReplica>(endpoints[0],2000); peer->create_journal(id,max_chunk_bytes);
+                peer=std::make_unique<RpcReplica>(endpoints[0],2000,0,rpc_options); peer->create_journal(id,max_chunk_bytes);
                 if(!write) peer->write(id,0,payload);
             }
             for(unsigned n=0;n<32;++n) operation();
@@ -88,7 +96,7 @@ int main(int argc,char**argv) try {
     if(failed){std::cout<<"{\"errors\":"<<failed<<",\"successes\":"<<successful<<"}\n";return 2;}
     std::sort(samples.begin(),samples.end());
     const auto micros = [](timeval t) { return static_cast<long long>(t.tv_sec) * 1000000 + t.tv_usec; };
-    std::cout<<"{\"mode\":\""<<mode<<"\",\"threads\":"<<threads<<",\"bytes\":"<<bytes<<",\"operations\":"<<successful
+    std::cout<<"{\"mode\":\""<<mode<<"\",\"threads\":"<<threads<<",\"connection_lanes\":"<<rpc_options.connection_lanes<<",\"bytes\":"<<bytes<<",\"operations\":"<<successful
       <<",\"seconds\":"<<seconds<<",\"ops_per_second\":"<<successful/seconds<<",\"p50_us\":"<<samples[(samples.size()-1)/2]
       <<",\"p99_us\":"<<samples[(samples.size()-1)*99/100]<<",\"max_us\":"<<samples.back()
       <<",\"mean_us\":"<<std::accumulate(samples.begin(),samples.end(),0.0)/samples.size()

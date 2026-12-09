@@ -581,19 +581,20 @@ struct RpcReplica::Impl {
         void finish() override { brpc::Join(call.call_id()); owner.after(call); check_response(call, response); }
     };
 
-    Impl(const std::string& endpoint, int timeout_ms, std::uint64_t e) : epoch(e), timeout(timeout_ms) {
+    Impl(const std::string& endpoint, int timeout_ms, std::uint64_t e, RpcReplicaOptions transport) : epoch(e), timeout(timeout_ms) {
         if (endpoint.empty() || endpoint.size() > 1024 || endpoint.find('\0') != std::string::npos || timeout_ms <= 0) {
             throw std::invalid_argument("invalid metadata endpoint or timeout");
         }
+        if (!transport.connection_lanes || transport.connection_lanes > 64)
+            throw std::invalid_argument("metadata connection lanes must be 1..64");
         brpc::ChannelOptions options;
         options.protocol = brpc::PROTOCOL_BAIDU_STD;
         // Bound persistent connections per endpoint, sharing a lane among
         // clients created by the same fixed OS owner. One global SINGLE
         // socket serializes concurrent small RPCs; per-call POOLED checkout
         // instead contends on bRPC's endpoint-wide SocketPool mutex.
-        constexpr unsigned connection_lanes = 8;
         options.connection_type = brpc::CONNECTION_TYPE_SINGLE;
-        options.connection_group = "fha-owner-" + std::to_string(async::Loop::current().token() % connection_lanes);
+        options.connection_group = "fha-owner-" + std::to_string(async::Loop::current().token() % transport.connection_lanes);
         options.connect_timeout_ms = timeout_ms;
         options.timeout_ms = timeout_ms;
         // A failed conditional append may already be durable. FHA resolves it.
@@ -604,7 +605,10 @@ struct RpcReplica::Impl {
     }
 };
 
-RpcReplica::RpcReplica(const std::string& endpoint, int timeout_ms, std::uint64_t epoch) : impl_(std::make_unique<Impl>(endpoint, timeout_ms, epoch)) {}
+RpcReplica::RpcReplica(const std::string& endpoint, int timeout_ms, std::uint64_t epoch)
+    : RpcReplica(endpoint, timeout_ms, epoch, RpcReplicaOptions{}) {}
+RpcReplica::RpcReplica(const std::string& endpoint, int timeout_ms, std::uint64_t epoch, RpcReplicaOptions options)
+    : impl_(std::make_unique<Impl>(endpoint, timeout_ms, epoch, options)) {}
 RpcReplica::~RpcReplica() = default;
 
 void RpcReplica::create(const std::string& id, std::uint64_t capacity) { return create_async(id, capacity).get(); }

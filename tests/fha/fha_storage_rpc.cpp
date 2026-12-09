@@ -9,6 +9,8 @@
 #include <butil/endpoint.h>
 #include <atomic>
 #include <algorithm>
+#include <array>
+#include <barrier>
 #include <filesystem>
 #include <unistd.h>
 
@@ -114,6 +116,7 @@ void real_head_has_no_payload() {
 class ReplyFixture final : public wire::MetaChunkService {
 public:
     std::atomic<unsigned> mode{0};
+    std::array<std::atomic<unsigned>, 8> ports{};
     void Create(google::protobuf::RpcController*, const wire::CreateRequest*, wire::CreateResponse* response,
                 google::protobuf::Closure* done) override {
         brpc::ClosureGuard guard(done); response->mutable_status();
@@ -122,6 +125,12 @@ public:
     void Read(google::protobuf::RpcController* controller, const wire::ReadRequest* request,
               wire::ReadResponse* response, google::protobuf::Closure* done) override {
         brpc::ClosureGuard guard(done);
+        const auto port = static_cast<unsigned>(static_cast<brpc::Controller*>(controller)->remote_side().port);
+        for (auto& slot : ports) {
+            auto observed = slot.load(std::memory_order_relaxed);
+            if (observed == port) break;
+            if (!observed && (slot.compare_exchange_strong(observed, port) || observed == port)) break;
+        }
         response->mutable_status(); response->set_capacity(64); response->set_logical_length(3);
         if (!request->head_only()) response->set_data("abc");
         switch (mode.load()) {
@@ -138,6 +147,41 @@ public:
         }
     }
 };
+
+void connection_lanes_bound_shared_sockets() {
+    ReplyFixture fixture;
+    brpc::Server server;
+    check(server.AddService(&fixture, brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add lane fixture failed");
+    check(server.Start("127.0.0.1:0", nullptr) == 0, "start lane fixture failed");
+    const std::string endpoint = butil::endpoint2str(server.listen_address()).c_str();
+    for (const unsigned lanes : {0u, 65u, ~0u}) {
+        unit::expect<std::invalid_argument>([&] { fha::RpcReplica peer(endpoint, 1000, 0, {lanes}); });
+    }
+    for (const unsigned lanes : {1u, 2u, 3u, 4u, 64u}) {
+        for (auto& port : fixture.ports) port.store(0);
+        std::barrier ready(4), finished(4);
+        std::array<std::exception_ptr, 4> errors{};
+        std::array<std::jthread, 4> owners;
+        for (unsigned i = 0; i < owners.size(); ++i) owners[i] = std::jthread([&, i] {
+            std::unique_ptr<fha::RpcReplica> peer;
+            try { peer = std::make_unique<fha::RpcReplica>(endpoint, 1000, 0, fha::RpcReplicaOptions{lanes}); }
+            catch (...) { errors[i] = std::current_exception(); }
+            ready.arrive_and_wait();
+            if (peer) try {
+                for (unsigned n = 0; n < 8; ++n)
+                    check(peer->head_async("chunk").get().length == 3, "lane changed async RPC result");
+            } catch (...) { errors[i] = std::current_exception(); }
+            // Keep every channel alive until all owners finish using it.
+            finished.arrive_and_wait();
+        });
+        for (auto& owner : owners) owner.join();
+        for (const auto& error : errors) if (error) std::rethrow_exception(error);
+        const auto sockets = static_cast<unsigned>(std::count_if(fixture.ports.begin(), fixture.ports.end(),
+            [](const auto& port) { return port.load() != 0; }));
+        check(sockets == std::min(lanes, 4u), "fixed owners did not share the configured number of sockets");
+    }
+    server.Stop(0); server.Join();
+}
 
 void legacy_and_malformed_responses() {
     ReplyFixture fixture;
@@ -164,5 +208,6 @@ void legacy_and_malformed_responses() {
 
 int main() {
     return unit::run({{"real_head_has_no_payload", real_head_has_no_payload},
+        {"connection_lanes_bound_shared_sockets", connection_lanes_bound_shared_sockets},
         {"legacy_and_malformed_responses", legacy_and_malformed_responses}});
 }

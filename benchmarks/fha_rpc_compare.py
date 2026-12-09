@@ -19,7 +19,12 @@ import subprocess
 from fha_rpc_gate import cluster, cpu
 
 
-CASES = [("read", 16, 10000, 4096), ("write", 16, 2000, 4096), ("quorum", 8, 2000, 256)]
+CASES = [("head", 1, 60000, 4096), ("read", 1, 40000, 4096),
+         ("read", 16, 10000, 4096), ("write", 16, 2000, 4096), ("quorum", 8, 2000, 256)]
+
+
+def case_key(case):
+    return "read1" if case[0] == "read" and case[1] == 1 else case[0]
 
 
 def estimate(values):
@@ -30,7 +35,10 @@ def estimate(values):
             "block_ratios": [math.exp(v) for v in values]}
 
 
-def summarize(rows, workloads=CASES):
+def summarize(rows, workloads=None):
+    if workloads is None:
+        present = {row["case"] for row in rows}
+        workloads = [case for case in CASES if f"{case[0]}-{case[1]}-{case[3]}" in present]
     result = {}
     for experiment in sorted({r["experiment"] for r in rows}):
         cases = {}
@@ -64,20 +72,24 @@ def main():
     parser.add_argument("--after-server", type=Path, help="Optional second persistent cluster for server changes")
     parser.add_argument("--before", required=True, type=Path)
     parser.add_argument("--after", required=True, type=Path)
+    parser.add_argument("--before-lanes", type=int, choices=range(1, 65), metavar="1..64")
+    parser.add_argument("--after-lanes", type=int, choices=range(1, 65), metavar="1..64")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--blocks", type=int, default=6)
     parser.add_argument("--placebo-blocks", type=int, default=3)
-    parser.add_argument("--cases", nargs="+", choices=["read", "write", "quorum"], default=["read", "write", "quorum"])
+    parser.add_argument("--cases", nargs="+", choices=["head", "read1", "read", "write", "quorum"], default=["read", "write", "quorum"])
     args = parser.parse_args()
     if args.blocks < 4 or args.placebo_blocks < 3:
         parser.error("Use at least four comparison and three placebo blocks")
     args.output.mkdir(parents=True, exist_ok=False)
-    workloads = [case for case in CASES if case[0] in args.cases]
+    workloads = [case for case in CASES if case_key(case) in args.cases]
     rows = []
     (args.output / "plan.json").write_text(json.dumps({"blocks": args.blocks, "placebo_blocks": args.placebo_blocks,
         "cases": workloads, "order": "ABBA/BAAB alternating", "same_server": not bool(args.after_server),
         "server": str(args.server.resolve()), "after_server": str(args.after_server.resolve()) if args.after_server else None,
         "before": str(args.before.resolve()), "after": str(args.after.resolve()),
+        "before_lanes": args.before_lanes, "after_lanes": args.after_lanes,
+        "environment_lanes": os.environ.get("FHA_BENCH_CONNECTION_LANES"),
         "cpu_max": Path("/sys/fs/cgroup/cpu.max").read_text().strip(), "affinity": sorted(os.sched_getaffinity(0))}, indent=2) + "\n")
     with contextlib.ExitStack() as stack:
         if args.after_server:
@@ -100,6 +112,9 @@ def main():
                     endpoints = new_endpoints if experiment == "placebo" or label == "after" else old_endpoints
                     name = f"{mode}-{threads}-{size}"
                     env = os.environ.copy(); env["FHA_BENCH_NAMESPACE"] = f"r{len(rows)}"
+                    lanes = args.after_lanes if experiment == "placebo" or label == "after" else args.before_lanes
+                    if lanes is not None:
+                        env["FHA_BENCH_CONNECTION_LANES"] = str(lanes)
                     before = cpu()
                     command = [str(binary.resolve()), mode, str(threads), str(operations), str(size),
                                *(endpoints if mode == "quorum" else endpoints[:1])]
@@ -109,6 +124,8 @@ def main():
                     if call.returncode:
                         raise RuntimeError(f"benchmark failed: {call.stdout} {call.stderr}")
                     row = json.loads(call.stdout)
+                    if lanes is not None and row.get("connection_lanes") != lanes:
+                        raise RuntimeError("client did not confirm the requested connection lane count")
                     if row.get("errors") or "client_user_us" not in row:
                         raise RuntimeError("invalid sample or client lacks diagnostic counters")
                     row.update(experiment=experiment, block=block, label=label, case=name,
