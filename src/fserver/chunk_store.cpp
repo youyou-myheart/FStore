@@ -642,6 +642,7 @@ State ChunkStore::create_chunk(std::string_view id, std::uint64_t capacity, std:
         return chunk.state;
     }
 
+    auto space = reserve_disk(4096);
     impl_->ensure_shard(id, chunk.directory);
     auto staging = chunk.open_path;
     staging.replace_extension(".creating");
@@ -726,6 +727,7 @@ void ChunkStore::append_group(std::string_view id, std::span<AppendGroupItem> re
         return;
     }
 
+    auto space = reserve_disk(end - offset);
     // Build bounded vectors on the stack, preserving progress across short writes.
     std::array<iovec, 64> vectors;
     std::span<const std::string_view> buffers;

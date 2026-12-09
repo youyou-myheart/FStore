@@ -15,7 +15,7 @@ struct Directory {
     Directory() { char name[] = "/tmp/fstore-master-recovery-XXXXXX"; if (!::mkdtemp(name)) throw std::runtime_error("mkdtemp"); path = name; }
     ~Directory() { fs::remove_all(path); }
 };
-void healthy(master::Store& store, const std::string& id, bool capable = true) {
+void healthy(master::Store& store, const std::string& id, bool capable = true, std::optional<bool> writable = {}) {
     wire::ListResponse state; store.list(state, id);
     const auto& server = state.topology().servers(0);
     wire::HeartbeatReport heartbeat; heartbeat.set_server_id(id); heartbeat.set_endpoint(server.endpoint());
@@ -23,6 +23,11 @@ void healthy(master::Store& store, const std::string& id, bool capable = true) {
     for (const auto& disk : server.disks()) {
         auto* item = heartbeat.add_disks(); item->set_id(disk.id()); item->set_path(disk.path()); item->set_healthy(true);
         item->set_total_bytes(1000000); item->set_free_bytes(900000); item->set_available_bytes(800000);
+    }
+    if (writable) {
+        auto* capacity = heartbeat.mutable_storage_capacity();
+        capacity->set_enabled(true); capacity->set_healthy(true); capacity->set_write_allowed(*writable);
+        capacity->set_total_bytes(1000000); capacity->set_available_bytes(*writable ? 800000 : 0);
     }
     store.record_heartbeat(heartbeat);
 }
@@ -117,6 +122,18 @@ void healthy_resets_and_no_source() {
     fail(store, "s1"); fail(store, "s2"); const auto last = fail(store, "s3");
     store.plan_recoveries(last + 600000); check(jobs(store).recoveries().empty(), "scheduled with no data source");
 }
+void full_disk_is_source_but_not_destination() {
+    Directory root; master::Store store(root.path); configure(store);
+    healthy(store, "s4", true, false);
+    const auto since = fail(store, "s1");
+    store.plan_recoveries(since + 600000);
+    check(jobs(store).recoveries().empty(), "selected full spare as repair destination");
+    healthy(store, "s2", true, false); // A surviving full disk is still readable.
+    healthy(store, "s4", true, true);
+    store.plan_recoveries(since + 600000);
+    check(jobs(store).recoveries_size() == 1, "mistook full survivor for failed source");
+    check(jobs(store).recoveries(0).failed_servers_size() == 1, "capacity exhaustion added a false failure");
+}
 void reject_inconsistent_metadata() {
     Directory root; master::Store store(root.path); configure(store);
     const auto since = fail(store, "s1"); store.plan_recoveries(since + 600000);
@@ -141,4 +158,5 @@ void reject_inconsistent_metadata() {
 }
 int main() { return unit::run({{"ten-minute grace, restart and publication", grace_restart_and_publication},
                               {"placement and multiple failures", eligibility_and_multiple_failures}, {"healthy reset and no source", healthy_resets_and_no_source},
+                              {"full disk source versus destination", full_disk_is_source_but_not_destination},
                               {"reject inconsistent recovery metadata", reject_inconsistent_metadata}}); }

@@ -9,7 +9,7 @@ using namespace chunkstore::fha;
 using unit::check;
 struct Peer : Replica {
     FileReplica disk;
-    bool paused = false;
+    bool paused = false, unavailable = false;
     struct Call final : PendingWrite {
         Peer& peer; CompletionSignal& signal;
         std::string id, data; std::uint64_t offset; bool seal;
@@ -30,12 +30,12 @@ struct Peer : Replica {
     Call* pending = nullptr;
     std::deque<Call*> calls;
     explicit Peer(const std::filesystem::path& path) : disk(path) {}
-    void create(const std::string& id, std::uint64_t capacity) override { disk.create(id, capacity); }
-    View read(const std::string& id) override { return disk.read(id); }
+    void create(const std::string& id, std::uint64_t capacity) override { if (unavailable) throw Unavailable("offline"); disk.create(id, capacity); }
+    View read(const std::string& id) override { if (unavailable) throw Unavailable("offline"); return disk.read(id); }
     RangeView read_range(const std::string& id, std::uint64_t offset, std::uint64_t length) override {
         ++range_reads[id]; return Replica::read_range(id, offset, length);
     }
-    void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) override { disk.write(id, offset, data, seal); }
+    void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) override { if (unavailable) throw Unavailable("offline"); disk.write(id, offset, data, seal); }
     std::unique_ptr<PendingWrite> begin_append(const std::string& id, std::uint64_t offset, std::string_view data, CompletionSignal& signal) override {
         if (!paused) { write(id, offset, data, false); return {}; }
         return std::make_unique<Call>(*this, signal, id, offset, std::string(data), false);

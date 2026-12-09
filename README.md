@@ -111,6 +111,13 @@ mkdir -p master-data
 
 管理命令支持集群概览、节点和盘详情、容量与异常列表、持续查看和配置导出。查看命令默认输出表格，追加 `--json` 可供脚本读取；`list` 保持完整 JSON 输出。完整参数和输出说明见 [FMaster 命令手册](docs/fmaster_commands.md)。
 
+`fmaster_cli ENDPOINT storage [SERVER_ID]` 查询实际数据文件系统的水位、预留和后台文件盘点；
+`fha_cli ENDPOINT status SHARD` 查询 KV、去重记录及排队写入的容量。可配置每 Shard 的
+提交前内存预算和 FServer 磁盘保留空间；默认不限制存活 KV 或磁盘水位。
+`fha_cli ENDPOINT recovery-status SHARD` 在恢复期间查询阶段和进度，
+`fha_cli ENDPOINT gc SHARD BUDGET` 在 leader 上触发有限批次的历史日志回收。
+大 Checkpoint 使用分段流式恢复。详细语义见 [容量与恢复运维](docs/capacity.md)。
+
 ```sh
 ./build/fmaster_cli --help
 ./build/fmaster_cli 10.0.0.10:8090 status
@@ -160,7 +167,7 @@ FHA 通过系统 metaspace 的五副本 PaxosChunk 选定 Manifest ID，Manifest
 
 FMaster 可通过 `scheduler-set` 开启 FMeta Shard 自动调度：副本补齐/故障迁出、Shard 数量均衡、Leader 数量均衡，支持 draining、持久化迁移任务和超时保护。默认保留手工放置；详见 [Shard 自动调度](docs/fmeta.md#shard-自动调度)。
 
-**Space/PG、FServer/磁盘拓扑及恢复进度默认通过 KV/FHA 复制。** 本地 `configuration.pb` 只备份已提交配置；配置写发往 `configuration_shard_id` 的主节点，备节点及空目录重启从 FHA 重建，主备无需分别创建 Space。配置查询读取可落后的本地投影，FHA 不可用时不回退文件独立写。已有旧式 Blob 预留不能直接迁移；`FSPACE06` 标记防止回退，当前仍禁止 PG 解绑。完整配置 value 和 checkpoint 仍受单个最大 8 MiB Chunk 限制，记录回收和在线布局迁移尚未实现。详见 [FHA 配置备份语义](docs/fha.md#配置以-kvfha-为准本地文件为备份)。
+**Space/PG、FServer/磁盘拓扑及恢复进度默认通过 KV/FHA 复制。** 本地 `configuration.pb` 只备份已提交配置；配置写发往 `configuration_shard_id` 的主节点，备节点及空目录重启从 FHA 重建，主备无需分别创建 Space。配置查询读取可落后的本地投影，FHA 不可用时不回退文件独立写。已有旧式 Blob 预留不能直接迁移；`FSPACE06` 标记防止回退，当前仍禁止 PG 解绑。完整配置 value 仍受单个最大 8 MiB Chunk 限制；Checkpoint 已支持分段，日志和到期去重记录已有回收，在线布局迁移尚未实现。详见 [FHA 配置备份语义](docs/fha.md#配置以-kvfha-为准本地文件为备份)。
 
 ## Space 与 PG
 

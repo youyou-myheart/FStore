@@ -284,8 +284,8 @@ struct PaxosRoot::Impl {
         }
         return result;
     }
-    Snapshot read(Replica& replica) {
-        auto snapshot = decode(replica.read(root), capacity);
+    Snapshot validate(View view) {
+        auto snapshot = decode(std::move(view), capacity);
         // Validate persisted identities BEFORE recovery can write a promise or
         // certificate. A process may load the same members in a different order.
         if (snapshot.terminal) {
@@ -296,16 +296,33 @@ struct PaxosRoot::Impl {
         }
         return snapshot;
     }
+    Snapshot read(Replica& replica) { return validate(replica.read(root)); }
     std::vector<std::optional<Snapshot>> collect() {
         std::vector<std::optional<Snapshot>> result(replicas.size());
-        unsigned successes = 0;
+        std::string failures;
+        unsigned successes = 0, cooled = 0;
         for (std::size_t i = 0; i < replicas.size(); ++i) {
             if (!(guarded_members & (1u << i))) continue;
             try { result[i] = read(*replicas[i]); ++successes; }
-            catch (const Unavailable&) {}
-            catch (const NotFound&) {}
+            catch (const CoolingDown& error) { cooled |= 1u << i; failures += "; replica[" + std::to_string(i) + "]=" + error.what(); }
+            catch (const Unavailable& error) { failures += "; replica[" + std::to_string(i) + "]=" + error.what(); }
+            catch (const NotFound& error) { failures += "; replica[" + std::to_string(i) + "]=" + error.what(); }
         }
-        if (successes < quorum) throw Unavailable("Paxos read quorum unavailable");
+        if (successes < quorum && cooled) {
+            // A cached transport failure must not hide a recovered voter when
+            // the other two voters are down. Probe only locally skipped reads,
+            // once each, concurrently, with the usual RPC deadline. Never
+            // recreate missing history or relax the voting identity checks.
+            std::vector<async::Task<View>> probes(replicas.size());
+            for (std::size_t i = 0; i < replicas.size(); ++i)
+                if (cooled & (1u << i)) probes[i] = replicas[i]->probe_read_async(root);
+            for (std::size_t i = 0; i < replicas.size(); ++i) if (cooled & (1u << i)) {
+                try { result[i] = validate(probes[i].get()); ++successes; }
+                catch (const Unavailable& error) { failures += "; probe[" + std::to_string(i) + "]=" + error.what(); }
+                catch (const NotFound& error) { failures += "; probe[" + std::to_string(i) + "]=" + error.what(); }
+            }
+        }
+        if (successes < quorum) throw Unavailable("Paxos read quorum unavailable" + failures);
         return result;
     }
     Ballot next_ballot(const std::vector<std::optional<Snapshot>>& observations) {

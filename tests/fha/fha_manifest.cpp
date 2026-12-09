@@ -16,7 +16,7 @@ public:
     std::string reject_writes;
     bool lose_ack = false;
     unsigned reject_kind = 0;
-    unsigned writes = 0, creates = 0, heads = 0, offline_calls = 0;
+    unsigned writes = 0, creates = 0, heads = 0, reads = 0, offline_calls = 0;
     std::map<std::string, View> chunks;
     struct Delayed final : PendingWrite {
         MemoryReplica& replica; std::string id, data; std::uint64_t offset; bool seal;
@@ -39,6 +39,7 @@ public:
         if (!inserted && it->second.capacity != capacity) throw Conflict("capacity mismatch");
     }
     View read(const std::string& id) override {
+        ++reads;
         if (offline) { ++offline_calls; throw Unavailable("offline"); }
         const auto it = chunks.find(id);
         if (it == chunks.end()) throw NotFound("missing");
@@ -170,7 +171,7 @@ void lease_generation_header_and_legacy_takeover() {
     // Manufacture the exact older V2 empty header, including its valid CRC.
     for (auto& node : c.nodes) {
         auto& bytes = node->chunks.at("legacy").data;
-        check(bytes.size() == 13 && static_cast<unsigned char>(bytes[4]) == static_cast<unsigned>(JournalOperation::HeaderV5),
+        check(bytes.size() == 13 && static_cast<unsigned char>(bytes[4]) == static_cast<unsigned>(JournalOperation::HeaderV6),
               "new generation omitted the read-lease protocol version");
         bytes[4] = static_cast<char>(JournalOperation::HeaderV2);
         std::uint32_t crc = ~0U;
@@ -186,7 +187,7 @@ void lease_generation_header_and_legacy_takeover() {
     const auto restored = next.activate();
     check(restored.last_lsn == 1 && restored.entries.size() == 1 && restored.entries[0].data == "legacy-data",
           "V3 takeover lost V2 committed data");
-    for (const auto& node : c.nodes) check(static_cast<unsigned char>(node->chunks.at("lease-generation").data[4]) == static_cast<unsigned>(JournalOperation::HeaderV5),
+    for (const auto& node : c.nodes) check(static_cast<unsigned char>(node->chunks.at("lease-generation").data[4]) == static_cast<unsigned>(JournalOperation::HeaderV6),
                                          "takeover reused an unsafe old header");
     next.heartbeat(); next.append(2, "new-data");
     check(ShardJournal::tail(c.replicas, "lease-generation").last_lsn == 2, "V3 generation cannot be tailed");
@@ -232,6 +233,22 @@ void maximum_legacy_command_survives_upgrade() {
     const auto log = next.current_tail().log_sequence - 1;
     for (auto& node : c.nodes) node->chunks.at("new-max-l" + std::to_string(log)).data += control_record(4, 3, "unsafe");
     unit::expect<Corrupt>([&] { ShardJournal::tail_incremental(c.replicas, "new-max", cursor, 2); });
+}
+
+void healthy_rotation_never_reads_old_data() {
+    Cluster c; ShardJournal writer(c.replicas, "fast-roll", 2048); writer.prepare(); writer.activate();
+    writer.append(1, std::string(1800, 'x'));
+    std::array<unsigned, 5> before;
+    for (unsigned i = 0; i < 5; ++i) before[i] = c.nodes[i]->reads;
+    writer.append(2, std::string(300, 'y'));
+    check(writer.current_tail().log_sequence == 2, "rotation did not create successor log");
+    for (unsigned i = 0; i < 5; ++i) {
+        check(c.nodes[i]->reads == before[i], "normal rotation fetched old log contents");
+        check(c.nodes[i]->chunks.at("fast-roll-l0").sealed, "normal rotation did not fence old log");
+    }
+    const auto result = ShardJournal::recover(c.replicas, "fast-roll");
+    check(result.last_lsn == 2 && result.entries.size() == 2 && result.entries[0].data == std::string(1800, 'x'),
+          "fast rotation lost acknowledged history");
 }
 
 void quorum_intersection_keeps_committed_prefix() {
@@ -531,6 +548,7 @@ int main() {
         {"malformed_internal_operations_fail_closed", malformed_internal_operations_fail_closed},
         {"checkpoint_and_takeover", checkpoint_and_takeover},
         {"maximum legacy command upgrade", maximum_legacy_command_survives_upgrade},
+        {"normal rotation uses metadata only", healthy_rotation_never_reads_old_data},
         {"quorum_intersection", quorum_intersection_keeps_committed_prefix},
         {"interrupted_takeover", interrupted_takeover_and_late_activation},
         {"uncertain_write", uncertain_write_is_adopted_and_generation_poisoned},

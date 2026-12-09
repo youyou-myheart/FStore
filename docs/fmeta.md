@@ -247,3 +247,5 @@ FSTORE_SPLIT_ARTIFACT_DIR=/tmp/fstore-split-run \
 `shard_scheduler` 覆盖策略优先级、均衡收敛、目标过滤、先加后删、日志落后/代际不符、故障宽限期、冷却、暂停、超时、人工修改、失效观测和切主重试。`shard_scheduler_onebox` 启动 2 个 FMaster、4 个 FMeta、5 个 FServer、4 个 Shard，验证迁移中 FMaster 故障接续、承载与 Leader 均衡、drain、FMeta 故障与恢复，以及所有目标 FSM 的准确 Blob/Chunk 映射。可通过 `FSTORE_SCHEDULER_ARTIFACT_DIR` 保留现场。
 
 所有 FHA（包含拓扑 FHA）的存储节点必须与系统 metaspace PG 的五副本一致，初始化与升级约束见 [metaspace](metaspace.md)。
+
+容量统计、提交前预算和 CLI 字段见 [容量观测与写入保护](capacity.md)。

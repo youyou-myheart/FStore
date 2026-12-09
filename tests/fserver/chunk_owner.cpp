@@ -243,7 +243,7 @@ void metadata_rpc_repair_inventory_gc() {
     peer.retire_journal(id);
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     check(a.meta.store().collect_trash(now + 25 * 3600, 256) == 1, "metadata TTL collection");
-    trace.verify({"pread", "pwrite", "fsync", "unlinkat"});
+    trace.verify({"pread", "pwrite", "pwritev", "fsync", "fdatasync", "unlinkat"});
 }
 } // namespace
 

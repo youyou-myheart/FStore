@@ -4,10 +4,12 @@
 #include <barrier>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <numeric>
 #include <thread>
+#include <sys/resource.h>
 using namespace chunkstore::fha;
 using Clock=std::chrono::steady_clock;
 int main(int argc,char**argv) try {
@@ -16,6 +18,11 @@ int main(int argc,char**argv) try {
     const bool quorum=mode=="quorum", write=mode=="write" || quorum;
     if(!threads||!operations||bytes<4||bytes>1048576||threads>64||(quorum && argc!=10)) throw std::runtime_error("bad parameters");
     std::vector<std::string> endpoints(argv+5,argv+argc);
+    const char* run_namespace = std::getenv("FHA_BENCH_NAMESPACE");
+    if (run_namespace && (std::strlen(run_namespace) > 32 ||
+        !std::all_of(run_namespace, run_namespace + std::strlen(run_namespace), [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+        }))) throw std::runtime_error("FHA_BENCH_NAMESPACE must be <=32 alphanumeric, dash or underscore characters");
     std::vector<double> samples(threads*operations);
     struct Result { unsigned count=0; char error[512]{}; };
     std::vector<Result> results(threads);
@@ -38,6 +45,19 @@ int main(int argc,char**argv) try {
                 id="bench-"+mode+"-"+std::to_string(bytes)+"-"+std::to_string(threads)+"-"+std::to_string(t)+"-"+std::to_string(n);
                 if(FileReplica::metadata_bucket(id)==t) break;
             }
+            // Isolate runs on a persistent server without changing the original
+            // metadata-owner placement (including the first quorum LogChunk).
+            // Selection and all allocations happen before the timed workload.
+            if (run_namespace && *run_namespace) {
+                const auto bucket = FileReplica::metadata_bucket(id), log_bucket = FileReplica::metadata_bucket(id + "-l0");
+                for (unsigned n = 0;; ++n) {
+                    if (n == 10000000) throw std::runtime_error("cannot preserve benchmark owner placement");
+                    auto candidate = "ns-" + std::string(run_namespace) + "-" + id + "-" + std::to_string(n);
+                    if (FileReplica::metadata_bucket(candidate) == bucket && (!quorum || FileReplica::metadata_bucket(candidate + "-l0") == log_bucket)) {
+                        id = std::move(candidate); break;
+                    }
+                }
+            }
             if(quorum) {
                 std::vector<std::shared_ptr<Replica>> replicas;
                 for(const auto&e:endpoints) replicas.push_back(std::make_shared<RpcReplica>(e,2000));
@@ -58,13 +78,23 @@ int main(int argc,char**argv) try {
         } catch(const std::exception&e){error(e);}
         finish.arrive_and_wait();
     });
-    ready.arrive_and_wait(); const auto begin=Clock::now(); start.arrive_and_wait(); finish.arrive_and_wait();
-    const double seconds=std::chrono::duration<double>(Clock::now()-begin).count(); workers.clear();
+    ready.arrive_and_wait(); rusage cpu_before{}, cpu_after{};
+    if (getrusage(RUSAGE_SELF, &cpu_before)) throw std::runtime_error("getrusage before benchmark failed");
+    const auto begin=Clock::now(); start.arrive_and_wait(); finish.arrive_and_wait();
+    const double seconds=std::chrono::duration<double>(Clock::now()-begin).count();
+    if (getrusage(RUSAGE_SELF, &cpu_after)) throw std::runtime_error("getrusage after benchmark failed");
+    workers.clear();
     unsigned successful=0,failed=0;for(const auto&r:results){successful+=r.count;if(r.error[0]){++failed;std::cerr<<r.error<<'\n';}}
     if(failed){std::cout<<"{\"errors\":"<<failed<<",\"successes\":"<<successful<<"}\n";return 2;}
     std::sort(samples.begin(),samples.end());
+    const auto micros = [](timeval t) { return static_cast<long long>(t.tv_sec) * 1000000 + t.tv_usec; };
     std::cout<<"{\"mode\":\""<<mode<<"\",\"threads\":"<<threads<<",\"bytes\":"<<bytes<<",\"operations\":"<<successful
       <<",\"seconds\":"<<seconds<<",\"ops_per_second\":"<<successful/seconds<<",\"p50_us\":"<<samples[(samples.size()-1)/2]
       <<",\"p99_us\":"<<samples[(samples.size()-1)*99/100]<<",\"max_us\":"<<samples.back()
-      <<",\"mean_us\":"<<std::accumulate(samples.begin(),samples.end(),0.0)/samples.size()<<",\"errors\":0}\n";
+      <<",\"mean_us\":"<<std::accumulate(samples.begin(),samples.end(),0.0)/samples.size()
+      <<",\"client_user_us\":"<<micros(cpu_after.ru_utime)-micros(cpu_before.ru_utime)
+      <<",\"client_system_us\":"<<micros(cpu_after.ru_stime)-micros(cpu_before.ru_stime)
+      <<",\"client_voluntary_switches\":"<<cpu_after.ru_nvcsw-cpu_before.ru_nvcsw
+      <<",\"client_involuntary_switches\":"<<cpu_after.ru_nivcsw-cpu_before.ru_nivcsw
+      <<",\"errors\":0}\n";
 } catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}

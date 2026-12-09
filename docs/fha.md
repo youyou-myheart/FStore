@@ -32,15 +32,17 @@ FServer 的 `MetaChunkService` 数据接口是 `Create`、`Read`、`Write`，另
 
 `Write(space="metaspace", pg_id, chunk_id, offset, length, data, seal)` 的 offset 是逻辑字节尾部，length 必须与 data 相同。尾部匹配才追加完整记录；精确重复的记录可重试，内容不同则冲突。`seal` 通过同一写接口持久化封存，使后续新追加失败。FServer 不解析 Paxos 协议记录的内容，只由 FHA 解释。
 
-每个文件使用带长度、offset、CRC32C 和完成标记的记录。写入完整记录并 fsync 后才发布内存结果和确认；不完整物理尾部在恢复时截断，完整记录校验错误则拒绝服务。文件和目录创建也完成持久化。普通 `--append-sync=none` **不会**降低 metaspace 的确认强度。
+每个文件使用带长度、offset、CRC32C 和完成标记的记录。通过 pwritev 写入完整记录并 fdatasync 后才发布内存结果和确认；不完整物理尾部在恢复时截断，完整记录校验错误则拒绝服务。fdatasync 同步数据和读取必需的文件长度；文件/目录创建、类型 xattr、回收和 PG fence 仍使用完整 fsync。普通 `--append-sync=none` **不会**降低 metaspace 的确认强度。
 
-`MetaChunkService` 的文件操作在独立的固定 OS 线程执行，RPC handler 在有界队列入队后直接返回，由 I/O worker 完成框架响应，避免 `fsync` 阻塞共享的网络工作线程和超时回调。Chunk 的全部读写按完整 ID 的元数据桶映射到同一个固定 OS owner，空闲后不迁移。同一队列按发布顺序执行；不是按客户端发送时间排序。PG 范围的 fence/inventory 使用独立协调线程，单 Chunk I/O 回到 owner，跨队列仍由 FileReplica 的 PG gate 和桶锁保证隔离。慢盘仍可能让同一工作线程或需要同一 PG gate/桶锁的请求排队；这不是磁盘延迟保证，也没有修改 bRPC 的内部调度器。
+`MetaChunkService` 的文件操作在独立的固定 OS 线程执行，RPC handler 在有界队列入队后直接返回，由 I/O worker 完成框架响应，避免持久化同步阻塞共享的网络工作线程和超时回调。Chunk 的全部读写按完整 ID 的元数据桶映射到同一个固定 OS owner，空闲后不迁移。同一队列按发布顺序执行；不是按客户端发送时间排序。PG 范围的 fence/inventory 使用独立协调线程，单 Chunk I/O 回到 owner，跨队列仍由 FileReplica 的 PG gate 和桶锁保证隔离。慢盘仍可能让同一工作线程或需要同一 PG gate/桶锁的请求排队；这不是磁盘延迟保证，也没有修改 bRPC 的内部调度器。
 
-FServer 默认 `--meta-io-workers=16`（1～64）、`--meta-read-workers=0`（兼容参数，0～64，非零时增加读写共享 owner，不再建立独立读池）、`--meta-io-poll-us=50`（0～1000，0 关闭轮询）、`--meta-io-requests=256`、`--meta-io-mib=64`。owner 只在同一 owner 连续完成短读后的短暂空闲期轮询；多个 owner 交替完成读批次时跳过本次忙等，每个 MetaService 同时最多一个轮询线程；fsync 后通过 MPSC 通知等待。最后两项是**每个工作线程**的在途请求数和字节预算，包含正在执行的请求，不只是等待队列。预算按请求编码长度、固定描述符开销和预计响应数据计费，读取预留结果及网络副本的空间；它不是整个进程 RSS 上限，bRPC 解析/发送内存和 FileReplica 缓存另计。满额立即返回 `UNAVAILABLE`，不会调用底层写入，也不会自动重试。`MetaService::io_stats()` 提供在途请求、在途预算和拒绝次数的汇总快照。
+FServer 默认 `--meta-io-workers=16`（1～64）、`--meta-read-workers=0`（兼容参数，0～64，非零时增加读写共享 owner，不再建立独立读池）、`--meta-io-poll-us=50`（0 或 16～1000，0 关闭轮询）、`--meta-io-requests=256`、`--meta-io-mib=64`。owner 只在同一 owner 连续完成短读后的短暂空闲期轮询；多个 owner 交替完成读批次时跳过本次忙等，轮询中发现其他读 owner 活跃也立即退出，每个 MetaService 同时最多一个轮询线程；持久化同步后通过 MPSC 通知等待。最后两项是**每个工作线程**的在途请求数和字节预算，包含正在执行的请求，不只是等待队列。预算按请求编码长度、固定描述符开销和预计响应数据计费，读取预留结果及网络副本的空间；它不是整个进程 RSS 上限，bRPC 解析/发送内存和 FileReplica 缓存另计。满额立即返回 `UNAVAILABLE`，不会调用底层写入，FServer 不会自行重试。`MetaService::io_stats()` 提供在途请求、在途预算、拒绝次数，以及合并写次数 `group_commits`、参与请求数 `grouped_requests`、排序等待数 `ordered_waiting` 的汇总快照。
 
 网络分发线程通过 `--rpc-workers=8` 单独配置（4～256），与需要等待磁盘的 I/O 线程数分开。RpcReplica 为固定 OS owner 选择 8 个命名长连接组之一；同一 endpoint 最多使用这 8 组 FHA 连接，避免所有并发请求共用一条连接，也没有每次 RPC 借还连接池的互斥开销。owner 数量超过 8 时共享连接组，组内仍支持并发 RPC。连接组只影响传输，不改变副本身份、PG epoch、CAS 或重试规则。
 
-读取单次使用最多 64 KiB 的局部缓冲，合并相邻帧头、数据、帧尾的 pread；跨越多个帧或缓冲区仍验证完整相交帧的校验和。CRC32C 使用 bRPC/butil 的平台优化实现，磁盘格式和增量 CRC 语义不变，旧格式 golden 测试逐字节验证。缓冲不在请求之间缓存数据。
+Linux 的 MPSC 通知和睡眠登记共用一个原子状态，使用私有 futex 和单调时钟绝对超时。除上述主动轮询外，睡眠前最多做 12 次短暂停顿、两次 `sched_yield`，让已经可运行的生产者完成交接；不进行无限轮询。其他平台保留标准库信号量。
+
+读取未命中缓存时，单次使用最多 64 KiB 的局部缓冲，合并相邻帧头、数据、帧尾的 pread；跨越多个帧或缓冲区仍验证完整相交帧的校验和。CRC32C 使用 bRPC/butil 的平台优化实现，磁盘格式和增量 CRC 语义不变，旧格式 golden 测试逐字节验证。每个 FD 缓存槽额外保留至多 4 KiB 已验证的小范围数据，64 桶 × 4 槽共固定 1 MiB；每次访问仍检查文件 inode、长度、mtime、ctime，重新加载时清空缓存。追加后的长度和 sealed 状态始终从最新描述符返回，缓存只复用未改变的前缀。内存预算与实测见 [RPC 恢复与性能验证](fha-rpc-recovery-performance.md)。
 
 RPC 超时不取消已经接收的条件写，结果可能稍后持久化；仍由 FHA 的 quorum/CAS 语义处理不确定结果。关闭时必须先 `Server::Stop/Join`，在网络调度器仍可运行时完成已接收请求，再析构服务、join I/O 线程。操作的临时缓冲区由 I/O 线程创建并在原线程销毁，同一线程复制到框架响应；不会将存储线程申请的字符串直接移交网络线程释放。后台 Chunk I/O 已回到固定 owner；共享缓存最终析构与普通 Chunk 数据面的内存归属差距仍见 `thread-memory.md`。
 
@@ -134,7 +136,7 @@ Checkpoint、StepDown、TransferLeader、ChangeMember 统一走 Manifest。Check
 
 `StepDown` 先撤销本地主写，再发布终止意图，失败或丢回复也保持退主。指定接班节点使用 `TransferLeader` RPC / CLI，目标 follower 发现 Manifest 意图后执行正常选主和 Lease 排空流程。FMaster 调度器采用这条链路。
 
-新 Manifest 使用 HeaderV5，包含显式日志提交水位，见 [流水写与单副本追尾](fha-pipeline.md)；旧 Log 控制记录保留读取兼容；升级边界、编码、执行队列、幂等恢复和本地快照目录见 [Manifest 控制命令](fha-manifest-controls.md)。业务 LSN 只在用户命令上增加，不因内部控制出现 FSM LSN 空洞。
+新 Manifest 使用 HeaderV6，包含显式日志提交水位，见 [流水写与单副本追尾](fha-pipeline.md)；旧 Log 控制记录保留读取兼容；升级边界、编码、执行队列、幂等恢复和本地快照目录见 [Manifest 控制命令](fha-manifest-controls.md)。业务 LSN 只在用户命令上增加，不因内部控制出现 FSM LSN 空洞。
 
 ## Propose 与状态机
 
@@ -150,7 +152,7 @@ Propose(shard, key, value)
 
 `Set` 将 key 对应的 value 新建或覆盖；key 和 value 支持任意二进制内容及空字符串。`encode_set_batch()` 将 1..4096 个不同 key 的更新编码为一条命令，以一个 LSN 原子应用。Batch 在修改 live KV 前申请所有替换节点和字符串，之后通过节点转移和 value 交换完成更新，不复制整张表。命令与快照采用带版本和校验和的编码，不能把任意日志字节当成 Set 应用。非法命令在写日志前拒绝。每个 shard 串行执行 propose、apply、checkpoint 和恢复，只有当前 leader 能 propose。
 
-日志未取得多数派确认时，当前 leader 不执行 apply 并停止主节点服务。日志已经持久化但 apply 失败时，也不返回成功；该 FSM 暂停读取和提交，恢复后才能继续。自定义 FSM 的 apply 必须保证失败不改变状态。超时、断连或 apply 失败的操作可能已进入持久化历史并在接管后生效。通用 `Propose` 没有请求 ID 去重，重复 Set 同一值也可能覆盖其间的其他写入；Blob 分配接口另提供下述持久化 `request_id` 去重。
+用户日志未取得多数派确认时，当前 leader 先封存旧块并持久化边界，在新 LogChunk 按原 LSN 重写未确认批次；切换或重写仍失败才停止主节点服务。成功前不执行 apply，具体边界见 [流水写与单副本追尾](fha-pipeline.md)。日志已经持久化但 apply 失败时，也不返回成功；该 FSM 暂停读取和提交，恢复后才能继续。自定义 FSM 的 apply 必须保证失败不改变状态。超时、断连或 apply 失败的操作可能已进入持久化历史并在接管后生效。通用 `Propose` 没有请求 ID 去重，重复 Set 同一值也可能覆盖其间的其他写入；Blob 分配接口另提供下述持久化 `request_id` 去重。
 
 follower 定时读取已选定 Manifest 及其日志，只应用多数派确认的完整连续记录。单个副本提前写入的尾部不能直接进入 follower FSM。日志滚动时继续读取前后 LogChunk；有 checkpoint 时恢复其覆盖的状态，再应用后续日志。已应用的 LSN 不重复执行，较旧的观察结果或 checkpoint 不会使本地状态回退。此过程不写日志、不封存 Chunk，也不会发起 Prepare/Accept；选主另走接管流程。
 
@@ -229,9 +231,11 @@ Blob 保存创建时的 Space 身份和规格，续分配/定位发现内存投�
 
 单个存储位置失败不会让后续心跳反复选主。每个普通元数据 Chunk 独立保存本地可写位置集合；失败或丢回复的位置不再参与该 Chunk 的后续追加，只有新 Chunk 才重新尝试配置中的全部位置。集合缩小不会降低 quorum：剩余两份确认仍然失败且不 apply。新 leader 创建新的 Manifest/Log，不恢复旧 Chunk 的本地追加状态。
 
+RPC 传输失败后，端点有 1 秒的本地冷却，避免对离线节点重复等待超时。Paxos 读取如果已有 quorum，不绕过冷却；如果不足 quorum，只对被本地冷却拦截的位置各做一次并发的新读取，沿用原 RPC 超时。真正失败的 RPC 不在本轮重复发送，缺失的历史不自动创建，损坏的历史仍报错。探测仍需三个不同投票位置的真实响应，并校验原有成员身份与证书；迁移后旧 Root 的封存验证和正文读取使用同一份已固定的 endpoint/epoch。
+
 LogChunk 的轮换目标为 `min(4 MiB, 配置容量)`，计入 FJM1 帧头、LSN、载荷与校验和。下一条完整记录将越过目标时先封存旧日志的 quorum，再发布新 LogRef、写新日志，不拆分 entry。为兼容既有请求上限，单条超过 4 MiB 但不超过配置容量的记录单独占一块，下一次追加再轮换。Manifest 容量接近轮换水位时才需要新世代，并预留 LogRef/CheckpointRef 的空间；FSM Checkpoint 使用分段封存和整组引用发布，见 [性能与回收](fha-performance.md)。
 
-follower 默认每隔 100 ms 只读追尾并 apply，然后观察已选定 Manifest、当前 LogChunk 的 ID 和长度来更新进度。KV 模式的 V5 LogChunk 每轮只读一个副本的增量正文，保留待 apply 后缀，按显式 commit_lsn 释放已提交前缀。Manifest/Root 仍校验 quorum。旧的任意字节模式只观察长度，使用 `Read(head_only=true)` RPC，返回容量、封存状态和逻辑长度；存储端已有 FD、长度和定位索引缓存，冷加载仍校验文件。
+follower 默认每隔 100 ms 只读追尾并 apply，然后观察已选定 Manifest、当前 LogChunk 的 ID 和长度来更新进度。KV 模式的 V5/V6 LogChunk 每轮只读一个副本的增量正文，保留待 apply 后缀，按显式 commit_lsn 释放已提交前缀。Manifest/Root 仍校验 quorum。旧的任意字节模式只观察长度，使用 `Read(head_only=true)` RPC，返回容量、封存状态和逻辑长度；存储端已有 FD、长度和定位索引缓存，冷加载仍校验文件。
 
 只有多数派可确认的进度增长才更新本地计时器：
 
@@ -239,7 +243,7 @@ follower 默认每隔 100 ms 只读追尾并 apply，然后观察已选定 Manif
 progress = (root slot, LogChunk 序号, 已证明提交的前缀长度)
 ```
 
-V5 按显式提交水位计算前缀，旧格式仍读取 quorum；单个副本的未提交尾部不续租。日志滚动由 LogChunk 序号递增体现，不能仅比较字节长度。重复、倒退、查询失败或未决 root 的回复不续租。新任期尚未激活时，已认证的新 root 可以提供一次等待窗口，复制日志的多数派进度继续增长时也可续期。KV 模式此时只观察存活进度，不 apply、不将 FSM 标为可用；确认激活后才能应用数据。缺少 quorum、数据损坏以及 apply 失败不会走这条待激活路径。
+V5/V6 按显式提交水位计算前缀，旧格式仍读取 quorum；单个副本的未提交尾部不续租。日志滚动由 LogChunk 序号递增体现，不能仅比较字节长度。重复、倒退、查询失败或未决 root 的回复不续租。新任期尚未激活时，已认证的新 root 可以提供一次等待窗口，复制日志的多数派进度继续增长时也可续期。KV 模式此时只观察存活进度，不 apply、不将 FSM 标为可用；确认激活后才能应用数据。缺少 quorum、数据损坏以及 apply 失败不会走这条待激活路径。
 
 默认连续 **1 s** 没有新进度，follower 加少量随机退避后发起选举；每次仍创建并持久化新的 Manifest 后才能竞争 root。失败的选举有退避，不忙循环。尚未 bootstrap 的 root 不会自动创建。新主继续完成旧 Manifest/日志的多数派封存和恢复；仅选定新 root 还不能立即服务。
 
@@ -354,3 +358,5 @@ ctest --test-dir build -R '^fha_' --output-on-failure
 ### metaspace PG 路由与恢复
 
 普通 FHA Chunk 和旧 PaxosRoot 均通过当前 PG 路由访问。活动 Root 先 ChangeMember，终止 Root 归档后随 PG 迁移；启动通过 PG 新位置读取旧 Root 的转移链。完整协议、epoch 隔离、冷启动路由确认和故障测试见 [FHA PG 恢复](fha-pg-recovery.md)。
+
+容量统计、提交前预算、大 Checkpoint 的 `restore_from` 流式恢复，以及 `recovery-status` / `gc` 命令见 [容量与恢复运维](capacity.md)。

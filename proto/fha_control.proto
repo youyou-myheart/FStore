@@ -31,6 +31,8 @@ message Config {
   optional uint32 checkpoint_interval_ms = 14; // Default 60000; 0 disables automatic snapshots.
   optional uint64 dedup_retention_ms = 15; // Default 24 hours; 0 preserves request IDs indefinitely.
   optional string local_checkpoint_directory = 16; // Per-node verification snapshots, not shared authority.
+  optional uint64 fsm_byte_limit = 17; // Per shard, estimated live KV bytes. Default 0 (unlimited).
+  optional uint64 proposal_byte_limit = 18; // Per shard queued + in-flight commands, default 64 MiB.
   optional uint32 configuration_shard_id = 12; // Default smallest shard ID; identical on all peers.
 }
 
@@ -71,6 +73,48 @@ message ShardStatus {
   uint32 local_checkpoint_crc = 30;
   string local_checkpoint_id = 31;
   uint64 control_commands_executed = 32;
+  uint64 kv_keys = 33;
+  uint64 kv_key_bytes = 34;
+  uint64 kv_value_bytes = 35;
+  uint64 kv_estimated_bytes = 36;
+  uint64 kv_retry_identity_bytes = 37;
+  uint64 dedup_keys = 38;
+  uint64 dedup_bytes = 39;
+  uint64 pending_proposals = 40;
+  uint64 pending_proposal_bytes = 41;
+  uint64 reserved_fsm_bytes = 42;
+  uint64 capacity_rejections = 43;
+  uint64 fsm_byte_limit = 44;
+  uint64 proposal_byte_limit = 45;
+  uint64 recovery_checkpoint_bytes = 46;
+  uint64 rpc_write_bytes = 47;
+  uint64 rpc_capacity_rejections = 48;
+  uint64 shared_checkpoint_lsn = 49;
+  uint64 shared_checkpoint_bytes = 50;
+  uint64 shared_checkpoint_parts = 51;
+  uint64 wal_bytes_since_checkpoint = 52;
+  uint64 journal_live_chunks = 53;
+  uint64 gc_pending_chunks = 54;
+  uint64 gc_attempts = 55;
+  uint64 gc_retired_chunks = 56;
+  uint64 gc_retries = 57;
+  bool gc_ancestry_pending = 58;
+  uint64 observed_activation_bytes = 59;
+}
+message GarbageCollectRequest { uint32 shard_id = 1; uint32 budget = 2; } // 1..1024 candidate chunks.
+message GarbageCollectResponse { fstore.fha.v1.Status status = 1; uint32 retired_chunks = 2; ShardStatus shard = 3; }
+enum RecoveryPhase {
+  RECOVERY_IDLE = 0; RECOVERY_ELECTING = 1; RECOVERY_COPYING_CHECKPOINT = 2;
+  RECOVERY_RESTORING_CHECKPOINT = 3; RECOVERY_REPLAYING_LOG = 4;
+  RECOVERY_COMPLETE = 5; RECOVERY_FAILED = 6;
+}
+// Diagnostics only; COMPLETE does not authorize reads or certify leadership.
+// This endpoint remains available while the shard owner is recovering.
+message RecoveryStatusResponse {
+  fstore.fha.v1.Status status = 1; uint32 shard_id = 2; RecoveryPhase phase = 3;
+  uint64 attempts = 4; uint64 checkpoint_bytes = 5; uint64 checkpoint_processed_bytes = 6;
+  uint64 replayed_entries = 7; uint64 applied_lsn = 8; uint64 target_lsn = 9;
+  uint64 elapsed_ms = 10; uint64 idle_ms = 11;
 }
 message TransferLeaderRequest {
   uint32 shard_id = 1;
@@ -138,6 +182,10 @@ service FhaService {
   // follower discovers it while tailing and runs the normal fenced campaign.
   rpc TransferLeader(TransferLeaderRequest) returns (StatusResponse);
   rpc Status(ShardRequest) returns (StatusResponse);
+  rpc RecoveryStatus(ShardRequest) returns (RecoveryStatusResponse);
+  // Leader only. Retires obsolete, published-checkpoint-covered history into
+  // the existing 24-hour trash; never bypasses retention or deletes live WAL.
+  rpc CollectGarbage(GarbageCollectRequest) returns (GarbageCollectResponse);
   rpc Propose(ProposeRequest) returns (DataResponse);
   // Reads the local FSM, including on followers. May be stale; no read lease.
   rpc LocalGet(LocalGetRequest) returns (LocalGetResponse);

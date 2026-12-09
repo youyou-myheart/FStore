@@ -32,11 +32,11 @@ target_link_libraries(fha_storage_test PRIVATE fha_storage)
 add_test(NAME fha_storage COMMAND fha_storage_test)
 add_executable(fha_storage_faults_test fha/fha_storage_faults.cpp)
 target_link_libraries(fha_storage_faults_test PRIVATE fha_storage)
-target_link_options(fha_storage_faults_test PRIVATE -Wl,--wrap=pwrite -Wl,--wrap=fsync -Wl,--wrap=pread)
+target_link_options(fha_storage_faults_test PRIVATE -Wl,--wrap=pwrite -Wl,--wrap=pwritev -Wl,--wrap=fsync -Wl,--wrap=fdatasync -Wl,--wrap=pread)
 add_test(NAME fha_storage_faults COMMAND fha_storage_faults_test)
 add_executable(fha_storage_concurrency_test fha/fha_storage_concurrency.cpp)
 target_link_libraries(fha_storage_concurrency_test PRIVATE fha_storage)
-target_link_options(fha_storage_concurrency_test PRIVATE -Wl,--wrap=fsync)
+target_link_options(fha_storage_concurrency_test PRIVATE -Wl,--wrap=fsync -Wl,--wrap=fdatasync)
 add_test(NAME fha_storage_concurrency COMMAND fha_storage_concurrency_test)
 set_tests_properties(fha_storage_concurrency PROPERTIES LABELS "unit" TIMEOUT 60)
 add_executable(fha_paxos_test fha/fha_paxos.cpp)
@@ -62,6 +62,10 @@ add_test(NAME fha_shard COMMAND fha_shard_test)
 add_executable(fha_fsm_test fha/fha_fsm.cpp)
 target_link_libraries(fha_fsm_test PRIVATE fha fmaster_rpc)
 add_test(NAME fha_fsm COMMAND fha_fsm_test)
+add_executable(fha_stream_restore_test fha/fha_stream_restore.cpp)
+target_link_libraries(fha_stream_restore_test PRIVATE fha)
+add_test(NAME fha_stream_restore COMMAND fha_stream_restore_test)
+set_tests_properties(fha_stream_restore PROPERTIES LABELS "unit" TIMEOUT 60)
 add_executable(replicated_kv_test kv/replicated_kv.cpp)
 target_link_libraries(replicated_kv_test PRIVATE replicated_kv)
 add_test(NAME replicated_kv COMMAND replicated_kv_test)
@@ -86,7 +90,7 @@ target_link_libraries(fha_storage_rpc_test PRIVATE fha_storage_rpc)
 add_test(NAME fha_storage_rpc COMMAND fha_storage_rpc_test)
 add_executable(fha_storage_rpc_io_test fha/fha_storage_rpc_io.cpp)
 target_link_libraries(fha_storage_rpc_io_test PRIVATE fha_storage_rpc)
-target_link_options(fha_storage_rpc_io_test PRIVATE -Wl,--wrap=fsync)
+target_link_options(fha_storage_rpc_io_test PRIVATE -Wl,--wrap=fsync -Wl,--wrap=fdatasync)
 add_test(NAME fha_storage_rpc_io COMMAND fha_storage_rpc_io_test)
 set_tests_properties(fha_storage_rpc_io PROPERTIES LABELS "integration" TIMEOUT 60)
 add_executable(fha_control_rpc_test shard/fha_control_rpc.cpp)
@@ -195,6 +199,9 @@ set_tests_properties(pg_inventory fmaster_recovery chunk_id fmaster_store fmaste
                      PROPERTIES LABELS "unit" TIMEOUT 30)
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME fha_pipeline_faults COMMAND "${Python3_EXECUTABLE}" -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/integration/fha_pipeline_faults.py" "$<TARGET_FILE_DIR:chunk_server>")
+    set_tests_properties(fha_pipeline_faults PROPERTIES LABELS "integration;e2e" TIMEOUT 180 RUN_SERIAL TRUE)
     add_test(NAME named_space_onebox COMMAND "${Python3_EXECUTABLE}" -B
              "${CMAKE_CURRENT_SOURCE_DIR}/integration/named_space_onebox.py" "$<TARGET_FILE_DIR:fmeta>")
     set_tests_properties(named_space_onebox PROPERTIES LABELS "integration;e2e" TIMEOUT 180)
@@ -295,3 +302,23 @@ target_link_options(chunk_owner_test PRIVATE -Wl,--wrap=fsync -Wl,--wrap=fdatasy
     -Wl,--wrap=_ZN5butil8IOPortal28pappend_from_file_descriptorEilm)
 add_test(NAME chunk_owner COMMAND chunk_owner_test)
 set_tests_properties(chunk_owner PROPERTIES LABELS "integration" TIMEOUT 60)
+
+if(Python3_Interpreter_FOUND)
+    # Each FHA onebox runs five storage processes plus metadata peers, with
+    # deliberate 100 ms RPC deadlines. Budget four CPU slots per cluster;
+    # ctest -j4 must not run four such clusters against a four-CPU container.
+    # Keep protocol deadlines and failure assertions unchanged.
+    set_tests_properties(named_space_onebox shard_scheduler_onebox fmeta_onebox
+        fha_onebox fha_lease_onebox fha_fsm_onebox fmaster_blob_fha_onebox
+        fmaster_blob_failover_onebox metadata_pg_recovery PROPERTIES PROCESSORS 4)
+endif()
+
+add_executable(capacity_test common/capacity.cpp)
+target_link_libraries(capacity_test PRIVATE fha chunk_store)
+add_test(NAME capacity COMMAND capacity_test)
+set_tests_properties(capacity PROPERTIES LABELS "unit" TIMEOUT 60)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME capacity_onebox COMMAND "${Python3_EXECUTABLE}" -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/integration/capacity_onebox.py" "$<TARGET_FILE_DIR:chunk_server>")
+    set_tests_properties(capacity_onebox PROPERTIES LABELS "integration;e2e" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()

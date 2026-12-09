@@ -210,6 +210,7 @@ void failure_before_write_leaves_no_new_history() {
     leader.propose(encode_set("key", "old"));
     const auto rejected = encode_set("key", "never persisted");
     c.fault_everywhere(rejected, WriteFault::before_write);
+    c.fault_everywhere(rejected, WriteFault::before_write); // Fail successor replay too.
     unit::expect<Unavailable>([&] { leader.propose(rejected); });
     check(c.durable_copies(rejected) == 0 && !leader.status().leader && leader.status().last_applied == 1 &&
           leader.get("key") == "old", "pre-write failure introduced new visible history");
@@ -227,6 +228,7 @@ void lost_acknowledgements_adopt_durable_write_on_takeover() {
     leader.propose(encode_set("key", "old"));
     const auto uncertain = encode_set("key", "durable without response");
     c.fault_everywhere(uncertain, WriteFault::lose_ack);
+    c.fault_everywhere(uncertain, WriteFault::lose_ack); // Fail successor replay too.
     unit::expect<Unavailable>([&] { leader.propose(uncertain); });
     check(c.durable_copies(uncertain) == 5 && !leader.status().leader && leader.status().last_applied == 1 &&
           leader.get("key") == "old", "lost ACK caused speculative leader apply or lost durable data");
@@ -235,6 +237,24 @@ void lost_acknowledgements_adopt_durable_write_on_takeover() {
           successor.get("key") == "durable without response", "quorum-durable unacknowledged write was not recovered");
     check(successor.propose(encode_set("key", "after takeover")) == 3,
           "takeover reused the LSN of a durable write with lost acknowledgements");
+}
+
+void transient_failure_replays_without_election() {
+    for (const auto fault : {WriteFault::before_write, WriteFault::lose_ack}) {
+        Cluster c;
+        Instance leader(c.replicas, "retry-root", "leader", capacity, std::make_unique<KvFsm>(), &c.clock);
+        leader.bootstrap(); leader.campaign(); leader.propose(encode_set("old", "keep"));
+        const auto before = leader.status();
+        const auto command = encode_set("new", "replayed"); c.fault_everywhere(command, fault);
+        check(leader.propose(command) == 2 && c.durable_copies(command) >= 3,
+              "transient failure did not replay durably at original LSN");
+        check(leader.status().leader && leader.status().manifest_id == before.manifest_id &&
+              leader.get("old") == "keep" && leader.get("new") == "replayed", "replay changed term or lost FSM state");
+        leader.heartbeat();
+        Instance follower(c.replicas, "retry-root", "follower", capacity, std::make_unique<KvFsm>(), &c.clock);
+        follower.catch_up();
+        check(follower.status().last_applied == 2 && follower.get("new") == "replayed", "follower duplicated replay");
+    }
 }
 
 void follower_apply_failure_rebuilds_on_retry_without_writes() {
@@ -356,6 +376,7 @@ int main() {
         {"every_three_voter_quorum_commits_tails_and_restarts", every_three_voter_quorum_commits_tails_and_restarts},
         {"every_two_voter_partition_rejects_speculative_apply", every_two_voter_partition_rejects_speculative_apply},
         {"failure_before_write_leaves_no_new_history", failure_before_write_leaves_no_new_history},
+        {"transient_failure_replays_without_election", transient_failure_replays_without_election},
         {"lost_acknowledgements_adopt_durable_write_on_takeover", lost_acknowledgements_adopt_durable_write_on_takeover},
         {"follower_apply_failure_rebuilds_on_retry_without_writes", follower_apply_failure_rebuilds_on_retry_without_writes},
         {"checkpoint_restore_failure_blocks_leadership_until_retry", checkpoint_restore_failure_blocks_leadership_until_retry},

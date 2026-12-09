@@ -39,6 +39,7 @@ constexpr std::string_view usage =
     "  server ID                         Configuration and status for one server\n"
     "  disks [SERVER_ID] [--health=unknown|healthy|error|stale]\n"
     "  disk SERVER_ID DISK_ID             Configuration and status for one disk\n"
+    "  storage [SERVER_ID]                Actual data filesystem budget and file inventory (JSON)\n"
     "  capacity [SERVER_ID]               Per-disk capacity in bytes\n"
     "  errors [SERVER_ID]                 Server probe errors and unhealthy disks\n"
     "  config                            Export configuration as protobuf text\n"
@@ -75,7 +76,7 @@ constexpr std::string_view usage =
 
 enum class Command {
     Metas, Meta, Shards, ShardInfo, MetaSet, MetaRemove, ShardHosts, MetadataSet, Schedulers, SchedulerSet,
-    List, Status, Servers, Server, Disks, Disk, Capacity, Errors, Config, Validate,
+    List, Status, Servers, Server, Disks, Disk, Capacity, Storage, Errors, Config, Validate,
     Probe, Watch, ServerSet, ServerEnable, ServerDisable, ServerRemove,
     DiskSet, DiskEnable, DiskDisable, DiskRemove, Apply,
     Recoveries, Pools, Pool, PoolCreate, Spaces, Space, SpaceCreate, PGBind, PGUnbind, PGPool, PGs, PG, BlobCreate, BlobAllocate,
@@ -108,6 +109,7 @@ constexpr std::array specifications{
     Specification{"server", Command::Server, 1, 1, Json},
     Specification{"disks", Command::Disks, 0, 1, Json | Health},
     Specification{"disk", Command::Disk, 2, 2, Json},
+    Specification{"storage", Command::Storage, 0, 1, Json},
     Specification{"capacity", Command::Capacity, 0, 1, Json},
     Specification{"errors", Command::Errors, 0, 1, Json},
     Specification{"config", Command::Config, 0, 0, 0},
@@ -844,6 +846,16 @@ void execute(const master::Client& client, const Arguments& args) {
         std::cout << output;
     } else if (command == Command::Status) {
         show_status(source, args.json);
+    } else if (command == Command::Storage) {
+        wire::ListResponse result;
+        for (const auto& status : source.servers()) {
+            if (!args.parameters.empty() && status.server_id() != args.parameters.front()) continue;
+            auto* entry = result.add_servers();
+            entry->set_server_id(status.server_id()); entry->set_online(status.online());
+            entry->set_last_heartbeat_unix_ms(status.last_heartbeat_unix_ms());
+            if (status.has_storage_capacity()) *entry->mutable_storage_capacity() = status.storage_capacity();
+        }
+        json(result);
     } else if (command == Command::Capacity) {
         show_capacity(source, args.json);
     } else {

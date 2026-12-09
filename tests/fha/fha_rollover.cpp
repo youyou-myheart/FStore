@@ -119,11 +119,14 @@ void reduced_set_still_needs_three_and_recovers() {
     leader.bootstrap(); leader.campaign(); const auto log = leader.observe()->log_id;
     c.peers[3]->fail_id = log; c.peers[4]->fail_id = log;
     leader.propose(encode_set("committed", "before"));
-    c.peers[2]->fail_id = log;
+    // A one-shot write failure now rolls and retries on all five positions.
+    // Keep a majority unavailable to exercise genuine loss of quorum.
+    c.peers[2]->offline = c.peers[3]->offline = c.peers[4]->offline = true;
     unit::expect<Unavailable>([&] { leader.propose(encode_set("uncertain", "maybe")); });
     unit::check(!leader.status().leader && leader.get("committed") == "before" && !leader.get("uncertain"),
                 "2/3 reduced set was treated as quorum or applied prematurely");
     unit::expect<Conflict>([&] { leader.propose(encode_set("forbidden", "write")); });
+    for (auto& peer : c.peers) peer->offline = false;
     Instance follower(c.replicas, "root", "follower", 8192, std::make_unique<KvFsm>(), &c.clock);
     follower.campaign();
     unit::check(follower.get("committed") == "before", "takeover lost committed prefix");

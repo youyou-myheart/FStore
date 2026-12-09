@@ -1,4 +1,5 @@
 #pragma once
+#include "fha/fha_snapshot.hpp"
 
 #include "fha/fha_storage.hpp"
 #include "fha/fha_membership.hpp"
@@ -27,6 +28,8 @@ enum class JournalOperation : std::uint8_t {
     HeaderV4 = 21, // Manifest controls and exact apply barriers.
     HeaderV5 = 22, // Explicit commit watermark; concurrent journal appends.
     UserCommandV2 = 23, HeartbeatV2 = 24,
+    LogBoundary = 25, // Sealed predecessor's authoritative committed prefix.
+    HeaderV6 = 26, // Failed appends may be replayed into a successor LogChunk.
 };
 
 // A newly elected V2/V3 generation is still publishing its copied baseline. A
@@ -67,6 +70,20 @@ struct Recovery {
     // contains the contiguous suffix after it. Initial empty state is LSN 0.
     std::uint64_t checkpoint_lsn = 0;
     std::string checkpoint_data;
+    // Large checkpoints can be replayed part by part instead of retained as
+    // one string. Sources refer only to immutable, published checkpoint parts.
+    SnapshotSource checkpoint_source;
+    std::uint64_t streamed_checkpoint_bytes = 0;
+    std::uint64_t checkpoint_bytes() const { return checkpoint_source ? streamed_checkpoint_bytes : checkpoint_data.size(); }
+    void stream_checkpoint(const SnapshotSink& sink) const {
+        if (checkpoint_source) checkpoint_source(sink);
+        else {
+            std::string_view remaining(checkpoint_data);
+            while (!remaining.empty()) {
+                const auto part = remaining.substr(0, 64 * 1024); sink(part); remaining.remove_prefix(part.size());
+            }
+        }
+    }
     bool has_checkpoint = false;
     std::vector<LogEntry> entries;
     std::uint64_t last_lsn = 0;
@@ -86,6 +103,9 @@ struct Tail {
     std::uint64_t log_sequence = 0; // 1-based LogRef ordinal, independent of business LSN.
     std::uint64_t length = 0;       // Certified committed byte prefix; never raw uncommitted file length.
     bool sealed = false;
+    // Quorum-confirmed StagingRef publication while a candidate copies its
+    // baseline, before it can publish the first LogRef. Failure detection only.
+    std::uint64_t activation_bytes = 0;
 };
 
 // Owner-local applied positions plus validated, received-but-uncommitted bytes.
@@ -109,6 +129,13 @@ struct TailCursor {
     std::size_t loaded_checkpoint = 0;
 };
 
+struct JournalStatus {
+    std::uint64_t checkpoint_lsn = 0, checkpoint_bytes = 0, checkpoint_parts = 0;
+    std::uint64_t bytes_since_checkpoint = 0, live_chunks = 0, gc_pending = 0;
+    std::uint64_t gc_attempts = 0, gc_retired = 0, gc_retries = 0;
+    bool gc_ancestry_pending = false;
+};
+
 // One writer per manifest generation. A failed mutation poisons this instance;
 // recover through a NEW election/manifest instead of trying a different value
 // at the uncertain offset. Data batches may overlap on the same shard owner;
@@ -127,7 +154,8 @@ public:
     // AFTER winning the Paxos root slot, fence/recover the parent, then publish
     // this generation's first LogChunk reference before permitting appends.
     // Apply returned recovery to the state machine before serving requests.
-    Recovery activate(std::string_view consumed_change = {});
+    Recovery activate(std::string_view consumed_change = {}, bool stream_checkpoint = false,
+                      const std::function<void(std::uint64_t, std::uint64_t)>& checkpoint_progress = {});
     void change_member(const MembershipChange& change);
     void transfer_leader(std::string id, std::string target);
     void append(std::uint64_t lsn, std::string_view data);
@@ -142,14 +170,15 @@ public:
     // LogRef, then publish sealed snapshot parts. Followers execute the command
     // at the same apply boundary; only the leader publishes shared references.
     void checkpoint(std::uint64_t lsn, std::string_view data);
-    using SnapshotSink = std::function<void(std::string_view)>;
+    using SnapshotSink = fha::SnapshotSink;
     void checkpoint_stream(std::uint64_t lsn, const std::function<void(const SnapshotSink&)>& producer,
                            const std::function<void()>& maintenance = {},
                            const std::function<void(const ControlCommand&)>& started = {});
 
     // Bounded owner-thread maintenance. Retries incomplete retirement on all
     // five current PG positions; no foreground append depends on GC success.
-    unsigned collect_garbage(unsigned budget = 1);
+    unsigned collect_garbage(unsigned budget = 1, const std::function<void()>& maintenance = {});
+    JournalStatus status() const;
     bool checkpoint_due() const;
     const std::string& manifest_id() const noexcept;
     std::uint64_t last_lsn() const noexcept;
@@ -161,8 +190,10 @@ public:
     // Invalid for inactive or uncertain/failed generations.
     Tail current_tail() const;
     // Destructive fencing operation for takeover, NOT an ordinary read API.
+    // With stream_checkpoint, large snapshot parts are validated when the
+    // returned source is consumed. Keep them retained until consumption ends.
     static Recovery recover(const std::vector<std::shared_ptr<Replica>>& replicas,
-                            const std::string& manifest_id);
+                            const std::string& manifest_id, bool stream_checkpoint = false);
     // Non-mutating standby observation. No sealing, creation, or log writes.
     // Missing quorum throws; prepared headers return an empty log_id. Repeated
     // empty tails or one advanced replica are not continuing liveness progress.
@@ -170,14 +201,15 @@ public:
     // Uses quorum-visible entries or writer-issued committed-LSN certificates;
     // never exposes a bare minority suffix. Prepared generations are unavailable.
     static Recovery tail(const std::vector<std::shared_ptr<Replica>>& replicas,
-                         const std::string& manifest_id, Tail* progress = nullptr);
+                         const std::string& manifest_id, Tail* progress = nullptr, bool stream_checkpoint = false);
     // Reads only durable control history, including after referenced WAL is GC'd.
     static std::vector<ControlCommand> controls(const std::vector<std::shared_ptr<Replica>>&, const std::string& manifest);
     // A matching immediate control returns before Log IO. That result carries
     // controls only: dispatch it instead of treating it as complete FSM recovery.
     static Recovery tail_incremental(const std::vector<std::shared_ptr<Replica>>&, const std::string& manifest,
                                      TailCursor&, std::uint64_t applied, Tail* progress = nullptr,
-                                     const std::function<bool(const ControlCommand&)>& interrupt_for_control = {});
+                                     const std::function<bool(const ControlCommand&)>& interrupt_for_control = {},
+                                     bool stream_checkpoint = false);
     static Tail observe_tail(const std::vector<std::shared_ptr<Replica>>& replicas,
                              const std::string& manifest_id);
 

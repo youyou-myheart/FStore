@@ -70,6 +70,8 @@ void storage_result(Response& response, Operation& operation) {
         failure(response, wire::INVALID_ARGUMENT, error);
     } catch (const Conflict& error) {
         failure(response, wire::CONFLICT, error);
+    } catch (const ResourceExhausted& error) {
+        failure(response, wire::RESOURCE_EXHAUSTED, error);
     } catch (const Corrupt& error) {
         failure(response, wire::CORRUPT, error);
     } catch (const NotFound& error) {
@@ -112,6 +114,7 @@ void check_response(const brpc::Controller& controller, const Response& response
     case wire::OK: return;
     case wire::INVALID_ARGUMENT: throw std::invalid_argument(status.message());
     case wire::CONFLICT: throw Conflict(status.message());
+    case wire::RESOURCE_EXHAUSTED: throw ResourceExhausted(status.message());
     case wire::UNAVAILABLE: throw Unavailable(status.message());
     case wire::CORRUPT: throw Corrupt(status.message());
     case wire::NOT_FOUND: throw NotFound(status.message());
@@ -128,10 +131,13 @@ struct MetaService::IoExecutor : ChunkOwner {
     using Clock = std::chrono::steady_clock;
     struct Job : Call {
         std::uint64_t bytes = 0;
+        // Reserve room for ordered-write bookkeeping without growing every
+        // slot beyond the original 160 bytes on 64-bit platforms. submit()
+        // checks every concrete RPC capture at compile time.
+        alignas(std::max_align_t) std::array<std::byte, 96> capture;
         const wire::WriteRequest* ordered = nullptr;
         Clock::time_point deadline = Clock::time_point::max();
-        void (*finish)(Job&, std::exception_ptr) noexcept = nullptr;
-        alignas(std::max_align_t) std::array<std::byte, 128> capture;
+        void (*finish)(Job&, std::exception_ptr, bool) noexcept = nullptr;
     };
     struct alignas(64) Worker {
         MpscInbox<Call> inbox;
@@ -139,11 +145,14 @@ struct MetaService::IoExecutor : ChunkOwner {
         std::unique_ptr<std::atomic<std::uint64_t>[]> free_words;
         unsigned word_count = 0;
         std::atomic<std::uint64_t> pending{0}, bytes{0}, rejected{0};
+        std::atomic<std::uint64_t> group_commits{0}, grouped_requests{0};
+        std::atomic<std::uint64_t> ordered_waiting{0};
         std::atomic<bool> stopping{false};
         FileReplica* store = nullptr;
         // All nodes are allocated/freed by this fixed owner. Queued jobs keep
         // their admission credits and borrowed RPC objects until completion.
         std::map<std::string, std::multimap<std::uint64_t, Job*>> gaps;
+        bool dispatch_has_more = false; // Owner only, remainder of the detached inbox batch.
         std::jthread thread;
         ~Worker() {
             stopping.store(true, std::memory_order_release);
@@ -186,7 +195,7 @@ struct MetaService::IoExecutor : ChunkOwner {
             free_words[slot / 64].fetch_or(1ULL << (slot % 64), std::memory_order_release);
             pending.fetch_sub(1, std::memory_order_release);
         }
-        bool writable(Job& job) {
+        bool writable(Job& job, Head* state = nullptr) {
             const auto& q = *job.ordered;
             valid_request(q); valid_write(q.offset(), q.length(), q.data());
             if (q.seal() || q.data().empty()) throw std::invalid_argument("ordered append requires nonempty journal data");
@@ -194,6 +203,7 @@ struct MetaService::IoExecutor : ChunkOwner {
             store->access(q.chunk_id(), q.pg_epoch(), true, [&] {
                 const auto head = store->journal_head(q.chunk_id());
                 if (!head) throw Conflict("ordered append requires a registered journal, never Paxos");
+                if (state) *state = *head;
                 if (q.offset() > head->capacity || q.length() > head->capacity - q.offset())
                     throw Conflict("metadata write exceeds Chunk capacity");
                 // Past offsets still run the normal exact-retry/conflict check.
@@ -204,10 +214,18 @@ struct MetaService::IoExecutor : ChunkOwner {
         void order(Job& job) noexcept {
             try {
                 if (Clock::now() >= job.deadline) throw Unavailable("journal append gap deadline expired");
-                if (writable(job)) { job.finish(job, {}); return; }
+                // A lone, in-order append cannot benefit from grouping. Keep
+                // its allocation-free path; queue when more requests have
+                // already arrived or an earlier offset is still missing.
+                if (gaps.empty() && !dispatch_has_more && !inbox.has_pending() && writable(job)) {
+                    job.finish(job, {}, false); return;
+                }
                 const auto& q = *job.ordered;
+                valid_request(q); valid_write(q.offset(), q.length(), q.data());
+                if (q.seal() || q.data().empty()) throw std::invalid_argument("ordered append requires nonempty journal data");
                 gaps[q.chunk_id()].emplace(q.offset(), &job);
-            } catch (...) { job.finish(job, std::current_exception()); }
+                ordered_waiting.fetch_add(1, std::memory_order_relaxed);
+            } catch (...) { job.finish(job, std::current_exception(), false); }
         }
         Clock::time_point drain_gaps() {
             auto next_deadline = Clock::time_point::max();
@@ -217,13 +235,42 @@ struct MetaService::IoExecutor : ChunkOwner {
                     auto* job = it->second;
                     if (Clock::now() >= job->deadline || stopping.load(std::memory_order_relaxed)) {
                         it = queued.erase(it);
-                        job->finish(*job, std::make_exception_ptr(Unavailable("journal append gap deadline expired or owner stopping")));
+                        ordered_waiting.fetch_sub(1, std::memory_order_relaxed);
+                        job->finish(*job, std::make_exception_ptr(Unavailable("journal append gap deadline expired or owner stopping")), false);
                     } else { next_deadline = std::min(next_deadline, job->deadline); ++it; }
                 }
                 while (!queued.empty()) {
-                    auto it = queued.begin(); auto* job = it->second; std::exception_ptr error;
-                    try { if (!writable(*job)) break; } catch (...) { error = std::current_exception(); }
-                    queued.erase(it); job->finish(*job, error);
+                    auto it = queued.begin(); auto* job = it->second; std::exception_ptr error; Head head{};
+                    try {
+                        if (Clock::now() >= job->deadline) throw Unavailable("journal append gap deadline expired");
+                        if (!writable(*job, &head)) break;
+                    } catch (...) { error = std::current_exception(); }
+                    if (error || head.sealed || job->ordered->offset() != head.length) {
+                        queued.erase(it); ordered_waiting.fetch_sub(1, std::memory_order_relaxed); job->finish(*job, error, false); continue;
+                    }
+                    std::array<Job*, 128> selected;
+                    std::array<FileReplica::Append, 128> requests;
+                    const auto& first = *job->ordered;
+                    auto end = head.length; std::size_t count = 0;
+                    for (auto next = it; next != queued.end() && count < selected.size(); ++next) {
+                        auto* candidate = next->second; const auto& q = *candidate->ordered;
+                        if (q.offset() != end || q.pg_epoch() != first.pg_epoch() || Clock::now() >= candidate->deadline ||
+                            q.data().size() > head.capacity - end) break;
+                        selected[count] = candidate; requests[count++] = {end, q.data()}; end += q.data().size();
+                    }
+                    // All members were already queued. There is no timer or
+                    // wait to fill the group, and one request keeps its old path.
+                    if (count < 2) { queued.erase(it); ordered_waiting.fetch_sub(1, std::memory_order_relaxed); job->finish(*job, {}, false); continue; }
+                    for (std::size_t i = 0; i < count; ++i) queued.erase(queued.begin());
+                    ordered_waiting.fetch_sub(count, std::memory_order_relaxed);
+                    try {
+                        store->access(first.chunk_id(), first.pg_epoch(), true, [&] {
+                            store->append_batch(first.chunk_id(), std::span(requests).first(count));
+                        });
+                        group_commits.fetch_add(1, std::memory_order_relaxed);
+                        grouped_requests.fetch_add(count, std::memory_order_relaxed);
+                    } catch (...) { error = std::current_exception(); }
+                    for (std::size_t i = 0; i < count; ++i) selected[i]->finish(*selected[i], error, true);
                 }
                 if (queued.empty()) chunk = gaps.erase(chunk); else ++chunk;
             }
@@ -233,11 +280,12 @@ struct MetaService::IoExecutor : ChunkOwner {
                  unsigned index, unsigned poll_budget) {
             unsigned idle_poll_us = 0;
             for (;;) {
-                const auto gap_deadline = drain_gaps();
+                const auto gap_deadline = gaps.empty() ? Clock::time_point::max() : drain_gaps();
                 if (auto* batch = inbox.take()) {
                     do {
                         auto* job = batch; batch = batch->next;
-                        idle_poll_us = job->poll_after ? poll_budget : 0;
+                        if (job->poll_after) idle_poll_us = poll_budget;
+                        else { idle_poll_us = 0; dispatch_has_more = batch != nullptr; }
                         job->run(*job); // borrowed Call can be destroyed here
                     } while (batch);
                     // A single sequential reader benefits from avoiding the
@@ -251,7 +299,11 @@ struct MetaService::IoExecutor : ChunkOwner {
                 if (stopping.load(std::memory_order_acquire)) return;
                 if (idle_poll_us && !poller.test_and_set(std::memory_order_acquire)) {
                     const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(idle_poll_us);
-                    while (!inbox.has_pending() && !stopping.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < until) {
+                    // Another reader can become active after we acquired the
+                    // polling slot. Stop then, rather than consuming the rest
+                    // of this budget beside that owner's useful work.
+                    while (!inbox.has_pending() && !stopping.load(std::memory_order_relaxed) &&
+                           last_reader.load(std::memory_order_relaxed) == index && std::chrono::steady_clock::now() < until) {
 #if defined(__x86_64__) || defined(__i386__)
                         _mm_pause();
 #elif defined(__aarch64__)
@@ -301,6 +353,9 @@ struct MetaService::IoExecutor : ChunkOwner {
             stats.pending_requests += worker.pending.load(std::memory_order_acquire);
             stats.pending_bytes += worker.bytes.load(std::memory_order_acquire);
             stats.rejected_requests += worker.rejected.load(std::memory_order_relaxed);
+            stats.group_commits += worker.group_commits.load(std::memory_order_relaxed);
+            stats.grouped_requests += worker.grouped_requests.load(std::memory_order_relaxed);
+            stats.ordered_waiting += worker.ordered_waiting.load(std::memory_order_relaxed);
         }
         return stats;
     }
@@ -321,14 +376,31 @@ struct MetaService::IoExecutor : ChunkOwner {
         std::construct_at(reinterpret_cast<Command*>(job->capture.data()), Command{operation, response, done, call, &worker});
         job->bytes = bytes;
         job->poll_after = std::is_same_v<Response, wire::ReadResponse>;
-        job->ordered = ordered && ordered->wait_timeout_ms() ? ordered : nullptr;
-        job->deadline = job->ordered ? Clock::now() + std::chrono::milliseconds(ordered->wait_timeout_ms()) : Clock::time_point::max();
-        job->finish = [](Job& job, std::exception_ptr error) noexcept {
+        if (!ordered || !ordered->wait_timeout_ms()) {
+            // Ordinary RPCs retain the direct owner dispatch. They do not pay
+            // for an ordered-write callback, deadline, or exception mailbox.
+            job->run = [](Call& call) noexcept {
+                auto& job = static_cast<Job&>(call);
+                auto* command = std::launder(reinterpret_cast<Command*>(job.capture.data()));
+                auto& worker = *command->worker;
+                {
+                    brpc::ClosureGuard guard(command->done);
+                    try { storage_result(*command->response, command->operation); }
+                    catch (...) { command->call->SetFailed("metadata I/O could not construct a response"); }
+                }
+                std::destroy_at(command); worker.release(job);
+            };
+            worker.inbox.push(job);
+            return;
+        }
+        job->ordered = ordered;
+        job->deadline = Clock::now() + std::chrono::milliseconds(ordered->wait_timeout_ms());
+        job->finish = [](Job& job, std::exception_ptr error, bool written) noexcept {
             auto* command = std::launder(reinterpret_cast<Command*>(job.capture.data()));
             auto& worker = *command->worker;
             {
                 brpc::ClosureGuard guard(command->done);
-                auto operation = [&](auto* response) { if (error) std::rethrow_exception(error); command->operation(response); };
+                auto operation = [&](auto* response) { if (error) std::rethrow_exception(error); if (!written) command->operation(response); };
                 try { storage_result(*command->response, operation); }
                 catch (...) { command->call->SetFailed("metadata I/O could not construct a response"); }
             }
@@ -338,7 +410,7 @@ struct MetaService::IoExecutor : ChunkOwner {
         job->run = [](Call& call) noexcept {
             auto& job = static_cast<Job&>(call);
             auto* command = std::launder(reinterpret_cast<Command*>(job.capture.data()));
-            if (job.ordered) command->worker->order(job); else job.finish(job, {});
+            command->worker->order(job);
         };
         worker.inbox.push(job);
     }
@@ -489,7 +561,7 @@ struct RpcReplica::Impl {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
     void before() const {
-        if (now_ns() < retry_after_ns.load(std::memory_order_relaxed)) throw Unavailable("metadata endpoint is cooling down after an RPC transport failure");
+        if (now_ns() < retry_after_ns.load(std::memory_order_relaxed)) throw CoolingDown("metadata endpoint is cooling down after an RPC transport failure");
     }
     void after(const brpc::Controller& call) {
         // One failed endpoint must not cost a timeout at every prepare, accept,
@@ -575,6 +647,23 @@ async::Task<View> RpcReplica::read_async(std::string id) {
     co_return {response.capacity(), response.sealed(), std::move(*response.mutable_data())};
 }
 
+async::Task<View> RpcReplica::probe_read_async(std::string id) {
+    valid_id(id);
+    wire::ReadRequest request; request.set_pg_epoch(impl_->epoch);
+    request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id);
+    wire::ReadResponse response; brpc::Controller controller;
+    // Only an explicit recovery probe bypasses the local circuit breaker.
+    // Keep the normal deadline and require a complete validated response.
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.Read(&controller, &request, &response, done); });
+    impl_->after(controller);
+    if (!controller.Failed()) impl_->retry_after_ns.store(0, std::memory_order_relaxed);
+    check_response(controller, response);
+    if (!response.capacity() || response.capacity() > max_chunk_bytes || response.data().size() > response.capacity() ||
+        (response.has_logical_length() && response.logical_length() != response.data().size()))
+        throw Corrupt("invalid metadata snapshot probe response");
+    co_return View{response.capacity(), response.sealed(), std::move(*response.mutable_data())};
+}
+
 RangeView RpcReplica::read_range(const std::string& id, std::uint64_t offset, std::uint64_t length) { return read_range_async(id, offset, length).get(); }
 async::Task<RangeView> RpcReplica::read_range_async(std::string id, std::uint64_t offset, std::uint64_t length) {
     valid_id(id);
@@ -622,6 +711,23 @@ async::Task<Head> RpcReplica::head_async(std::string id) {
         throw Corrupt("invalid metadata head response");
     }
     co_return {response.capacity(), response.sealed(), response.logical_length()};
+}
+
+async::Task<Head> RpcReplica::probe_head_async(std::string id) {
+    valid_id(id);
+    wire::ReadRequest request; request.set_pg_epoch(impl_->epoch);
+    request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_head_only(true);
+    wire::ReadResponse response; brpc::Controller controller;
+    // A cutover makes one fresh attempt, with the regular RPC deadline. Normal
+    // operations keep their cooldown to avoid amplifying an offline timeout.
+    co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.Read(&controller, &request, &response, done); });
+    impl_->after(controller);
+    if (!controller.Failed()) impl_->retry_after_ns.store(0, std::memory_order_relaxed);
+    check_response(controller, response);
+    if (!response.has_logical_length() || !response.data().empty() || !response.capacity() ||
+        response.capacity() > max_chunk_bytes || response.logical_length() > response.capacity())
+        throw Corrupt("invalid metadata probe response");
+    co_return Head{response.capacity(), response.sealed(), response.logical_length()};
 }
 
 std::unique_ptr<PendingWrite> RpcReplica::begin_write(const std::string& id, std::uint64_t offset,

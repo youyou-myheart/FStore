@@ -10,3 +10,6 @@ add_library(fmaster_store STATIC topology/fmaster_store.cpp topology/fmaster_pla
 target_link_libraries(fmaster_store PUBLIC topology_configuration)
 add_library(fconfig_delta STATIC config/fconfig_delta.cpp)
 target_link_libraries(fconfig_delta PUBLIC fmeta_rpc)
+
+add_library(fstore_capacity STATIC disk_capacity.cpp)
+target_link_libraries(fstore_capacity PUBLIC fstore_common Threads::Threads)

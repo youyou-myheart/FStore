@@ -49,6 +49,10 @@ public:
                         ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
     void Status(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
                 ::fstore::fha::control::v1::StatusResponse*, google::protobuf::Closure*) override;
+    void RecoveryStatus(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ShardRequest*,
+                ::fstore::fha::control::v1::RecoveryStatusResponse*, google::protobuf::Closure*) override;
+    void CollectGarbage(google::protobuf::RpcController*, const ::fstore::fha::control::v1::GarbageCollectRequest*,
+                ::fstore::fha::control::v1::GarbageCollectResponse*, google::protobuf::Closure*) override;
     void Propose(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ProposeRequest*,
                  ::fstore::fha::control::v1::DataResponse*, google::protobuf::Closure*) override;
     void LocalGet(google::protobuf::RpcController*, const ::fstore::fha::control::v1::LocalGetRequest*,

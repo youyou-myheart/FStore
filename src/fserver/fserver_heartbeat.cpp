@@ -123,6 +123,30 @@ void FServerStatusService::Heartbeat(google::protobuf::RpcController*,
         }
         wire::HeartbeatReport report;
         if (store_) { report.set_chunk_count(store_->inventory().chunk_count()); report.set_pg_recovery_capable(true); }
+        if (store_) {
+            const auto capacity = store_->capacity_status();
+            if (capacity.observed_unix_ms) {
+                auto* output = report.mutable_storage_capacity();
+                output->set_total_bytes(capacity.total_bytes);
+                output->set_available_bytes(capacity.available_bytes);
+                output->set_pending_bytes(capacity.pending_bytes);
+                output->set_spent_bytes(capacity.spent_bytes);
+                output->set_floor_bytes(capacity.floor_bytes);
+                output->set_rejections(capacity.rejections);
+                output->set_observed_unix_ms(capacity.observed_unix_ms);
+                output->set_enabled(capacity.enabled);
+                output->set_healthy(capacity.healthy);
+                output->set_write_allowed(capacity.write_allowed);
+                output->set_files(capacity.files);
+                output->set_file_bytes(capacity.file_bytes);
+                output->set_allocated_bytes(capacity.allocated_bytes);
+                output->set_trash_bytes(capacity.trash_bytes);
+                output->set_meta_bytes(capacity.meta_bytes);
+                output->set_repair_bytes(capacity.repair_bytes);
+                output->set_scan_unix_ms(capacity.scan_unix_ms);
+                output->set_scan_errors(capacity.scan_errors);
+            }
+        }
         report.set_server_id(server_id_);
         report.set_endpoint(endpoint_);
         report.set_config_revision(request->config_revision());

@@ -261,14 +261,17 @@ void range_cache_eviction_is_bucket_local() {
 }
 } // namespace
 extern "C" int __real_fsync(int);
-extern "C" int __wrap_fsync(int fd) {
+extern "C" int __real_fdatasync(int);
+static int intercepted_sync(int fd, int (*real)(int)) {
     if (sync_gate) {
         auto* gate = sync_gate; sync_gate = nullptr;
         if (!gate->enter()) { errno = ETIMEDOUT; return -1; }
     }
     if (fail_sync) { errno = EIO; return -1; }
-    return __real_fsync(fd);
+    return real(fd);
 }
+extern "C" int __wrap_fsync(int fd) { return intercepted_sync(fd, __real_fsync); }
+extern "C" int __wrap_fdatasync(int fd) { return intercepted_sync(fd, __real_fdatasync); }
 int main() {
     return unit::run({
         {"independent chunks progress during fsync", independent_chunks_progress_during_sync},

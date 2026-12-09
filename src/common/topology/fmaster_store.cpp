@@ -182,6 +182,8 @@ void normalize(wire::Topology& topology, bool resolve_hostnames = true) {
     }
     if (topology.has_metadata()) {
         auto* layout = topology.mutable_metadata();
+        if (layout->has_proposal_byte_limit() && !layout->proposal_byte_limit())
+            throw Error(wire::INVALID_ARGUMENT, "proposal_byte_limit must be positive");
         const bool named = layout->routing_version() == 2;
         if ((layout->routing_version() != 0 && !named) || (named && layout->bucket_count()) ||
             (!named && (!layout->bucket_count() || layout->shards_size() < 1)) || layout->shards_size() > 256 || layout->voter_endpoints_size() != 5)
@@ -648,6 +650,16 @@ struct Store::Impl {
         return false;
     }
 
+    bool writable(const wire::FServer& server) const {
+        if (!eligible(server)) return false;
+        const auto& status = live_servers.at(server.id()).status;
+        // Old peers without admission reports retain compatibility. A full
+        // disk remains a live source/reader; only new placement is excluded.
+        if (!status.has_storage_capacity()) return true;
+        const auto& capacity = status.storage_capacity();
+        return capacity.healthy() && capacity.write_allowed();
+    }
+
     struct BlobReservation {
         std::uint64_t first;
         std::uint64_t* cursor;
@@ -701,7 +713,7 @@ struct Store::Impl {
         std::uint64_t start, std::uint32_t count, google::protobuf::RepeatedPtrField<wire::ChunkRoute>& chunks,
         FPicker* picker = nullptr) const {
         std::unordered_map<std::string, bool> available;
-        for (const auto& server : topology.servers()) available.emplace(server.id(), eligible(server));
+        for (const auto& server : topology.servers()) available.emplace(server.id(), writable(server));
         if (picker && std::count_if(available.begin(), available.end(), [](const auto& item) { return item.second; }) < state.space().spec().replicas())
             throw Error(wire::CONFLICT, "insufficient healthy FServers for PG allocation");
         auto cursor = placement::next_cursor(state, start);
@@ -797,7 +809,7 @@ struct Store::Impl {
         pool.set_algorithm_version(1);
         const auto& policy = state.space().spec().placement_policy();
         for (const auto& server : topology.servers()) {
-            if (!eligible(server) || (policy.mode() != wire::PlacementPolicy::SINGLE_DATACENTER && server.datacenter().empty())) continue;
+            if (!writable(server) || (policy.mode() != wire::PlacementPolicy::SINGLE_DATACENTER && server.datacenter().empty())) continue;
             if (!policy.datacenters().empty() &&
                 std::find(policy.datacenters().begin(), policy.datacenters().end(), server.datacenter()) == policy.datacenters().end()) continue;
             auto* node = pool.add_candidates();
@@ -1777,7 +1789,7 @@ void Store::plan_recoveries(std::uint64_t now, std::uint64_t grace, std::uint32_
             const wire::FServer* best = nullptr;
             std::uint64_t best_load = UINT64_MAX;
             for (const auto& target : impl_->topology.servers()) {
-                if (contains_replica(old, target.id()) || contains_replica(replacement, target.id()) || !impl_->eligible(target)) continue;
+                if (contains_replica(old, target.id()) || contains_replica(replacement, target.id()) || !impl_->writable(target)) continue;
                 const auto& live = impl_->live_servers.at(target.id()).status;
                 if (!live.pg_recovery_capable()) continue;
                 const auto& allowed = state.space().spec().placement_policy().datacenters();
@@ -1871,6 +1883,11 @@ void Store::record_heartbeat(const wire::HeartbeatReport& request) {
         observed->set_health(report.healthy() ? wire::DISK_HEALTHY : wire::DISK_ERROR);
         observed->set_observed_unix_ms(observed_at);
         if (report.healthy()) observed->clear_error();
+    }
+    if (request.has_storage_capacity()) {
+        if (request.storage_capacity().available_bytes() > request.storage_capacity().total_bytes())
+            throw Error(wire::INVALID_ARGUMENT, "invalid storage filesystem capacity");
+        *next.status.mutable_storage_capacity() = request.storage_capacity();
     }
     if (!impl_->fha_configuration && std::any_of(impl_->catalog.failures().begin(), impl_->catalog.failures().end(), [&](const auto& f) { return f.server_id() == server.id(); })) {
         auto candidate = impl_->catalog;

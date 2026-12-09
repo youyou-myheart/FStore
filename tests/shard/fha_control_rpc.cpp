@@ -211,6 +211,44 @@ struct Cluster {
     }
 };
 
+void recovery_status_does_not_wait_for_owner_and_gc_is_safe() {
+    Cluster cluster;
+    auto node = cluster.master("maintenance", true, nullptr, 16384, 60000);
+    node->bootstrap();
+    for (auto& peer : cluster.nodes) peer->gate.hold();
+    auto campaign = std::async(std::launch::async, [&] { return node->campaign(); });
+    bool arrived = true;
+    for (auto& peer : cluster.nodes) arrived = peer->gate.wait() && arrived;
+    control::ShardRequest request; request.set_shard_id(1);
+    auto progress = std::async(std::launch::async, [&] { return node->call(&control::FhaService_Stub::RecoveryStatus, request); });
+    const bool available = progress.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready;
+    for (auto& peer : cluster.nodes) peer->gate.release(); // Never leave futures blocked on assertion failure.
+    const auto observed = progress.get(); campaign.get();
+    check(arrived && available && observed.phase() == control::RECOVERY_ELECTING && observed.attempts() == 1,
+          "recovery diagnostics waited behind blocked owner IO");
+    for (unsigned i = 0; i < 8; ++i) node->set("key" + std::to_string(i), std::string(5000, 'x'));
+    node->snapshot();
+    const auto before = node->status();
+    check(before.shard().shared_checkpoint_lsn() == 8 && before.shard().shared_checkpoint_parts() > 1 &&
+          before.shard().shared_checkpoint_bytes() > 40000, "checkpoint status is not the published checkpoint");
+    control::GarbageCollectRequest gc; gc.set_shard_id(1);
+    node->call(&control::FhaService_Stub::CollectGarbage, gc, wire::INVALID_ARGUMENT);
+    gc.set_budget(1025); node->call(&control::FhaService_Stub::CollectGarbage, gc, wire::INVALID_ARGUMENT);
+    gc.set_budget(16);
+    const auto cleaned = node->call(&control::FhaService_Stub::CollectGarbage, gc);
+    check(cleaned.shard().gc_retired_chunks() > 0 && cleaned.shard().last_applied() == 8,
+          "manual GC did not retire history or consumed an LSN");
+    check(node->get("key7").value() == std::string(5000, 'x'), "manual GC lost a live value");
+    auto next = cluster.master("maintenance-next", true, nullptr, 16384, 60000);
+    next->call(&control::FhaService_Stub::CollectGarbage, gc, wire::CONFLICT);
+    next->campaign();
+    const auto completed = next->call(&control::FhaService_Stub::RecoveryStatus, request);
+    check(completed.phase() == control::RECOVERY_COMPLETE && completed.applied_lsn() == 8 &&
+          completed.checkpoint_bytes() == completed.checkpoint_processed_bytes(), "recovery status did not reach the applied boundary");
+    check(next->get("key0").value() == std::string(5000, 'x'), "takeover after manual GC lost checkpoint");
+    request.set_shard_id(99); next->call(&control::FhaService_Stub::RecoveryStatus, request, wire::NOT_FOUND);
+}
+
 void queued_rpc_write_does_not_block_owner_read() {
     Cluster cluster;
     // Keep periodic maintenance out of this scheduling test. It deliberately
@@ -628,7 +666,8 @@ void bthread_error_release_keeps_serving_requests() {
 } // namespace
 
 int main() {
-    return unit::run({{"queued RPC writes allow owner reads", queued_rpc_write_does_not_block_owner_read},
+    return unit::run({{"live recovery diagnostics and safe manual GC", recovery_status_does_not_wait_for_owner_and_gc_is_safe},
+        {"queued RPC writes allow owner reads", queued_rpc_write_does_not_block_owner_read},
         {"membership_rpc_redirect_and_takeover", membership_rpc_redirect_and_takeover},{"explicit_step_down_and_takeover", explicit_step_down_and_takeover},
         {"membership_rpc_with_unavailable_retained_voter", membership_rpc_with_unavailable_retained_voter},
         {"offline_storage_heartbeats_keep_manifest", offline_storage_heartbeats_keep_manifest},

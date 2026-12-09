@@ -1,5 +1,5 @@
 add_library(chunk_store STATIC chunk_store.cpp chunk_state.cpp traffic_limiter.cpp pg_inventory.cpp)
-target_link_libraries(chunk_store PUBLIC fstore_common Threads::Threads)
+target_link_libraries(chunk_store PUBLIC fstore_capacity Threads::Threads)
 add_library(chunk_repair STATIC chunk_repair.cpp)
 target_link_libraries(chunk_repair PUBLIC chunk_store chunk_rpc fha_storage fha)
 add_library(chunk_service STATIC chunk_service.cpp)

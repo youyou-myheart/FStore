@@ -43,13 +43,13 @@ void quorum_then_apply_on_owner_and_exclusive_mutations() {
     auto other_failed = db.PutAsync("elsewhere", "queued");
     async::poll();
     peer(0).pending->release(false); peer(1).pending->release(false);
-    for (unsigned i = 2; i < 5; ++i) peer(i).pending->release(true);
+    for (unsigned i = 2; i < 5; ++i) { peer(i).pending->release(true); peer(i).unavailable = true; }
     unit::expect<Unavailable>([&] { failed.get(); });
     unit::expect<Conflict>([&] { same_failed.get(); });
     unit::expect<Unavailable>([&] { other_failed.get(); });
     check(!leader.status().leader && leader.status().last_applied == 2 && !leader.get_async("failed").get(), "failed quorum applied or retained primary");
     check(leader.scan_async("", std::nullopt, 10).get().entries.size() == 2, "async scan lost committed FSM");
-    for (unsigned i = 0; i < 5; ++i) peer(i).paused = false;
+    for (unsigned i = 0; i < 5; ++i) { peer(i).paused = false; peer(i).unavailable = false; }
     leader.campaign();
     check(db.PutAsync("failed", "recovered").get() >= 3 && leader.get("failed") == "recovered",
           "failed proposal left row/submission lock held after campaign");
@@ -116,7 +116,7 @@ void sixteen_batches_single_tail_waits_for_explicit_commit() {
     check(committed.last_lsn == 2048 && committed.entries.size() == 2048, "commit watermark did not release the buffered prefix");
     check(cursor.logs.at(log).pending.size() == 45 + encode_set("uncertain", "minority-only").size(),
           "buffer did not retain only the uncommitted watermark carrier");
-    for (unsigned i = 1; i < 5; ++i) peer(i).pending->release(true);
+    for (unsigned i = 1; i < 5; ++i) { peer(i).pending->release(true); peer(i).unavailable = true; }
     unit::expect<Unavailable>([&] { uncertain.get(); });
     check(!leader.get("uncertain") && leader.status().last_applied == 2048, "minority carrier reached the FSM");
     for (unsigned i = 0; i < 5; ++i) check(peer(i).range_reads[log] == (i == 0 ? 3U : 0U), "healthy tail unnecessarily changed log replicas");
@@ -173,8 +173,60 @@ void journal_controls_require_drained_pipeline() {
     check(result.last_lsn == 2 && result.entries.size() == 2,
           "rejected overlapping control poisoned the pipeline or lost a write");
 }
+
+void failed_pipeline_replays_same_lsn_once_in_successor() {
+    for (const unsigned failed_batch : {0u, 8u}) {
+    Directory directory; test::LeaseClock clock;
+    std::vector<std::shared_ptr<Replica>> replicas;
+    for (unsigned i = 0; i < 5; ++i) replicas.push_back(std::make_shared<Peer>(directory.path / std::to_string(i)));
+    auto peer = [&](unsigned i) -> Peer& { return static_cast<Peer&>(*replicas[i]); };
+    Instance leader(replicas, "retry-root", "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &clock);
+    leader.bootstrap(); leader.campaign(); kv::DB db(leader); db.Put("before", "durable");
+    const auto manifest = leader.status().manifest_id;
+    for (unsigned i = 0; i < 5; ++i) peer(i).paused = true;
+    std::vector<async::Task<std::uint64_t>> writes;
+    for (unsigned i = 0; i < 2048; ++i) writes.push_back(db.PutAsync("retry-" + std::to_string(i), "value"));
+    struct Drain {
+        std::vector<std::shared_ptr<Replica>>& replicas;
+        ~Drain() { for (auto& r : replicas) {
+            auto& p = static_cast<Peer&>(*r); p.paused = false;
+            for (auto* call : p.calls) if (!call->done) call->release(false);
+        } }
+    } drain{replicas};
+    async::poll();
+    const auto old_log = peer(0).calls.front()->id;
+    for (unsigned i = 0; i < 5; ++i) {
+        check(peer(i).calls.size() == 16, "retry fixture did not fill the pipeline");
+        for (auto* call : peer(i).calls) call->release(false, false);
+        // Data is actually durable, but three ACKs for the selected batch are
+        // lost. Later batches have succeeded out of order on every replica.
+        if (i >= 2) peer(i).calls[failed_batch]->failed = true;
+    }
+    TailCursor cursor;
+    auto result = ShardJournal::tail_incremental(replicas, manifest, cursor, 1);
+    check(result.entries.empty() && !cursor.logs.at(old_log).pending.empty(), "follower prematurely applied uncertain old tail");
+    for (unsigned i = 0; i < 5; ++i) {
+        peer(i).paused = false;
+        for (auto it = peer(i).calls.rbegin(); it != peer(i).calls.rend(); ++it) (*it)->signal.notify();
+    }
+    check(writes.front().get() == 2, "first batch changed its user LSN");
+    auto during_replay = db.PutAsync("during-replay", "new");
+    for (unsigned i = 1; i < writes.size(); ++i) check(writes[i].get() == i + 2, "retry lost or duplicated an assigned LSN");
+    check(during_replay.get() == 2050, "new admission overtook the replayed prefix");
+    check(leader.status().leader && leader.status().manifest_id == manifest && leader.status().last_applied == 2050,
+          "ordinary log failure unnecessarily changed leader or skipped apply");
+    for (unsigned i = 0; i < 5; ++i) check(peer(i).disk.head(old_log).sealed, "failed log remained writable");
+    leader.heartbeat();
+    result = ShardJournal::tail_incremental(replicas, manifest, cursor, 1);
+    check(result.last_lsn == 2050 && result.entries.size() == 2049, "follower applied old uncertain bytes twice or lost replay");
+    const auto recovered = ShardJournal::recover(replicas, manifest);
+    check(recovered.last_lsn == 2050 && recovered.entries.size() == 2050, "restart duplicated old and replayed records");
+    for (unsigned i = 0; i < recovered.entries.size(); ++i) check(recovered.entries[i].lsn == i + 1, "recovered sequence has a hole");
+    }
+}
 }
 int main() { return unit::run({{"quorum_then_apply_on_owner_and_exclusive_mutations", quorum_then_apply_on_owner_and_exclusive_mutations},
     {"16 batches, reordered ACKs and one-replica commit tail", sixteen_batches_single_tail_waits_for_explicit_commit},
     {"journal controls drain pipeline", journal_controls_require_drained_pipeline},
+    {"failed 16-batch pipeline replays once", failed_pipeline_replays_same_lsn_once_in_successor},
     {"queued batch input, delete and encoding failure", queued_batch_owns_input_and_releases_on_encoding_error}}); }

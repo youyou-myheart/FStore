@@ -23,9 +23,10 @@ struct Faults {
     Cut mode = Cut::BeforePersistence;
     unsigned read_failures = 0, head_failures = 0;
     std::string read_suffix;
+    bool retry = false;
 
     void reset() {
-        events.clear(); cut.reset(); read_failures = head_failures = 0; read_suffix.clear();
+        events.clear(); cut.reset(); read_failures = head_failures = 0; read_suffix.clear(); retry = false;
     }
     void arm(std::size_t at, Cut kind) { reset(); cut = at; mode = kind; }
     void before(const std::string& id, bool create, bool seal) {
@@ -66,7 +67,9 @@ public:
         return {view.capacity, view.sealed, view.data.size()};
     }
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal = false) override {
-        require_online(); faults_.before(id, false, seal);
+        require_online();
+        const bool initial_retry = faults_.retry && id == "retry-l0" && !seal;
+        if (!initial_retry) faults_.before(id, false, seal);
         auto& view = lookup(id);
         if (offset <= view.data.size() && data.size() <= view.data.size() - offset &&
             std::string_view(view.data).substr(offset, data.size()) == data && (!seal || view.sealed)) {
@@ -76,6 +79,10 @@ public:
             throw Conflict("conditional write rejected");
         }
         view.data.append(data); view.sealed = seal;
+        if (initial_retry) {
+            if (node_ < 3) throw Unavailable("original log write lost its reply");
+            return;
+        }
         faults_.after();
     }
 private:
@@ -159,6 +166,29 @@ void append_durability_boundary_matrix() {
         prefix(recovered, operations, persisted ? 2 : 1, persisted ? 2 : 1);
         successor.append(recovered.last_lsn + 1, "resumed");
         check(ShardJournal::tail(c.replicas, "append-next").entries.back().data == "resumed", "new generation could not resume appending");
+        return boundaries;
+    });
+}
+
+void failed_log_cutover_durability_boundary_matrix() {
+    every_durability_boundary([](std::optional<std::size_t> cut, Cut mode) {
+        Cluster c; ShardJournal writer(c.replicas, "retry"); writer.prepare(); writer.activate();
+        writer.append(1, "acknowledged");
+        const std::vector<std::string> operations{"acknowledged", "replayed"};
+        if (cut) c.faults.arm(*cut, mode); else c.faults.reset();
+        c.faults.retry = true;
+        const bool acknowledged = succeeds([&] { writer.append(2, operations[1]); });
+        const auto boundaries = c.faults.events.size();
+        if (!cut) check(acknowledged && writer.current_tail().log_id != "retry-l0", "did not retry in a successor");
+        c.faults.reset();
+        const auto recovered = ShardJournal::recover(c.replicas, "retry");
+        prefix(recovered, operations, acknowledged ? 2 : 1, 2);
+        // Recovery may adopt an uncertain write, but must never replay both
+        // the abandoned physical suffix and its successor copy.
+        ShardJournal successor(c.replicas, "retry-next"); successor.prepare("retry");
+        prefix(successor.activate(), operations, recovered.last_lsn, recovered.last_lsn);
+        successor.append(recovered.last_lsn + 1, "resumed");
+        check(ShardJournal::tail(c.replicas, "retry-next").entries.back().data == "resumed", "cutover could not recover");
         return boundaries;
     });
 }
@@ -331,6 +361,7 @@ void corrupt_payload_checkpoint_and_capacity_fail_closed() {
 int main() {
     return unit::run({
         {"append_durability_boundaries", append_durability_boundary_matrix},
+        {"failed_log_cutover_durability_boundaries", failed_log_cutover_durability_boundary_matrix},
         {"checkpoint_publication_boundaries", checkpoint_publication_boundary_matrix},
         {"rollover_publication_boundaries", rollover_publication_boundary_matrix},
         {"activation_copy_and_ready_boundaries", activation_copy_and_ready_boundary_matrix},

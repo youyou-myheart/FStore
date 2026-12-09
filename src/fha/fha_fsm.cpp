@@ -14,14 +14,21 @@ constexpr std::string_view snapshot_magic = "FKV1";
 constexpr std::size_t max_payload = max_chunk_bytes - 21;
 constexpr std::size_t command_overhead = 17;
 
-std::uint32_t crc32(std::string_view bytes) {
-    std::uint32_t value = ~0U;
-    for (const unsigned char byte : bytes) {
-        value ^= byte;
-        for (int bit = 0; bit != 8; ++bit) value = (value >> 1) ^ (0xedb88320U & (0U - (value & 1U)));
+constexpr auto crc_table = [] {
+    std::array<std::uint32_t, 256> table{};
+    for (unsigned i = 0; i < table.size(); ++i) {
+        auto value = i;
+        for (unsigned bit = 0; bit < 8; ++bit) value = (value >> 1) ^ (0xedb88320U & (0U - (value & 1U)));
+        table[i] = value;
     }
-    return ~value;
+    return table;
+}();
+std::uint32_t crc_extend(std::uint32_t value, std::string_view bytes) {
+    for (const unsigned char byte : bytes) value = crc_table[(value ^ byte) & 255] ^ (value >> 8);
+    return value;
 }
+std::uint32_t crc32(std::string_view bytes) { return ~crc_extend(~0U, bytes); }
+
 void put32(std::string& output, std::uint32_t value) {
     for (int shift = 24; shift >= 0; shift -= 8) output.push_back(static_cast<char>(value >> shift));
 }
@@ -56,6 +63,11 @@ std::string_view checked_payload(std::string_view bytes, std::string_view magic,
     const auto expected = take32(trailer);
     if (crc32(bytes.substr(0, bytes.size() - 4)) != expected) throw Corrupt("FSM record checksum mismatch");
     return bytes.substr(magic.size(), bytes.size() - magic.size() - 4);
+}
+bool dedup_key(std::string_view key) {
+    return key.starts_with("fmaster/request/") || key.starts_with("fmaster/dedup-") ||
+        key.starts_with("fuser/request/") ||
+        (key.starts_with("fuser/pool/") && key.size() >= 27 && key.substr(27).starts_with("/request/"));
 }
 struct Set { std::string_view key, value; bool deleted = false; };
 struct DecodedCommand {
@@ -269,6 +281,28 @@ void KvFsm::check_owner() const {
 }
 void KvFsm::validate(std::string_view command) const { check_owner(); validate_set(command); }
 
+KvFsm::Capacity KvFsm::capacity() const {
+    check_owner();
+    return {size_, key_bytes_, value_bytes_, dedup_keys_, dedup_bytes_,
+            key_bytes_ + value_bytes_ + size_ * estimated_entry_overhead, last_command_.size()};
+}
+std::uint64_t KvFsm::reservation(std::string_view command, bool pending) const {
+    check_owner();
+    const auto decoded = decode_command(command);
+    std::uint64_t added = 0, removed = 0;
+    for (const auto& op : decoded.entries()) {
+        if (!op.deleted) added += estimated_entry_overhead + op.key.size() + op.value.size();
+        if (!pending) {
+            const auto& bucket = buckets_[bucket_index(op.key)];
+            if (const auto found = bucket.find(op.key); found != bucket.end())
+                removed += estimated_entry_overhead + found->first.size() + found->second.size();
+        }
+    }
+    // An atomic Delete+receipt batch can reclaim its own keys. Never borrow
+    // credits from another proposal, which may change/delete those keys first.
+    return added > removed ? added - removed : 0;
+}
+
 void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
     check_owner();
     const auto decoded = decode_command(command);
@@ -284,8 +318,14 @@ void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
         std::string value(decoded.single.value);
         if (existing == bucket.end()) {
             bucket.emplace(std::string(decoded.single.key), std::move(value)); ++size_;
+            key_bytes_ += decoded.single.key.size(); value_bytes_ += decoded.single.value.size();
+            if (dedup_key(decoded.single.key)) { ++dedup_keys_; dedup_bytes_ += decoded.single.key.size() + decoded.single.value.size(); }
         }
-        else existing->second.swap(value);
+        else {
+            value_bytes_ = value_bytes_ - existing->second.size() + value.size();
+            if (dedup_key(existing->first)) dedup_bytes_ = dedup_bytes_ - existing->second.size() + value.size();
+            existing->second.swap(value);
+        }
     } else {
         // Allocate nodes, key/value strings and retry identity before touching
         // live state. All maps use the same allocator and nonthrowing byte
@@ -302,7 +342,11 @@ void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
             if (operation.deleted) {
                 auto& bucket = buckets_[bucket_index(operation.key)];
                 const auto found = bucket.find(operation.key);
-                if (found != bucket.end()) { bucket.erase(found); --size_; }
+                if (found != bucket.end()) {
+                    key_bytes_ -= found->first.size(); value_bytes_ -= found->second.size();
+                    if (dedup_key(found->first)) { --dedup_keys_; dedup_bytes_ -= found->first.size() + found->second.size(); }
+                    bucket.erase(found); --size_;
+                }
             }
         }
         for (std::size_t i = 0; i < bucket_count; ++i) {
@@ -310,9 +354,13 @@ void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
             for (auto current = staged.begin(); current != staged.end();) {
                 const auto existing = bucket.find(current->first);
                 if (existing != bucket.end()) {
+                    value_bytes_ = value_bytes_ - existing->second.size() + current->second.size();
+                    if (dedup_key(existing->first)) dedup_bytes_ = dedup_bytes_ - existing->second.size() + current->second.size();
                     existing->second.swap(current->second);
                     ++current;
                 } else {
+                    key_bytes_ += current->first.size(); value_bytes_ += current->second.size();
+                    if (dedup_key(current->first)) { ++dedup_keys_; dedup_bytes_ += current->first.size() + current->second.size(); }
                     auto next = current++;
                     bucket.insert(staged.extract(next)); ++size_;
                 }
@@ -335,10 +383,7 @@ void KvFsm::snapshot_to(const SnapshotSink& sink) const {
     const auto emit = [&](std::string_view bytes) {
         while (!bytes.empty()) {
             const auto part = bytes.substr(0, 64 * 1024);
-            for (const unsigned char byte : part) {
-                checksum ^= byte;
-                for (int bit = 0; bit != 8; ++bit) checksum = (checksum >> 1) ^ (0xedb88320U & (0U - (checksum & 1U)));
-            }
+            checksum = crc_extend(checksum, part);
             sink(part); bytes.remove_prefix(part.size());
         }
     };
@@ -351,56 +396,106 @@ void KvFsm::snapshot_to(const SnapshotSink& sink) const {
     std::string trailer; put32(trailer, ~checksum); sink(trailer);
 }
 
+void Fsm::restore_from(std::uint64_t lsn, std::uint64_t bytes, const SnapshotSource& source) {
+    std::string image;
+    source([&](std::string_view part) {
+        if (image.size() > bytes || part.size() > bytes - image.size()) throw Corrupt("checkpoint exceeds declared length");
+        image.append(part);
+    });
+    if (image.size() != bytes) throw Corrupt("checkpoint shorter than declared length");
+    restore(lsn, image);
+}
+
 void KvFsm::restore(std::uint64_t lsn, std::string_view snapshot_bytes) {
+    restore_from(lsn, snapshot_bytes.size(), [&](const SnapshotSink& sink) { sink(snapshot_bytes); });
+}
+
+void KvFsm::restore_from(std::uint64_t lsn, std::uint64_t bytes, const SnapshotSource& source) {
     check_owner();
-    if (lsn == 0 && snapshot_bytes.empty()) {
+    if (lsn == 0 && bytes == 0) {
+        source([](std::string_view part) { if (!part.empty()) throw Corrupt("nonempty initial checkpoint"); });
         for (auto& bucket : buckets_) bucket.clear();
-        size_ = 0;
-        last_command_.clear();
-        last_applied_ = 0;
+        size_ = 0; key_bytes_ = value_bytes_ = dedup_keys_ = dedup_bytes_ = 0;
+        last_command_.clear(); last_applied_ = 0;
         return;
     }
-    auto input = checked_payload(snapshot_bytes, snapshot_magic, 28, SIZE_MAX);
-    const auto embedded_lsn = take64(input), count = take64(input);
-    if (embedded_lsn != lsn) throw Corrupt("FSM checkpoint LSN mismatch");
-    const auto command_length = take32(input);
-    const auto command = take_bytes(input, command_length);
-    if (count > input.size() / 8) throw Corrupt("FSM snapshot key count exceeds payload");
-    if (count && (count - 1) / max_set_batch_entries + 1 > lsn) {
-        throw Corrupt("FSM snapshot contains more keys than applied operations permit");
-    }
-    if (lsn == 0 && (count != 0 || !command.empty())) throw Corrupt("nonempty FSM snapshot at initial LSN");
-    if (lsn != 0 && command.empty()) throw Corrupt("FSM snapshot lost last-command identity");
-    if (!command.empty()) validate_set(command);
-
+    if (bytes < 28) throw Corrupt("short FSM snapshot");
+    // Staged nodes are private until EOF, checksum and retry identity all
+    // validate. No serialized whole-image buffer is retained. Strings and
+    // nodes are allocated and reclaimed on the caller's fixed owner thread.
     Buckets restored;
-    std::optional<std::string_view> previous;
-    for (std::uint64_t i = 0; i < count; ++i) {
-        const auto key_length = take32(input), value_length = take32(input);
-        const auto key = take_bytes(input, key_length), value = take_bytes(input, value_length);
-        if (previous && !(*previous < key)) {
-            throw Corrupt("FSM snapshot keys are not strictly ordered");
+    enum class Field { Header, Command, Sizes, Key, Value, Checksum, Done } field = Field::Header;
+    std::uint64_t expected = 24, received = 0, count = 0, rows = 0;
+    std::uint64_t keys_bytes = 0, values_bytes = 0, dedup_keys = 0, dedup_bytes = 0;
+    std::uint32_t checksum = ~0U, key_length = 0, value_length = 0;
+    std::string piece, retry, key;
+    const std::string* previous = nullptr;
+    const auto advance = [&] {
+        std::string_view value(piece);
+        switch (field) {
+        case Field::Header: {
+            if (!value.starts_with(snapshot_magic)) throw Corrupt("invalid FSM snapshot framing or version");
+            value.remove_prefix(4);
+            if (take64(value) != lsn) throw Corrupt("FSM checkpoint LSN mismatch");
+            count = take64(value); expected = take32(value);
+            if (expected > max_payload || expected > bytes - 28 || count > (bytes - 28 - expected) / 8)
+                throw Corrupt("FSM snapshot key count exceeds payload");
+            if (count && (count - 1) / max_set_batch_entries + 1 > lsn)
+                throw Corrupt("FSM snapshot contains more keys than applied operations permit");
+            if ((!lsn && (count || expected)) || (lsn && !expected)) throw Corrupt("invalid FSM last-command identity");
+            field = Field::Command; break;
         }
-        auto& bucket = restored[bucket_index(key)];
-        bucket.emplace_hint(bucket.end(), std::string(key), std::string(value));
-        previous = key;
-    }
-    if (!input.empty()) throw Corrupt("trailing bytes in FSM snapshot");
-    if (!command.empty()) {
-        const auto decoded = decode_command(command);
+        case Field::Command:
+            if (!piece.empty()) validate_set(piece);
+            retry.swap(piece); field = count ? Field::Sizes : Field::Checksum; expected = count ? 8 : 4; break;
+        case Field::Sizes:
+            key_length = take32(value); value_length = take32(value);
+            if (received > bytes - 4 || static_cast<std::uint64_t>(key_length) + value_length > bytes - 4 - received)
+                throw Corrupt("FSM snapshot row exceeds remaining payload");
+            field = Field::Key; expected = key_length; break;
+        case Field::Key:
+            key.swap(piece); field = Field::Value; expected = value_length; break;
+        case Field::Value: {
+            if (previous && !(*previous < key)) throw Corrupt("FSM snapshot keys are not strictly ordered");
+            auto& bucket = restored[bucket_index(key)];
+            const auto entry = bucket.emplace_hint(bucket.end(), std::move(key), std::move(piece));
+            previous = &entry->first;
+            keys_bytes += entry->first.size(); values_bytes += entry->second.size();
+            if (dedup_key(entry->first)) { ++dedup_keys; dedup_bytes += entry->first.size() + entry->second.size(); }
+            ++rows; field = rows == count ? Field::Checksum : Field::Sizes; expected = rows == count ? 4 : 8; break;
+        }
+        case Field::Checksum:
+            if (take32(value) != ~checksum) throw Corrupt("FSM record checksum mismatch");
+            field = Field::Done; expected = 0; break;
+        case Field::Done: throw Corrupt("trailing bytes in FSM snapshot");
+        }
+        piece.clear();
+    };
+    source([&](std::string_view input) {
+        if (input.size() > bytes - received) throw Corrupt("checkpoint exceeds declared length");
+        for (;;) {
+            if (field == Field::Done) { if (!input.empty()) throw Corrupt("trailing bytes in FSM snapshot"); break; }
+            if (piece.size() == expected) { advance(); continue; }
+            if (input.empty()) break;
+            const auto n = std::min<std::uint64_t>(input.size(), expected - piece.size());
+            const auto part = input.substr(0, n);
+            if (field != Field::Checksum) checksum = crc_extend(checksum, part);
+            piece.append(part); received += n; input.remove_prefix(n);
+        }
+    });
+    if (received != bytes || field != Field::Done) throw Corrupt("incomplete FSM snapshot");
+    if (!retry.empty()) {
+        const auto decoded = decode_command(retry);
         for (const auto& operation : decoded.entries()) {
             const auto& bucket = restored[bucket_index(operation.key)];
             const auto entry = bucket.find(operation.key);
-            if (operation.deleted ? entry != bucket.end() : (entry == bucket.end() || entry->second != operation.value)) {
+            if (operation.deleted ? entry != bucket.end() : (entry == bucket.end() || entry->second != operation.value))
                 throw Corrupt("FSM snapshot disagrees with its last command");
-            }
         }
     }
-    std::string retry(command);
     buckets_.swap(restored);
-    size_ = count;
-    last_command_.swap(retry);
-    last_applied_ = lsn;
+    size_ = count; key_bytes_ = keys_bytes; value_bytes_ = values_bytes; dedup_keys_ = dedup_keys; dedup_bytes_ = dedup_bytes;
+    last_command_.swap(retry); last_applied_ = lsn;
 }
 
 std::uint64_t KvFsm::last_applied() const { check_owner(); return last_applied_; }

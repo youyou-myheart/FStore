@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
         if (argc < 4) throw std::invalid_argument("missing command arguments");
         const std::string_view command(argv[2]);
         const bool payload = command == "append" || command == "checkpoint";
-        const int arguments = command == "transfer-leader" ? 7 : command == "set" ? 6 : (payload || command == "get" || command == "change-member" ? 5 : 4);
+        const int arguments = command == "transfer-leader" ? 7 : command == "set" ? 6 : command == "gc" ? 5 : (payload || command == "get" || command == "change-member" ? 5 : 4);
         if (argc != arguments) throw std::invalid_argument("incorrect argument count");
         brpc::ChannelOptions options;
         options.protocol = brpc::PROTOCOL_BAIDU_STD;
@@ -70,6 +70,15 @@ int main(int argc, char** argv) {
         } else if (command == "status") {
             control::ShardRequest request; request.set_shard_id(shard_id(argv[3]));
             control::StatusResponse response; stub.Status(&call, &request, &response, nullptr); print(call, response);
+        } else if (command == "recovery-status") {
+            control::ShardRequest request; request.set_shard_id(shard_id(argv[3]));
+            control::RecoveryStatusResponse response; stub.RecoveryStatus(&call, &request, &response, nullptr); print(call, response);
+        } else if (command == "gc") {
+            control::GarbageCollectRequest request; request.set_shard_id(shard_id(argv[3]));
+            const auto budget = number(argv[4]);
+            if (!budget || budget > 1024) throw std::invalid_argument("GC budget must be 1..1024");
+            request.set_budget(budget);
+            control::GarbageCollectResponse response; stub.CollectGarbage(&call, &request, &response, nullptr); print(call, response);
         } else if (command == "change-member") {
             std::ifstream file(argv[4]);
             if (!file) throw std::invalid_argument("cannot read membership request JSON");
@@ -113,6 +122,8 @@ int main(int argc, char** argv) {
                      "       fha_cli HOST:PORT set SHARD KEY VALUE\n"
                      "       fha_cli HOST:PORT get SHARD KEY  (local, possibly stale)\n"
                      "       fha_cli HOST:PORT snapshot SHARD\n"
+                     "       fha_cli HOST:PORT recovery-status SHARD\n"
+                     "       fha_cli HOST:PORT gc SHARD BUDGET  (1..1024; preserves 24h trash)\n"
                      "       fha_cli HOST:PORT append|checkpoint SHARD PAYLOAD\n"
                      "       fha_cli HOST:PORT route SEQ_ID\n";
         return 1;

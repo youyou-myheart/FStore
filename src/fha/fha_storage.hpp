@@ -1,4 +1,5 @@
 #pragma once
+#include "common/disk_capacity.hpp"
 
 #include "common/chunk_owner.hpp"
 #include "common/async.hpp"
@@ -15,13 +16,16 @@
 #include <array>
 #include <map>
 #include <atomic>
+#include <span>
 
 namespace chunkstore::fha {
 inline constexpr std::uint64_t max_chunk_bytes = 8ULL * 1024 * 1024;
 
-class Error : public std::runtime_error { public: using std::runtime_error::runtime_error; };
+using Error = ::chunkstore::StorageError;
 class Conflict : public Error { public: using Error::Error; };
-class Unavailable : public Error { public: using Error::Error; };
+using Unavailable = ::chunkstore::StorageUnavailable;
+// A local circuit-breaker rejection is not a failed fresh quorum observation.
+class CoolingDown : public Unavailable { public: using Unavailable::Unavailable; };
 class Corrupt : public Error { public: using Error::Error; };
 // Forces the whole FHA operation to restart; never mix two PG epochs in a quorum.
 class RouteChanged : public Error { public: using Error::Error; };
@@ -105,6 +109,10 @@ public:
     virtual async::Task<void> create_paxos_async(std::string id, std::uint64_t capacity) { create_paxos(id, capacity); co_return; }
     virtual async::Task<View> read_async(std::string id) { co_return read(id); }
     virtual async::Task<Head> head_async(std::string id) { co_return head(id); }
+    // One explicit recovery probe may bypass transport cooldown. It is not a
+    // normal read retry and never supplies a vote without a successful RPC.
+    virtual async::Task<Head> probe_head_async(std::string id) { co_return co_await head_async(std::move(id)); }
+    virtual async::Task<View> probe_read_async(std::string id) { co_return co_await read_async(std::move(id)); }
     virtual async::Task<RangeView> read_range_async(std::string id, std::uint64_t offset, std::uint64_t length) { co_return read_range(id, offset, length); }
     virtual async::Task<void> write_async(std::string id, std::uint64_t offset, std::string data, bool seal = false) { write(id, offset, data, seal); co_return; }
     virtual async::Task<void> retire_journal_async(std::string id) { retire_journal(id); co_return; }
@@ -126,6 +134,10 @@ public:
     static std::size_t metadata_bucket(std::string_view id) noexcept;
     // pg_layout is used by FServer; flat mode remains for local replicas/tools.
     explicit FileReplica(const std::filesystem::path& directory, bool pg_layout = false);
+    // Startup only; use one shared guard for stores on the same filesystem.
+    void configure_capacity(std::shared_ptr<DiskCapacity> capacity);
+    DiskCapacity::Status capacity_status() const;
+    DiskCapacity::Reservation reserve_disk(std::uint64_t bytes);
     ~FileReplica() override;
     FileReplica(const FileReplica&) = delete;
     FileReplica& operator=(const FileReplica&) = delete;
@@ -141,6 +153,10 @@ public:
     Head head(const std::string& id) override;
     RangeView read_range(const std::string&, std::uint64_t offset, std::uint64_t length) override;
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal = false) override;
+    struct Append { std::uint64_t offset; std::string_view data; };
+    // Owner-only, consecutive journal requests. One sync, individual physical
+    // records for exact retries; publish no new logical length before sync.
+    void append_batch(const std::string& id, std::span<const Append> requests);
     // Only framed FHA journals are indexed. FHP1 Paxos roots and unknown
     // formats are deliberately excluded, including from repair installation.
     std::vector<std::pair<std::string, Head>> journals(std::uint32_t pg, const std::string& after, unsigned limit);

@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <limits>
 #include <sys/stat.h>
+#include <sys/uio.h>
+#include <vector>
 #include <unistd.h>
 
 namespace fha = chunkstore::fha;
@@ -19,6 +21,7 @@ namespace {
 enum class SyncFailure { None, File, Directory };
 struct Calls {
     unsigned reads = 0, writes = 0, syncs = 0, file_syncs = 0, directory_syncs = 0;
+    unsigned vector_writes = 0, data_syncs = 0, full_syncs = 0;
     unsigned write_interrupts = 0, sync_interrupts = 0;
     std::size_t short_write_limit = std::numeric_limits<std::size_t>::max();
     std::size_t fail_after_bytes = std::numeric_limits<std::size_t>::max();
@@ -61,8 +64,36 @@ void hot_append_and_stat_do_not_read_history() {
         replica.write("log", i * record.size(), record);
         check(replica.head("log").length == (i + 1) * record.size(), "cached tail was not published");
     }
-    check(injection.calls.reads == 0 && injection.calls.file_syncs == 1024,
+    check(injection.calls.reads == 0 && injection.calls.file_syncs == 1024 &&
+          injection.calls.data_syncs == 1024 && injection.calls.full_syncs == 0 &&
+          injection.calls.writes == 1024 && injection.calls.vector_writes == 1024,
           "hot append/Stat read historical payloads or skipped durability");
+}
+void data_sync_and_namespace_barriers_are_separate() {
+    Directory root; fha::FileReplica replica(root.path);
+    {
+        Inject calls; replica.create_journal("log", 128); replica.create_paxos("root", 128);
+        check(calls.calls.full_syncs >= 6 && !calls.calls.data_syncs && calls.calls.directory_syncs,
+              "creation or xattr barriers were weakened to data sync");
+    }
+    const auto verify = [&](const auto& operation) {
+        Inject calls; operation();
+        check(calls.calls.data_syncs == 1 && !calls.calls.full_syncs &&
+              calls.calls.writes == 1 && calls.calls.vector_writes == 1,
+              "record did not use exactly one vectored write and a durable data sync");
+    };
+    verify([&] { replica.write("log", 0, "FJM1"); });
+    const std::array<fha::FileReplica::Append, 2> group{{{4, "aa"}, {6, "bb"}}};
+    verify([&] { replica.append_batch("log", group); });
+    verify([&] { replica.write("log", 8, {}, true); });
+    verify([&] { replica.write("root", 0, "FHP1"); });
+    check(replica.read("log").data == "FJM1aabb" && replica.head("log").sealed,
+          "data sync changed contents or empty seal semantics");
+    {
+        Inject calls; replica.retire_journal("log");
+        check(calls.calls.full_syncs && !calls.calls.data_syncs && calls.calls.directory_syncs,
+              "retirement or namespace barriers were weakened to data sync");
+    }
 }
 void range_read_coalesces_frame_io() {
     Directory root; fha::FileReplica replica(root.path); replica.create("log", 8192);
@@ -136,8 +167,8 @@ void append_sync_error_latches_and_recovers_uncertain_record() {
         {
             Inject injection; injection.calls.sync_failure = SyncFailure::File;
             unit::expect<fha::Unavailable>([&] { replica.write("log", 4, "uncertain"); });
-            check(injection.calls.file_syncs == 1 && injection.calls.writes == 3,
-                  "fsync error was not injected after a complete appended frame");
+            check(injection.calls.data_syncs == 1 && injection.calls.writes == 1,
+                  "data-sync error was not injected after a complete appended frame");
         }
         check_latched(replica);
     }
@@ -148,6 +179,26 @@ void append_sync_error_latches_and_recovers_uncertain_record() {
     restarted.write("log", 4, "uncertain");
     restarted.write("log", 13, "!");
     check(restarted.read("log").data == "safeuncertain!", "uncertain exact retry duplicated or replaced the frame");
+}
+
+void group_partial_write_keeps_complete_frames_only() {
+    Directory root;
+    {
+        fha::FileReplica replica(root.path); replica.create_journal("log", 128); replica.write("log", 0, "safe");
+        const std::array<fha::FileReplica::Append, 2> group{{{4, "aaaa"}, {8, "bbbb"}}};
+        {
+            Inject injection;
+            injection.calls.fail_after_bytes = 44 + 35; // Complete first frame, partial second.
+            injection.calls.write_error = ENOSPC;
+            unit::expect<fha::Unavailable>([&] { replica.append_batch("log", group); });
+            check(injection.calls.written == 79 && !injection.calls.syncs, "group did not exercise partial vector write");
+        }
+        check_latched(replica);
+    }
+    fha::FileReplica restarted(root.path);
+    check(restarted.read("log").data == "safeaaaa", "group restart exposed partial frame or lost complete prefix");
+    restarted.write("log", 4, "aaaa"); restarted.write("log", 8, "bbbb");
+    check(restarted.read("log").data == "safeaaaabbbb", "group exact retry did not retain original boundaries");
 }
 
 void paxos_creation_guards_recover_each_failed_durability_barrier() {
@@ -236,7 +287,9 @@ void seal_sync_error_never_acknowledges_and_still_fences_after_recovery() {
 } // namespace
 
 extern "C" ssize_t __real_pwrite(int, const void*, std::size_t, off_t);
+extern "C" ssize_t __real_pwritev(int, const iovec*, int, off_t);
 extern "C" int __real_fsync(int);
+extern "C" int __real_fdatasync(int);
 
 extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
 extern "C" ssize_t __wrap_pread(int fd, void* buffer, std::size_t count, off_t offset) {
@@ -257,9 +310,30 @@ extern "C" ssize_t __wrap_pwrite(int fd, const void* buffer, std::size_t count, 
     return result;
 }
 
-extern "C" int __wrap_fsync(int fd) {
-    if (!armed) return __real_fsync(fd);
+extern "C" ssize_t __wrap_pwritev(int fd, const iovec* vectors, int count, off_t offset) {
+    if (!armed) return __real_pwritev(fd, vectors, count, offset);
+    ++armed->writes; ++armed->vector_writes;
+    if (armed->write_interrupts) { --armed->write_interrupts; errno = EINTR; return -1; }
+    if (armed->written >= armed->fail_after_bytes) {
+        if (armed->write_error) { errno = armed->write_error; return -1; }
+        return 0;
+    }
+    auto remaining = std::min(armed->short_write_limit, armed->fail_after_bytes - armed->written);
+    std::vector<iovec> limited;
+    for (int i = 0; i < count && remaining; ++i) {
+        auto part = vectors[i]; part.iov_len = std::min(part.iov_len, remaining);
+        limited.push_back(part); remaining -= part.iov_len;
+    }
+    const auto result = __real_pwritev(fd, limited.data(), static_cast<int>(limited.size()), offset);
+    if (result > 0) armed->written += static_cast<std::size_t>(result);
+    return result;
+}
+
+static int intercepted_sync(int fd, bool data_only) {
+    const auto real = data_only ? __real_fdatasync : __real_fsync;
+    if (!armed) return real(fd);
     ++armed->syncs;
+    if (data_only) ++armed->data_syncs; else ++armed->full_syncs;
     if (armed->fail_sync_number == armed->syncs) { errno = EIO; return -1; }
     struct stat status{};
     if (::fstat(fd, &status) != 0) return -1;
@@ -271,16 +345,20 @@ extern "C" int __wrap_fsync(int fd) {
         (!directory && armed->sync_failure == SyncFailure::File)) {
         errno = EIO; return -1;
     }
-    return __real_fsync(fd);
+    return real(fd);
 }
+extern "C" int __wrap_fsync(int fd) { return intercepted_sync(fd, false); }
+extern "C" int __wrap_fdatasync(int fd) { return intercepted_sync(fd, true); }
 
 int main() {
     return unit::run({{"hot append and Stat avoid historical reads", hot_append_and_stat_do_not_read_history},
+        {"data sync and namespace durability barriers", data_sync_and_namespace_barriers_are_separate},
         {"range read coalesces frame IO", range_read_coalesces_frame_io},
         {"paxos_creation_guards_recover_each_failed_durability_barrier", paxos_creation_guards_recover_each_failed_durability_barrier},
         {"interrupted_and_short_syscalls_complete_record", interrupted_and_short_syscalls_complete_record},
         {"partial_write_error_or_zero_progress_never_acknowledges", partial_write_error_or_zero_progress_never_acknowledges},
         {"append_sync_error_latches_and_recovers_uncertain_record", append_sync_error_latches_and_recovers_uncertain_record},
+        {"group partial write recovery", group_partial_write_keeps_complete_frames_only},
         {"create_sync_errors_never_acknowledge_publication", create_sync_errors_never_acknowledge_publication},
         {"seal_sync_error_never_acknowledges_and_still_fences_after_recovery", seal_sync_error_never_acknowledges_and_still_fences_after_recovery},
     });

@@ -67,6 +67,7 @@ int main(int argc, char** argv) {
         std::cerr << "usage: chunk_server DATA_DIR [ADDRESS:PORT [MAX_CONCURRENCY [RATE_MIB_S]]]"
                      " [--worker-poll=sleep|<N>us|busy] [--poll-workers=N]"
                      " [--append-sync=always|none]"
+                     " [--disk-min-free-mib=N] [--disk-min-free-percent=N] [--disk-resume-mib=N]"
                      " [--rpc-workers=N]"
                      " [--meta-io-workers=N] [--meta-read-workers=N] [--meta-io-poll-us=N] [--meta-io-requests=N] [--meta-io-mib=N]"
                      " [--server-id=ID [--advertise=HOST:PORT]]\n";
@@ -98,6 +99,7 @@ int main(int argc, char** argv) {
         std::optional<std::string> advertised_endpoint;
         std::optional<chunkstore::AppendSync> append_sync;
         chunkstore::fha::MetaIoOptions meta_io;
+        chunkstore::DiskCapacity::Options disk_options;
         unsigned rpc_workers = 8;
         unsigned meta_flags = 0;
         std::vector<char*> polling_arguments;
@@ -127,6 +129,11 @@ int main(int argc, char** argv) {
                 if (value == "always") append_sync = chunkstore::AppendSync::Always;
                 else if (value == "none") append_sync = chunkstore::AppendSync::None;
                 else throw std::invalid_argument("--append-sync expects always or none");
+            } else if (meta_option("--disk-min-free-mib=", 64, UINT64_MAX >> 20, meta_mib, true)) {
+                disk_options.min_free_bytes = meta_mib << 20;
+            } else if (meta_option("--disk-min-free-percent=", 128, 99, disk_options.min_free_percent, true)) {
+            } else if (meta_option("--disk-resume-mib=", 256, UINT64_MAX >> 20, meta_mib, true)) {
+                disk_options.resume_bytes = meta_mib << 20;
             } else if (meta_option("--meta-io-workers=", 1, 64, meta_io.workers)) {
             } else if (meta_option("--rpc-workers=", 32, 256, rpc_workers)) {
                 if (rpc_workers < 4) throw std::invalid_argument("--rpc-workers requires 4..256");
@@ -154,11 +161,18 @@ int main(int argc, char** argv) {
         const auto polling = parse_polling(polling_arguments, workers);
         const auto sync = append_sync.value_or(chunkstore::AppendSync::Always);
         chunkstore::ChunkStore store(argv[1], rate, sync);
+        std::shared_ptr<chunkstore::DiskCapacity> disk_capacity;
+        // Standalone nodes without heartbeat or a configured guard have no
+        // consumer for capacity sampling. Registered nodes collect by default.
+        if (server_id || disk_options.min_free_bytes || disk_options.min_free_percent)
+            disk_capacity = std::make_shared<chunkstore::DiskCapacity>(argv[1], disk_options);
+        store.configure_capacity(disk_capacity);
         std::cerr << "append-sync=" << (sync == chunkstore::AppendSync::Always ? "always" : "none (page-cache acknowledgement)") << '\n';
         // Meta-space writes always persist their CAS records before replying,
         // independently of ordinary Chunk append-sync and PG recovery.
         chunkstore::fha::MetaService meta_service(std::filesystem::path(argv[1]) / ".meta_space",
             [&](std::uint64_t bytes, std::stop_token stop) { return store.traffic().acquire(chunkstore::TrafficLane::Trash, bytes, stop); }, meta_io);
+        meta_service.store().configure_capacity(disk_capacity);
         std::cerr << "meta-io-workers=" << meta_io.workers << " read-workers=" << meta_io.read_workers
                   << " idle-poll-us=" << meta_io.idle_poll_us << " max-requests/worker=" << meta_io.max_requests
                   << " max-bytes/worker=" << meta_io.max_bytes << '\n';

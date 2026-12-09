@@ -146,6 +146,46 @@ void async_route_epoch_is_pinned() {
     unit::check(peer.service.head_epoch == 19 && peer.service.read_epoch == 19,
                 "archive validation and read mixed route epochs across suspension");
 }
+void explicit_probe_bypasses_cooldown_and_pins_epoch() {
+    DelayedRoutePeer peer;
+    { std::lock_guard lock(peer.service.mutex); peer.service.hold_head = true; }
+    const std::string id = "probe-journal";
+    std::array<std::string, 5> members{peer.endpoint, "127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4"};
+    RoutedStorage storage(members, 300);
+    StorageRoute route{metaspace::pg(id), 19, false, members, {}}; storage.update({route});
+    const auto& ordered = storage.route(id).endpoints;
+    auto position = storage.journal(std::find(ordered.begin(), ordered.end(), peer.endpoint) - ordered.begin());
+    auto timed_out = position->head_async(id); peer.wait();
+    unit::expect<Unavailable>([&] { timed_out.get(); }); peer.service.release();
+    unit::expect<Unavailable>([&] { position->head_async(id).get(); });
+    auto probe = position->probe_head_async(id); peer.wait();
+    route.epoch = 20; storage.update({route}); peer.service.release();
+    unit::check(probe.get().length == 1 && peer.service.head_epoch == 19,
+                "fresh probe failed or mixed route epoch across suspension");
+    { std::lock_guard lock(peer.service.mutex); peer.service.hold_head = false; }
+    unit::check(position->probe_head_async(id).get().length == 1 && peer.service.head_epoch == 20,
+                "next probe did not use current route");
+}
+void archived_root_probe_bypasses_validation_cooldown() {
+    DelayedRoutePeer peer;
+    { std::lock_guard lock(peer.service.mutex); peer.service.hold_head = true; }
+    const std::string id = "archived-probe-root";
+    std::array<std::string, 5> seeds{"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4", "127.0.0.1:5"};
+    auto members = seeds; members[4] = peer.endpoint;
+    RoutedStorage storage(seeds, 300);
+    StorageRoute route{metaspace::pg(id), 19, false, members, {}}; storage.update({route});
+    auto voter = storage.voter(seeds[4]); voter->bind_root(id, seeds);
+    auto timed_out = voter->read_async(id); peer.wait();
+    unit::expect<Unavailable>([&] { timed_out.get(); }); peer.service.release();
+    unit::expect<CoolingDown>([&] { voter->read_async(id).get(); });
+    auto probe = voter->probe_read_async(id); peer.wait();
+    route.epoch = 20; storage.update({route}); peer.service.release();
+    unit::check(probe.get().data == "x" && peer.service.head_epoch == 19 && peer.service.read_epoch == 19,
+                "archive probe skipped validation or mixed route epochs");
+    { std::lock_guard lock(peer.service.mutex); peer.service.hold_head = false; }
+    unit::check(voter->probe_head_async(id).get().length == 1 && peer.service.head_epoch == 20,
+                "archive head probe did not follow the next route");
+}
 void async_discovery_cannot_replace_newer_config() {
     std::vector<std::unique_ptr<DelayedRoutePeer>> peers;
     for (unsigned i = 0; i < 5; ++i) peers.push_back(std::make_unique<DelayedRoutePeer>());
@@ -205,26 +245,37 @@ void moved_root_restart() {
         f.fence_pg(pg, 0, 11, 0);
     }
     StorageRoute moved{pg, 11, false, fresh, {{seeds[4], fresh[4]}}}; storage.update({moved});
-    // Only C,D,F remain: the old physical membership has TWO copies, while
-    // its current PG has THREE immutable archives. A and B are really stopped.
-    nodes[0]->stop(); nodes[1]->stop(); nodes[4]->stop();
-    // Journals need their independent PGs repaired as well. Move their closed
-    // logical streams to F and route those PGs without changing Paxos voters.
+    // Repair the independent journal PGs BEFORE stopping three old positions.
+    // Quorum acknowledgement does not imply that a fixed position C has the
+    // longest stream. Seal and compare the available prefixes, then repair
+    // C,D,F; otherwise this fixture itself can discard acknowledged history.
     leader.reset();
-    RoutedStorage restarted(seeds, 100); // Deliberately keep obsolete bootstrap routes.
     std::vector<StorageRoute> routes;
     for (unsigned j = metaspace::pg_begin; j < global_pg_count; ++j) {
-        // C contains this test's complete journal streams; copy only journals.
-        for (const auto& [id, h] : nodes[2]->service.store().journals(j, "", 1000)) {
-            nodes[2]->service.store().seal_journal(id);
-            auto value = nodes[2]->service.store().journal_snapshot(id);
-            for (unsigned n : {3u, 5u}) {
-                try { nodes[n]->service.store().seal_journal(id); } catch (const NotFound&) {}
-                nodes[n]->service.store().install_journal(id, value.capacity, value.data);
+        std::map<std::string, View> streams;
+        for (const auto& node : nodes) {
+            for (const auto& [id, h] : node->service.store().journals(j, "", 1000)) {
+                node->service.store().seal_journal(id);
+                auto value = node->service.store().journal_snapshot(id);
+                auto [it, inserted] = streams.try_emplace(id, value);
+                if (!inserted) {
+                    auto& longest = it->second;
+                    unit::check(value.capacity == longest.capacity, "journal capacities diverged");
+                    if (value.data.size() > longest.data.size()) {
+                        unit::check(value.data.starts_with(longest.data), "journal histories diverged");
+                        longest = std::move(value);
+                    } else unit::check(longest.data.starts_with(value.data), "journal histories diverged");
+                }
             }
         }
+        for (const auto& [id, value] : streams)
+            for (unsigned n : {2u, 3u, 5u}) nodes[n]->service.store().install_journal(id, value.capacity, value.data);
         if (j != pg && j != next_pg) routes.push_back({j, 0, false, fresh, {}});
     }
+    // Only C,D,F remain: old physical membership has TWO copies, while its
+    // current PG has THREE immutable archives and repaired journal streams.
+    nodes[0]->stop(); nodes[1]->stop(); nodes[4]->stop();
+    RoutedStorage restarted(seeds, 100); // Deliberately keep obsolete bootstrap routes.
     restarted.update(routes);
     auto follower = assemble(restarted, "restarted");
     unsigned refreshes = 0;
@@ -235,4 +286,4 @@ void moved_root_restart() {
     unit::expect<Conflict>([&] { restarted.voter(seeds[4])->write("seed-root", archived.data.size(), "bad"); });
 }
 }
-int main() { return unit::run({{"persistent metadata PG fencing", fence_restart}, {"epoch pin and route-discovery quorum", epoch_and_discovery_quorum}, {"async route pins epoch across validation", async_route_epoch_is_pinned}, {"late async discovery preserves newer config", async_discovery_cannot_replace_newer_config}, {"moved old Root discovers new Root after restart", moved_root_restart}}); }
+int main() { return unit::run({{"persistent metadata PG fencing", fence_restart}, {"epoch pin and route-discovery quorum", epoch_and_discovery_quorum}, {"async route pins epoch across validation", async_route_epoch_is_pinned}, {"explicit recovery probe and epoch", explicit_probe_bypasses_cooldown_and_pins_epoch}, {"archived root recovery probe and epoch", archived_root_probe_bypasses_validation_cooldown}, {"late async discovery preserves newer config", async_discovery_cannot_replace_newer_config}, {"moved old Root discovers new Root after restart", moved_root_restart}}); }

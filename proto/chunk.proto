@@ -21,6 +21,7 @@ enum Code {
   RESTORE_CONFLICT = 14;
   LENGTH_MISMATCH = 15;
   SEALED = 16;
+  RESOURCE_EXHAUSTED = 17;
 }
 
 enum CloseReason { NOT_CLOSED = 0; USER_FREEZE = 1; PG_REPAIR = 2; }

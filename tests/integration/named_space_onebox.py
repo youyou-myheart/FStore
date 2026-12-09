@@ -25,7 +25,7 @@ def verify(root):
         metas.append(Process([BUILD / 'fmeta', f'--data-dir={root / f"meta-{i}"}', f'--listen={addresses[7+i]}',
                               f'--node-id=m{i}', '--cluster-id=named-test', '--config-timeout-ms=10000'],
                              addresses[7+i], root / f'meta-{i}.log'))
-    lines += ['metadata { routing_version: 2 capacity: 1048576',
+    lines += ['metadata { routing_version: 2 capacity: 1048576 fsm_byte_limit: 33554432 proposal_byte_limit: 2097152',
               *(f'voter_endpoints: "{a}"' for a in addresses[:5]), '}']
     topology.write_text('\n'.join(lines))
     for i in range(2):
@@ -92,6 +92,20 @@ def verify(root):
             if len(leaders) != 1: return False
         return v
 
+    initial_roles = {'identity': None, 'since': 0.0}
+
+    def stable_initial_shards():
+        v = serving(4)
+        if not v:
+            initial_roles['identity'] = None
+            return False
+        identity = tuple(sorted((m['node_id'], r['shard_id'], r['slot'], r['manifest_id'], r['leader'])
+                                for m in v['fmetas'] for r in m['shards']))
+        if initial_roles['identity'] != identity:
+            initial_roles.update(identity=identity, since=time.monotonic())
+            return False
+        return v if time.monotonic() - initial_roles['since'] >= 1.0 else False
+
     def sdk_reply(expected):
         readable, _, _ = select.select([sdk.stdout], [], [], 30)
         assert readable, ('SDK reply timeout', expected)
@@ -125,15 +139,31 @@ def verify(root):
         # converging. All subsequent observations must follow the new leader.
         call('fha_cli', addresses[6], 'campaign', 0)
         ready = eventually(lambda: serving(4), 'automatic root provisioning, assignment and election')
+        for shard in ready['topology']['metadata']['shards']:
+            for host in shard['fmeta_ids']:
+                status = call('fha_cli', addresses[7 + int(host[1:])], 'status', shard['id'])['shard']
+                assert int(status['fsm_byte_limit']) == 33554432 and int(status['proposal_byte_limit']) == 2097152, status
+                progress = call('fha_cli', addresses[7 + int(host[1:])], 'recovery-status', shard['id'])
+                assert progress['shard_id'] == shard['id'], progress
+                if status['leader']:
+                    collected = call('fha_cli', addresses[7 + int(host[1:])], 'gc', shard['id'], 1)
+                    assert collected['shard']['shard_id'] == shard['id'], collected
+
         with (root / 'sdk.err').open('w') as error:
             sdk = subprocess.Popen([BUILD / 'named_space_sdk_test', addresses[5+active]], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=error, text=True, bufsize=1)
         sdk_reply('READY')
+        # SDK initialization performs writes. Capture the comparison baseline
+        # afterwards, once startup campaigns have converged; a single earlier
+        # health snapshot does not prove that an election has settled.
+        ready = eventually(stable_initial_shards, 'stable initial shards after SDK writes')
+        (root / 'before-second-pool.json').write_text(json.dumps(ready, indent=2))
         old_identity = {s['id']: (s['root_chunk_id'], s['fmeta_ids']) for s in ready['topology']['metadata']['shards']}
         old_slots = {r['shard_id']: r['slot'] for m in ready['fmetas'] for r in m['shards'] if r['leader']}
         master('pool-create', 'other', 'data', '--shards=2')
         assert master('space', 'data')['spaces'][0] == data
         added = eventually(lambda: serving(6), 'second Space startup')
+        (root / 'after-second-pool.json').write_text(json.dumps(added, indent=2))
         for s in added['topology']['metadata']['shards']:
             if s['id'] in old_identity: assert (s['root_chunk_id'], s['fmeta_ids']) == old_identity[s['id']]
         for m in added['fmetas']:

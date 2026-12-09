@@ -11,6 +11,7 @@ enum Code {
   STORAGE_ERROR = 4;
   NOT_LEADER = 5; // Rejected before a business mutation.
   WRONG_SHARD = 6; // Route/configuration mismatch; no mutation applied.
+  RESOURCE_EXHAUSTED = 7;
 }
 
 message Status {
@@ -105,6 +106,8 @@ message MetadataLayout {
   repeated MetadataShard shards = 4;
   uint32 routing_version = 5; // 0: legacy global buckets; 2: Pool/name hashing (legacy named Spaces remain readable).
   optional uint32 checkpoint_interval_ms = 6; // Default 60000; zero disables automatic checkpoint.
+  optional uint64 fsm_byte_limit = 8; // Per hosted shard; default 0 (unlimited).
+  optional uint64 proposal_byte_limit = 9; // Default 64 MiB; positive when specified.
   optional uint64 dedup_retention_ms = 7; // Default 86400000 (24 hours); zero = permanent.
 }
 message SetMetaRequest { FMeta meta = 1; optional uint64 expected_revision = 2; }
@@ -131,6 +134,29 @@ message DiskReport {
   uint64 observed_unix_ms = 9;
 }
 
+// Actual FServer data filesystem. Unlike configured Disk paths, this controls
+// write admission. File inventory is a bounded, non-atomic background scan;
+// trash/meta categories overlap and must not be summed with file_bytes.
+message StorageCapacity {
+  uint64 total_bytes = 1;
+  uint64 available_bytes = 2;
+  uint64 pending_bytes = 3;
+  uint64 spent_bytes = 4;
+  uint64 floor_bytes = 5;
+  uint64 rejections = 6;
+  uint64 observed_unix_ms = 7;
+  bool enabled = 8;
+  bool healthy = 9;
+  bool write_allowed = 10;
+  uint64 files = 11;
+  uint64 file_bytes = 12;
+  uint64 allocated_bytes = 13;
+  uint64 trash_bytes = 14;
+  uint64 meta_bytes = 15;
+  uint64 repair_bytes = 16;
+  uint64 scan_unix_ms = 17;
+  uint64 scan_errors = 18;
+}
 message ServerStatus {
   string server_id = 1;
   bool online = 2;
@@ -141,6 +167,7 @@ message ServerStatus {
   uint64 failure_since_unix_ms = 7;
   bool pg_recovery_capable = 8;
   uint64 chunk_count = 9;
+  StorageCapacity storage_capacity = 10;
 }
 
 message MetaObservation {
@@ -248,6 +275,7 @@ message HeartbeatReport {
   string endpoint = 4;
   bool pg_recovery_capable = 5;
   uint64 chunk_count = 6;
+  StorageCapacity storage_capacity = 7;
 }
 
 message RetiredPG { uint32 pg_id = 1; uint64 epoch = 2; }

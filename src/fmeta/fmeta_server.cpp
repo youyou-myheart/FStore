@@ -86,6 +86,8 @@ public:
     FHA_RPC(StepDown, ShardRequest, StatusResponse)
     FHA_RPC(TransferLeader, TransferLeaderRequest, StatusResponse)
     FHA_RPC(Status, ShardRequest, StatusResponse)
+    FHA_RPC(RecoveryStatus, ShardRequest, RecoveryStatusResponse)
+    FHA_RPC(CollectGarbage, GarbageCollectRequest, GarbageCollectResponse)
     FHA_RPC(Snapshot, ShardRequest, DataResponse)
     FHA_RPC(Checkpoint, DataRequest, DataResponse)
     FHA_RPC(RouteBlob, RouteBlobRequest, RouteBlobResponse)

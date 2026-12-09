@@ -64,8 +64,10 @@ struct ProgressPosition {
     std::uint64_t log_sequence = 0;
     std::uint64_t length = 0;
     std::uint64_t config_epoch = 0;
+    std::uint64_t activation_bytes = 0;
     auto operator<=>(const ProgressPosition& other) const {
-        return std::tie(config_epoch, slot, log_sequence, length) <=> std::tie(other.config_epoch, other.slot, other.log_sequence, other.length);
+        return std::tie(config_epoch, slot, log_sequence, length, activation_bytes) <=>
+               std::tie(other.config_epoch, other.slot, other.log_sequence, other.length, other.activation_bytes);
     }
     bool operator==(const ProgressPosition&) const = default;
 };

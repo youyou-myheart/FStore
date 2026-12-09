@@ -13,10 +13,13 @@ struct MetaIoOptions {
     // Compatibility setting: additional fixed owners, shared by reads/writes.
     // There is no independent read pool. Prefer setting workers directly.
     unsigned read_workers = 0;
+    // At most one reader owner spins, and competing read owners disable it.
     unsigned idle_poll_us = 50;
 };
 struct MetaIoStats {
     std::uint64_t pending_requests = 0, pending_bytes = 0, rejected_requests = 0;
+    std::uint64_t group_commits = 0, grouped_requests = 0;
+    std::uint64_t ordered_waiting = 0;
 };
 class MetaService final : public ::fstore::fha::v1::MetaChunkService {
 public:
@@ -68,6 +71,8 @@ public:
     async::Task<RangeView> read_range_async(std::string id, std::uint64_t offset, std::uint64_t length) override;
     async::Task<void> create_journal_async(std::string id, std::uint64_t capacity) override;
     async::Task<Head> head_async(std::string id) override;
+    async::Task<Head> probe_head_async(std::string id) override;
+    async::Task<View> probe_read_async(std::string id) override;
     async::Task<void> write_async(std::string id, std::uint64_t offset, std::string data, bool seal = false) override;
     async::Task<void> retire_journal_async(std::string id) override;
 private:

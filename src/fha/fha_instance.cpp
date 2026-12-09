@@ -52,7 +52,7 @@ struct Instance::Impl {
     };
     struct Proposal {
         std::string command;
-        std::uint64_t lsn = 0;
+        std::uint64_t lsn = 0, reservation = 0;
         std::exception_ptr error;
         async::Event done;
     };
@@ -60,6 +60,8 @@ struct Instance::Impl {
     std::array<std::optional<async::Task<void>>, 16> batches;
     unsigned proposal_count = 0, active_batches = 0;
     std::size_t proposal_bytes = 0;
+    CapacityLimits limits;
+    std::uint64_t reserved_fsm_bytes = 0, capacity_rejections = 0, recovery_checkpoint_bytes = 0;
     std::uint64_t assigned_lsn = 0;
     bool pump_posted = false;
     struct Pump : async::Loop::Node {
@@ -72,6 +74,7 @@ struct Instance::Impl {
         if (!pump_posted) { pump_posted = true; async::Loop::current().post(pump_node); }
     }
     void complete(Proposal& request, std::exception_ptr error = {}) {
+        reserved_fsm_bytes -= request.reservation;
         request.error = error; --proposal_count; proposal_bytes -= request.command.size(); request.done.notify();
     }
     async::Task<void> run_batch(std::vector<Proposal*> requests) {
@@ -211,7 +214,30 @@ struct Instance::Impl {
     void require_primary() const {
         if (!leader || !journal) throw Conflict("FHA instance has no active primary");
     }
-    void apply_recovery(const Recovery& recovery, bool rebuild) {
+    RecoveryProgress recovery_progress;
+    std::function<void(const RecoveryProgress&)> recovery_observer;
+    void report(RecoveryPhase phase) noexcept {
+        const bool changed = recovery_progress.phase != phase;
+        recovery_progress.phase = phase;
+        try {
+            if (!recovery_observer) return;
+            const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(clock.now()).count());
+            // Publish phase boundaries immediately; coalesce same-phase updates
+            // so replay never takes a cross-thread diagnostics lock per entry.
+            if (!changed && now >= recovery_progress.updated_ms && now - recovery_progress.updated_ms < 50) return;
+            recovery_progress.updated_ms = now;
+            recovery_observer(recovery_progress);
+        } catch (...) { /* Diagnostics never alter a consensus result. */ }
+    }
+    void begin_recovery(RecoveryPhase phase) {
+        const auto attempt = recovery_progress.attempts + 1;
+        recovery_progress = {}; recovery_progress.attempts = attempt;
+        if (recovery_observer)
+            recovery_progress.started_ms = std::chrono::duration_cast<std::chrono::milliseconds>(clock.now()).count();
+        report(phase);
+    }
+    void apply_recovery(const Recovery& recovery, bool rebuild, const std::function<void()>& maintenance = {}) {
+        recovery_checkpoint_bytes = recovery.checkpoint_bytes();
         if (!fsm) return;
         const auto applied = fsm->last_applied();
         // A read quorum may temporarily expose a shorter confirmed prefix.
@@ -220,23 +246,45 @@ struct Instance::Impl {
             if (rebuild) throw Corrupt("FHA takeover would roll back applied state");
             return;
         }
+        const bool reporting = rebuild || fsm_failed || !fsm_ready || recovery.has_checkpoint || !recovery.entries.empty();
+        if (reporting) {
+            if (!rebuild) begin_recovery(RecoveryPhase::RestoringCheckpoint);
+            recovery_progress.checkpoint_bytes = recovery.checkpoint_bytes(); recovery_progress.checkpoint_processed = 0;
+            recovery_progress.target_lsn = recovery.last_lsn; recovery_progress.applied_lsn = applied;
+        }
+        const auto restore = [&] {
+            if (reporting) report(RecoveryPhase::RestoringCheckpoint);
+            fsm->restore_from(recovery.checkpoint_lsn, recovery.checkpoint_bytes(), [&](const SnapshotSink& sink) {
+                recovery.stream_checkpoint([&](std::string_view part) {
+                    sink(part); recovery_progress.checkpoint_processed += part.size();
+                    if (reporting) report(RecoveryPhase::RestoringCheckpoint);
+                    if (maintenance) maintenance();
+                });
+            });
+            recovery_progress.applied_lsn = fsm->last_applied();
+        };
         try {
             stage_controls(recovery);
             if (rebuild || fsm_failed) {
                 fsm->restore(0, {});
-                if (recovery.has_checkpoint) fsm->restore(recovery.checkpoint_lsn, recovery.checkpoint_data);
+                if (recovery.has_checkpoint) restore();
             } else if (recovery.has_checkpoint && recovery.checkpoint_lsn > applied) {
-                fsm->restore(recovery.checkpoint_lsn, recovery.checkpoint_data);
+                restore();
             }
             const auto coverage = recovery.has_checkpoint ? recovery.checkpoint_lsn : 0;
             execute_controls(coverage);
+            if (reporting) report(RecoveryPhase::ReplayingLog);
             for (const auto& entry : recovery.entries) {
-                if (entry.lsn > fsm->last_applied()) fsm->apply(entry.lsn, entry.data);
+                if (entry.lsn > fsm->last_applied()) { fsm->apply(entry.lsn, entry.data); ++recovery_progress.replayed_entries; }
+                recovery_progress.applied_lsn = fsm->last_applied();
+                if (reporting) report(RecoveryPhase::ReplayingLog);
+                if (maintenance) maintenance();
                 execute_controls(coverage);
             }
             if (fsm->last_applied() != recovery.last_lsn) throw Corrupt("FHA replay did not reach committed LSN");
             fsm_ready = true; fsm_failed = false;
-        } catch (...) { fsm_failed = true; demote(); throw; }
+            if (reporting && !rebuild) report(RecoveryPhase::Complete);
+        } catch (...) { fsm_failed = true; demote(); if (reporting) report(RecoveryPhase::Failed); throw; }
     }
 };
 
@@ -245,6 +293,19 @@ Instance::Instance(std::vector<std::shared_ptr<Replica>> replicas, std::string r
     : impl_(std::make_unique<Impl>(std::move(replicas), std::move(root_id), std::move(node_id), capacity, std::move(fsm), clock)) {}
 Instance::~Instance() {
     while (impl_->proposal_count || impl_->pump_posted) async::Loop::current().run_one(true);
+}
+
+void Instance::configure_recovery_observer(std::function<void(const RecoveryProgress&)> observer) {
+    impl_->check_idle(); impl_->recovery_observer = std::move(observer);
+    impl_->report(impl_->recovery_progress.phase);
+}
+
+void Instance::configure_capacity(CapacityLimits limits) {
+    impl_->check_idle();
+    if (!limits.proposal_bytes) throw std::invalid_argument("proposal byte budget must be positive");
+    if (limits.fsm_bytes && !dynamic_cast<KvFsm*>(impl_->fsm.get()))
+        throw std::invalid_argument("FSM capacity budget requires KvFsm");
+    impl_->limits = limits;
 }
 
 void Instance::configure_journals(std::vector<std::shared_ptr<Replica>> replicas) {
@@ -284,7 +345,7 @@ void Instance::finish_change(const MembershipChange& change, std::unique_ptr<Pax
     if (!state.transfers.empty()) state.root->prepare_transfer(state.transfers.back());
     auto current = state.root->recover();
     for (unsigned retry = 0; current && !current->transfer && retry < 8; ++retry) {
-        const auto recovered = ShardJournal::recover(state.replicas, current->manifest_id);
+        const auto recovered = ShardJournal::recover(state.replicas, current->manifest_id, true);
         if (!recovered.transfer || *recovered.transfer != change) throw Conflict("membership intent is not in the elected log ancestry");
         current = state.root->change_member(current->slot + 1, change);
     }
@@ -339,7 +400,7 @@ void Instance::change_member(const MembershipChange& change) {
         catch (const Conflict&) {} // An accepted transfer may lack its certificate.
         if (current && current->transfer && *current->transfer != change) throw Conflict("membership transfer was superseded");
         if (!current || !current->transfer) {
-            const auto tail = ShardJournal::tail(state.replicas, change.manifest_id);
+            const auto tail = ShardJournal::tail(state.replicas, change.manifest_id, nullptr, true);
             if (!tail.transfer || *tail.transfer != change) throw Conflict("only the leader can start a membership change");
         }
     }
@@ -366,7 +427,11 @@ void Instance::bootstrap() {
 CampaignResult Instance::campaign() {
     auto& state = *impl_;
     state.check_idle();
-    state.demote();
+    state.demote(); state.begin_recovery(RecoveryPhase::Electing);
+    struct Outcome {
+        Impl& state; bool complete = false;
+        ~Outcome() { if (!complete) state.report(RecoveryPhase::Failed); }
+    } outcome{state};
     for (unsigned hop = 0; hop < 64; ++hop) {
         // Recheck voters that were unavailable at the previous transfer. This
         // is election/helper work, never a side effect of read-only observe().
@@ -385,7 +450,10 @@ CampaignResult Instance::campaign() {
         const auto chosen = state.root->propose(previous ? previous->slot + 1 : 0, candidate->manifest_id());
         if (chosen.manifest_id != candidate->manifest_id()) throw Conflict("another manifest won this FHA election");
         Recovery recovery;
-        try { recovery = candidate->activate(state.consumed_change); }
+        try { recovery = candidate->activate(state.consumed_change, bool(state.fsm), [&](std::uint64_t bytes, std::uint64_t total) {
+            state.recovery_progress.checkpoint_bytes = total; state.recovery_progress.checkpoint_processed = bytes;
+            state.report(RecoveryPhase::CopyingCheckpoint);
+        }); }
         catch (const MembershipPending& pending) { finish_change(pending.change); continue; }
         if (previous) {
             // activate() has durably fenced all predecessor logs. An old
@@ -404,14 +472,20 @@ CampaignResult Instance::campaign() {
         if (!current || current->slot != chosen.slot || current->manifest_id != chosen.manifest_id) {
             throw Conflict("FHA election superseded during recovery");
         }
-        state.apply_recovery(recovery, true);
+        auto next_renewal = state.clock.now() + std::chrono::milliseconds(100);
+        state.apply_recovery(recovery, true, [&] {
+            if (state.clock.now() >= next_renewal) {
+                candidate->heartbeat();
+                next_renewal = state.clock.now() + std::chrono::milliseconds(100);
+            }
+        });
         state.chosen = chosen;
         state.journal = std::move(candidate);
         state.lease.begin(state.term());
         const auto sent = state.clock.now();
         state.journal->heartbeat();
         state.renew(sent);
-        state.leader = true;
+        state.leader = true; outcome.complete = true; state.report(RecoveryPhase::Complete);
         return {chosen, std::move(recovery)};
     }
     throw Conflict("membership redirect chain exceeds 64 roots");
@@ -426,7 +500,7 @@ Progress Instance::heartbeat() {
     try { state.journal->heartbeat(); state.renew(sent); }
     catch (...) { state.demote(); throw; }
     const auto tail = state.journal->current_tail();
-    return {state.chosen.slot, state.chosen.manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch};
+    return {state.chosen.slot, state.chosen.manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch, tail.activation_bytes};
 }
 
 Progress Instance::renew_lease_if_due(std::chrono::milliseconds interval) {
@@ -434,7 +508,7 @@ Progress Instance::renew_lease_if_due(std::chrono::milliseconds interval) {
     if (interval <= std::chrono::milliseconds::zero()) throw std::invalid_argument("invalid renewal interval");
     if (!state.journal->rotation_required() && state.lease.recently_renewed(state.clock.now(), interval)) {
         const auto tail = state.journal->current_tail();
-        return {state.chosen.slot, state.chosen.manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch};
+        return {state.chosen.slot, state.chosen.manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch, tail.activation_bytes};
     }
     return heartbeat();
 }
@@ -488,7 +562,7 @@ std::optional<Progress> Instance::observe() {
     if (!current) return std::nullopt;
     if (current->transfer) throw MembershipPending(*current->transfer);
     const auto tail = ShardJournal::observe_tail(state.replicas, current->manifest_id);
-    return Progress{current->slot, current->manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch};
+    return Progress{current->slot, current->manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch, tail.activation_bytes};
 }
 
 std::optional<Progress> Instance::catch_up() {
@@ -509,13 +583,13 @@ std::optional<Progress> Instance::catch_up() {
         [&](const ControlCommand& command) {
             return (command.type == ControlType::TransferLeader && command.target == state.node_id) ||
                    (command.type == ControlType::ChangeMember && command.id != state.consumed_change);
-        }); }
+        }, true); }
     catch (const ActivationPending&) {
         // Recovery can take longer than a failure-detection interval. Quorum
         // progress in the candidate's copying logs is liveness evidence, but
         // cannot initialize or update the application state before activation.
         tail = ShardJournal::observe_tail(state.replicas, current->manifest_id);
-        return Progress{current->slot, current->manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch};
+        return Progress{current->slot, current->manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch, tail.activation_bytes};
     }
     if (recovery.transfer && recovery.transfer->change_id != state.consumed_change) {
         finish_change(*recovery.transfer);
@@ -529,12 +603,12 @@ std::optional<Progress> Instance::catch_up() {
             if (!verified || *verified != *current) throw Conflict("leadership transfer generation changed");
             campaign();
             const auto tail = state.journal->current_tail();
-            return Progress{state.chosen.slot, state.chosen.manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch};
+            return Progress{state.chosen.slot, state.chosen.manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch, tail.activation_bytes};
         }
     }
     state.apply_recovery(recovery, false);
     if (current->slot >= state.chosen.slot) state.chosen = *current;
-    return Progress{current->slot, current->manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch};
+    return Progress{current->slot, current->manifest_id, tail.log_sequence, tail.log_id, tail.length, tail.sealed, state.epoch, tail.activation_bytes};
 }
 
 std::uint64_t Instance::propose(std::string_view command) { return propose_async(std::string(command)).get(); }
@@ -550,13 +624,29 @@ async::Task<std::uint64_t> Instance::propose_stamped_async(std::function<std::st
         if (state.assigned_lsn != state.fsm->last_applied()) throw Corrupt("FHA leader has unapplied log entries");
     }
     if (!state.fsm_ready || state.fsm_failed) throw Conflict("FHA state machine requires recovery");
-    if (state.proposal_count >= 2048) throw Unavailable("FHA proposal queue is full");
+    if (state.proposal_count >= 2048) { ++state.capacity_rejections; throw ResourceExhausted("FHA proposal queue is full"); }
     if (state.assigned_lsn == UINT64_MAX) throw Conflict("FHA log sequence exhausted");
     Impl::Proposal request; request.lsn = state.assigned_lsn + 1; request.command = encode(request.lsn);
-    state.fsm->validate(request.command);
+    if (state.limits.fsm_bytes) {
+        request.reservation = static_cast<const KvFsm*>(state.fsm.get())->reservation(request.command, state.proposal_count != 0);
+    } else state.fsm->validate(request.command);
     if (request.command.size() > state.capacity - 45) throw std::invalid_argument("FSM command exceeds configured LogChunk capacity");
-    if (request.command.size() > 64 * 1024 * 1024 - state.proposal_bytes) throw Unavailable("FHA proposal byte limit exhausted");
+    if (state.proposal_bytes > state.limits.proposal_bytes || request.command.size() > state.limits.proposal_bytes - state.proposal_bytes) {
+        ++state.capacity_rejections; throw ResourceExhausted("FHA pending proposal byte limit exhausted");
+    }
+    if (state.limits.fsm_bytes) {
+        const auto* kv = dynamic_cast<const KvFsm*>(state.fsm.get());
+        const auto used = kv->capacity().estimated_bytes;
+        // Zero-growth operations (notably deletes) remain available above the
+        // limit after recovery. No committed apply or recovery checks this cap.
+        if (request.reservation && (used >= state.limits.fsm_bytes ||
+            state.reserved_fsm_bytes >= state.limits.fsm_bytes - used ||
+            request.reservation > state.limits.fsm_bytes - used - state.reserved_fsm_bytes)) {
+            ++state.capacity_rejections; throw ResourceExhausted("FHA estimated live KV byte limit exhausted");
+        }
+    }
     state.proposals.push_back(&request);
+    state.reserved_fsm_bytes += request.reservation;
     state.assigned_lsn = request.lsn; ++state.proposal_count; state.proposal_bytes += request.command.size(); state.kick();
     co_await request.done;
     if (request.error) std::rethrow_exception(request.error);
@@ -597,7 +687,12 @@ bool Instance::checkpoint_due() const {
 }
 unsigned Instance::collect_garbage(unsigned budget) {
     auto& state = *impl_; state.check_idle(); state.require_primary();
-    return state.journal->collect_garbage(budget);
+    return state.journal->collect_garbage(budget, [&] {
+        if (state.lease.recently_renewed(state.clock.now(), std::chrono::milliseconds(100))) return;
+        const auto sent = state.clock.now();
+        try { state.journal->heartbeat(); state.renew(sent); }
+        catch (...) { state.demote(); throw; }
+    });
 }
 
 void Instance::snapshot() {
@@ -664,6 +759,11 @@ InstanceStatus Instance::status() const {
     const auto applied = impl_->fsm ? impl_->fsm->last_applied() : 0;
     const auto last = impl_->fsm && !impl_->leader ? applied : (impl_->journal ? impl_->journal->last_lsn() : 0);
     InstanceStatus status;
+    if (impl_->journal) status.journal = impl_->journal->status();
+    if (const auto* kv = dynamic_cast<const KvFsm*>(impl_->fsm.get())) status.kv = kv->capacity();
+    status.limits = impl_->limits; status.pending_proposals = impl_->proposal_count;
+    status.pending_proposal_bytes = impl_->proposal_bytes; status.reserved_fsm_bytes = impl_->reserved_fsm_bytes;
+    status.capacity_rejections = impl_->capacity_rejections; status.recovery_checkpoint_bytes = impl_->recovery_checkpoint_bytes;
     status.leader = impl_->leader; status.slot = impl_->chosen.slot; status.last_lsn = last;
     status.manifest_id = impl_->chosen.manifest_id; status.last_applied = applied; status.fsm_enabled = bool(impl_->fsm);
     status.root_id = impl_->root_id; status.config_epoch = impl_->epoch; status.members = impl_->members;

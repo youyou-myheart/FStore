@@ -26,6 +26,12 @@ CASES = [
     ("quorum", 8, 512, 256, 4104),
 ]
 
+# The short compatibility gate often finishes a case in less than one second.
+# Longer samples expose scheduler/fsync variation without crossing the 8 MiB
+# per-Chunk limit (writes include 32 warm-up operations per thread).
+EXTENDED_OPERATIONS = {"head": 60000, "read": 40000, "read-16": 10000,
+                       "write": 2000, "quorum": 2000}
+
 
 def cpu():
     path = Path("/sys/fs/cgroup/cpu.stat")
@@ -98,6 +104,7 @@ def main():
     parser.add_argument("build", type=Path)
     parser.add_argument("--output", type=Path, required=True, help="New output directory; never overwrites an earlier run")
     parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--extended", action="store_true", help="Use longer samples for regression diagnosis; preserve all throughput targets")
     parser.add_argument("--baseline-server", type=Path)
     parser.add_argument("--baseline-client", type=Path)
     args = parser.parse_args()
@@ -114,6 +121,9 @@ def main():
     for trial in range(1, args.rounds + 1):
         order = list(versions) if trial % 2 else list(reversed(versions))
         workloads = CASES.copy()
+        if args.extended:
+            workloads = [(mode, concurrency, EXTENDED_OPERATIONS.get(f"{mode}-{concurrency}", EXTENDED_OPERATIONS[mode]), size, target)
+                         for mode, concurrency, _, size, target in workloads]
         random.Random(trial).shuffle(workloads)
         for version in order:
             server, client = versions[version]
@@ -137,6 +147,7 @@ def main():
                     (args.output / "raw.json").write_text(json.dumps(rows, indent=2) + "\n")
                     print(json.dumps(row), flush=True)
     result = summarize(rows, args.rounds)
+    result["extended"] = args.extended
     (args.output / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
     return 0 if result["passed"] else 1

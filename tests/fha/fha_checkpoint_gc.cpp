@@ -16,12 +16,13 @@ struct Directory {
 struct Peer : Replica {
     FileReplica file; bool online = true;
     std::function<void(const std::string&, std::string_view)> on_write;
+    std::function<void(const std::string&)> on_read;
     explicit Peer(const std::filesystem::path& p) : file(p) {}
     void available() { if (!online) throw Unavailable("offline"); }
     void create(const std::string& id, std::uint64_t n) override { available(); file.create(id, n); }
     void create_journal(const std::string& id, std::uint64_t n) override { available(); file.create_journal(id, n); }
     void create_paxos(const std::string& id, std::uint64_t n) override { available(); file.create_paxos(id, n); }
-    View read(const std::string& id) override { available(); return file.read(id); }
+    View read(const std::string& id) override { available(); if (on_read) on_read(id); return file.read(id); }
     Head head(const std::string& id) override { available(); return file.head(id); }
     RangeView read_range(const std::string& id, std::uint64_t o, std::uint64_t n) override { available(); return file.read_range(id, o, n); }
     void write(const std::string& id, std::uint64_t o, std::string_view b, bool seal) override {
@@ -47,12 +48,20 @@ void large_checkpoint_cold_tail_takeover_and_gc() {
     for (const auto& n : c.nodes) unit::expect<NotFound>([&] { n->read(old); });
     follower.catch_up(); check(follower.status().last_applied == 12 && follower.get("late") == "tail", "lagging follower could not cross collected WAL");
     for (unsigned i = 0; i < 10; ++i) check(follower.get("key" + std::to_string(i)) == std::string(1 << 20, 'a' + i), "segmented restore lost a value");
-    auto next = follower.campaign(); check(next.recovery.checkpoint_data.size() > max_chunk_bytes, "test did not restore a large checkpoint");
+    const auto tail = ShardJournal::tail(c.nodes, leader.status().manifest_id, nullptr, true);
+    check(tail.checkpoint_data.empty() && tail.checkpoint_source && tail.last_lsn == 12,
+          "membership helper tail buffered the entire checkpoint");
+    auto next = follower.campaign();
+    check(next.recovery.checkpoint_bytes() > max_chunk_bytes && next.recovery.checkpoint_data.empty() &&
+          bool(next.recovery.checkpoint_source), "large takeover materialized the serialized checkpoint");
     follower.propose(encode_set("new", "term")); follower.heartbeat();
     for (unsigned i = 0; i < 128; ++i) follower.collect_garbage(16);
     Instance cold(c.nodes, "root", "c", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
     cold.catch_up(); check(cold.get("early") == "durable" && cold.get("new") == "term", "generation GC broke cold recovery");
     cold.campaign(); check(cold.get("key9") == std::string(1 << 20, 'j'), "takeover after GC lost checkpoint");
+    const auto fenced = ShardJournal::recover(c.nodes, cold.status().manifest_id, true);
+    check(fenced.checkpoint_data.empty() && fenced.checkpoint_source && fenced.last_lsn == 13,
+          "membership helper recovery buffered the entire checkpoint");
 }
 void failed_publication_keeps_committed_wal() {
     Cluster c; Instance leader(c.nodes, "root", "a", 65536, std::make_unique<KvFsm>(), &c.clock);
@@ -85,6 +94,69 @@ void checkpoint_stream_renews_lease_between_parts() {
     follower.catch_up(); check(follower.get("11") == std::string(16000, 'z'), "maintenance heartbeat changed snapshot state");
 }
 
+void takeover_progress_and_replay_heartbeats() {
+    Cluster c; Instance first(c.nodes, "root", "a", 65536, std::make_unique<KvFsm>(), &c.clock);
+    first.bootstrap(); first.campaign();
+    for (unsigned i = 0; i < 16; ++i) first.propose(encode_set(std::to_string(i), std::string(16000, 'x')));
+    first.snapshot();
+    bool restoring = false; unsigned heartbeats = 0, copy_events = 0; std::uint64_t activation = 0;
+    RecoveryProgress observed;
+    Instance next(c.nodes, "root", "b", 65536, std::make_unique<KvFsm>(), &c.clock);
+    c.peer(0).on_write = [&](const auto&, std::string_view bytes) {
+        if (bytes.size() < 5 || !bytes.starts_with("FJM1")) return;
+        if (restoring && static_cast<unsigned char>(bytes[4]) == static_cast<unsigned>(JournalOperation::HeartbeatV2)) ++heartbeats;
+    };
+    c.peer(4).on_write = [&](const auto&, std::string_view bytes) {
+        if (bytes.size() < 5 || !bytes.starts_with("FJM1") || static_cast<unsigned char>(bytes[4]) != 5) return;
+        PaxosRoot root(c.nodes, "root", "observer", 65536); const auto elected = root.observe();
+        const auto tail = ShardJournal::observe_tail(c.nodes, elected->manifest_id);
+        check(tail.activation_bytes > activation && tail.log_id.empty(), "checkpoint copy did not expose quorum activation progress");
+        activation = tail.activation_bytes;
+    };
+    // Each FSM restore fragment represents substantial reconstruction work.
+    next.configure_recovery_observer([&](const RecoveryProgress& progress) {
+        observed = progress; restoring = progress.phase == RecoveryPhase::RestoringCheckpoint;
+        if (progress.phase == RecoveryPhase::CopyingCheckpoint) ++copy_events;
+        if (restoring || progress.phase == RecoveryPhase::CopyingCheckpoint) c.clock.advance(std::chrono::milliseconds(120));
+    });
+    next.campaign(); c.peer(0).on_write = {}; c.peer(4).on_write = {};
+    check(activation && copy_events && heartbeats >= 2 && observed.phase == RecoveryPhase::Complete,
+          "slow checkpoint takeover starved progress or recovery heartbeats");
+    check(observed.applied_lsn == 16 && observed.checkpoint_bytes == observed.checkpoint_processed,
+          "recovery counters did not reach checkpoint boundary");
+    (void)next.check_read_lease(); check(next.get("15") == std::string(16000, 'x'), "takeover skipped FSM restore");
+    next.configure_recovery_observer([](const auto&) { throw std::runtime_error("broken diagnostics consumer"); });
+    next.campaign(); check(next.get("0").has_value(), "diagnostics failure changed consensus result");
+}
+
+void gc_counts_incomplete_retirement_and_retry() {
+    Cluster c; Instance leader(c.nodes, "root", "a", 4096, std::make_unique<KvFsm>(), &c.clock);
+    leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "kept")); leader.snapshot();
+    c.peer(4).online = false;
+    leader.collect_garbage(16);
+    const auto waiting = leader.status().journal;
+    check(waiting.gc_pending && waiting.gc_retries && !waiting.gc_retired, "partial retirement was counted complete");
+    c.peer(4).online = true;
+    for (unsigned i = 0; i < 16; ++i) leader.collect_garbage(16);
+    const auto done = leader.status().journal;
+    check(!done.gc_pending && done.gc_retired && done.gc_attempts > waiting.gc_attempts, "GC did not retry the returning position");
+    check(leader.get("key") == "kept", "GC retired current checkpoint data");
+}
+
+void recovery_progress_coalesces_replay_updates() {
+    Cluster c; Instance leader(c.nodes, "root", "a", 65536, std::make_unique<KvFsm>(), &c.clock);
+    leader.bootstrap(); leader.campaign();
+    for (unsigned i = 0; i < 128; ++i) leader.propose(encode_set(std::to_string(i), "value"));
+    leader.heartbeat();
+    Instance follower(c.nodes, "root", "b", 65536, std::make_unique<KvFsm>(), &c.clock);
+    unsigned notifications = 0; RecoveryProgress observed;
+    follower.configure_recovery_observer([&](const RecoveryProgress& progress) { ++notifications; observed = progress; });
+    follower.catch_up();
+    check(notifications <= 4, "fast replay took a diagnostics lock for every entry");
+    check(observed.phase == RecoveryPhase::Complete && observed.replayed_entries == 128 && observed.applied_lsn == 128,
+          "coalescing lost final recovery counters");
+}
+
 void empty_checkpoint_and_retirement_restart() {
     Cluster c; Instance leader(c.nodes, "root", "a", 4096, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign();
@@ -109,7 +181,10 @@ void empty_checkpoint_and_retirement_restart() {
     FileReplica file(d.path); unit::expect<Conflict>([&] { file.create(id, 1024); });
 }
 }
-int main() { return unit::run({{"large checkpoint cold tail takeover GC", large_checkpoint_cold_tail_takeover_and_gc},
+int main() { return unit::run({{"takeover progress and replay heartbeats", takeover_progress_and_replay_heartbeats},
+    {"recovery progress coalesces replay updates", recovery_progress_coalesces_replay_updates},
+    {"GC partial retirement and retry counters", gc_counts_incomplete_retirement_and_retry},
+    {"large checkpoint cold tail takeover GC", large_checkpoint_cold_tail_takeover_and_gc},
     {"failed publication preserves WAL", failed_publication_keeps_committed_wal},
     {"checkpoint stream lease maintenance", checkpoint_stream_renews_lease_between_parts},
     {"empty checkpoint and retirement restart", empty_checkpoint_and_retirement_restart}}); }

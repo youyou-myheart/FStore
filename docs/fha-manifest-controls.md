@@ -60,6 +60,6 @@ StepDown 和 ChangeMember 同样以终止型 Manifest 意图开始。ChangeMembe
 
 现有业务 apply LSN 只随用户命令递增，Heartbeat 携带最近业务 LSN。follower 的续约进度是 `(config_epoch, slot, Log序号, quorum确认长度)`，每条心跳推进物理日志位置；不要求看到特定 Heartbeat 才能续约。它不会把少数派长度增长当成进度，也不会因重复、倒退的观察续期。心跳不会制造业务 FSM LSN 空洞。
 
-Manifest 控制协议最初使用 `HeaderV4=21`；当前新世代使用带显式提交水位的 [HeaderV5](fha-pipeline.md)，新程序兼容读取旧代次以及旧 Log 中的控制记录。旧程序不能解析不认识的版本头；所有承载同一 FHA shard 的进程必须先升级，不支持将 V5 数据直接降级给旧二进制。V5 继续使用原有 FJM1 分帧和 Paxos 协议；业务日志 envelope 与日志 RPC 的乱序等待字段见上述说明。
+Manifest 控制协议最初使用 `HeaderV4=21`；当前新世代使用带显式提交水位和失败切块边界的 [HeaderV6](fha-pipeline.md)，新程序兼容读取旧代次以及旧 Log 中的控制记录。旧程序不能解析不认识的版本头；所有承载同一 FHA shard 的进程必须先升级，不支持将 V6 数据直接降级给旧二进制。V6 继续使用原有 FJM1 分帧和 Paxos 协议；业务日志 envelope 与日志 RPC 的乱序等待字段见上述说明。
 
 验证覆盖控制编码、LSN 0、主备本地快照、一次追尾跨越边界、摘要不一致、生产中断、少数派和读取 quorum 变化、指定目标接管、重试/重启/旧代次，以及本地文件原子替换。真实 onebox 验证本地快照和 TransferLeader RPC，并继续覆盖故障接管。

@@ -101,6 +101,7 @@ struct Watermark {
     std::uint64_t lsn, commit_lsn, apply_lsn, commit_apply_lsn;
 };
 bool explicit_commit(Kind kind) { return kind == Kind::UserCommandV2 || kind == Kind::HeartbeatV2; }
+bool pipelined_header(Kind kind) { return kind == Kind::HeaderV5 || kind == Kind::HeaderV6; }
 Watermark watermark(const Record& record) {
     auto payload = record.payload;
     Watermark value{take64(payload), take64(payload), take64(payload), take64(payload)};
@@ -166,8 +167,12 @@ public:
     }
 
     void append(std::string_view bytes) { append_async(std::string(bytes)).get(); }
+    async::Task<void> append_retained(std::shared_ptr<const std::string> bytes) {
+        if (!pipelined_) throw std::logic_error("retained append requires a pipelined log");
+        co_await append_pipeline(std::move(bytes));
+    }
     async::Task<void> append_async(std::string bytes) {
-        if (pipelined_) { co_await append_pipeline(std::move(bytes)); co_return; }
+        if (pipelined_) { co_await append_pipeline(std::make_shared<const std::string>(std::move(bytes))); co_return; }
         if (bytes.size() > capacity_ - size_) throw Conflict("metadata journal capacity exhausted");
         poll();
         auto batch = std::make_shared<Batch>(Batch{size_, std::move(bytes), 0});
@@ -245,7 +250,7 @@ private:
 
     struct PipelineBatch {
         std::uint64_t offset = 0;
-        std::string bytes;
+        std::shared_ptr<const std::string> bytes;
         CompletionSignal signal; // Outlives every transport callback below.
         std::array<std::unique_ptr<PendingWrite>, 5> calls;
         unsigned acks = 0;
@@ -264,8 +269,8 @@ private:
             catch (const Conflict& e) { retire(i, e.what()); }
         }
     }
-    async::Task<void> append_pipeline(std::string bytes) {
-        if (bytes.size() > capacity_ - reserved_) throw Conflict("metadata journal capacity exhausted");
+    async::Task<void> append_pipeline(std::shared_ptr<const std::string> bytes) {
+        if (bytes->size() > capacity_ - reserved_) throw Conflict("metadata journal capacity exhausted");
         for (auto it = pipeline_.begin(); it != pipeline_.end();) {
             poll_pipeline(**it);
             if ((*it)->returned && std::none_of((*it)->calls.begin(), (*it)->calls.end(), [](const auto& c) { return bool(c); }))
@@ -276,7 +281,7 @@ private:
         if (pipeline_.size() >= 64) throw Unavailable("journal outstanding RPC window exhausted");
         auto batch = std::make_unique<PipelineBatch>();
         batch->offset = reserved_; batch->bytes = std::move(bytes);
-        reserved_ += batch->bytes.size();
+        reserved_ += batch->bytes->size();
         auto& b = *batch; pipeline_.push_back(std::move(batch));
         try {
             for (unsigned i = 0; i < 5; ++i) {
@@ -285,7 +290,7 @@ private:
                     [&](const auto& prior) { return bool(prior->calls[i]); });
                 if (pending >= 16) { retire(i, "journal replica pipeline exhausted"); continue; }
                 try {
-                    b.calls[i] = replicas_[i]->begin_append(id_, b.offset, b.bytes, b.signal);
+                    b.calls[i] = replicas_[i]->begin_append(id_, b.offset, *b.bytes, b.signal);
                     if (!b.calls[i]) ++b.acks;
                 } catch (const Unavailable& e) { retire(i, e.what()); }
                 catch (const NotFound& e) { retire(i, e.what()); }
@@ -294,7 +299,7 @@ private:
             for (;;) {
                 const auto observed = b.signal.generation(); poll_pipeline(b);
                 if (b.acks >= quorum) {
-                    completed_.emplace(b.offset, b.offset + b.bytes.size());
+                    completed_.emplace(b.offset, b.offset + b.bytes->size());
                     for (;;) {
                         const auto it = completed_.find(size_); if (it == completed_.end()) break;
                         size_ = it->second; completed_.erase(it);
@@ -357,6 +362,26 @@ async::Task<std::string> seal_read_async(std::vector<std::shared_ptr<Replica>> r
 
 std::string seal_read(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& id) { return seal_read_async(replicas, id).get(); }
 
+// The current writer already knows which contiguous bytes reached quorum.
+// Normal rotation needs durable fencing at that exact end, not a reconstruction
+// of the contents. A changed/short quorum falls back to recovery below.
+async::Task<bool> seal_known_async(const std::vector<std::shared_ptr<Replica>>& replicas,
+                                  const std::string& id, std::uint64_t capacity, std::uint64_t end) {
+    unsigned sealed = 0;
+    for (const auto& replica : replicas) {
+        try {
+            const auto head = co_await replica->head_async(id);
+            if (head.capacity != capacity) throw Corrupt("journal seal capacity disagreement");
+            if (head.length > end) continue;
+            // Seal short reachable copies too, so ordinary journal repair
+            // can replace them. Only the exact acknowledged end counts.
+            if (!head.sealed) co_await replica->write_async(id, head.length, {}, true);
+            if (head.length == end) ++sealed;
+        } catch (const NotFound&) {} catch (const Unavailable&) {} catch (const Conflict&) {}
+    }
+    co_return sealed >= quorum;
+}
+
 // Ordinary reads never fence or repair. Missing copies still count as replies:
 // a read quorum intersects a previous write quorum even if only one reply has
 // the relevant Chunk. The third-longest prefix alone is directly confirmed;
@@ -390,18 +415,29 @@ ReadPrefix read_prefix(const std::vector<std::shared_ptr<Replica>>& replicas, co
     return {std::move(copies.front()), confirmed, sealed >= quorum};
 }
 
-std::string read_snapshot(const std::vector<std::shared_ptr<Replica>>& replicas, const SnapshotSet& set, bool seal) {
-    std::string result; result.reserve(set.bytes);
+void stream_snapshot(const std::vector<std::shared_ptr<Replica>>& replicas, const SnapshotSet& set,
+                     bool seal, const SnapshotSink& sink) {
+    std::uint64_t total = 0;
     for (const auto& part : set.parts) {
         const auto bytes = seal ? seal_read(replicas, part.id) : read_prefix(replicas, part.id).bytes;
         const auto records = parse(bytes);
         if (records.size() != 1 || records.front().kind != Kind::Checkpoint) throw Unavailable("checkpoint part is not complete");
         auto data = records.front().payload;
         if (take64(data) != set.lsn || data.size() != part.bytes) throw Corrupt("checkpoint part disagrees with publication");
-        result.append(data);
+        total += data.size();
+        while (!data.empty()) { const auto part = data.substr(0, 64 * 1024); sink(part); data.remove_prefix(part.size()); }
     }
-    if (result.size() != set.bytes) throw Corrupt("incomplete segmented checkpoint");
-    return result;
+    if (total != set.bytes) throw Corrupt("incomplete segmented checkpoint");
+}
+void load_snapshot(Recovery& recovery, const std::vector<std::shared_ptr<Replica>>& replicas,
+                   const SnapshotSet& set, bool seal, bool streaming) {
+    recovery.checkpoint_data.clear(); recovery.checkpoint_source = {};
+    recovery.streamed_checkpoint_bytes = set.bytes;
+    if (streaming && set.bytes > max_chunk_bytes) {
+        recovery.checkpoint_source = [replicas, set, seal](const SnapshotSink& sink) { stream_snapshot(replicas, set, seal, sink); };
+    } else {
+        stream_snapshot(replicas, set, seal, [&](std::string_view part) { recovery.checkpoint_data.append(part); });
+    }
 }
 
 ReadPrefix read_suffix(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& id, std::uint64_t offset) {
@@ -535,6 +571,8 @@ std::vector<ControlCommand> manifest_controls(const std::vector<Record>& records
 }
 
 struct ManifestPlan {
+    struct Boundary { std::uint64_t lsn, bytes, transport; };
+    std::map<std::string, Boundary> boundaries;
     bool materialized = false;
     bool activated = false;
     bool ready = false;
@@ -544,17 +582,18 @@ struct ManifestPlan {
     std::string parent;
 };
 ManifestPlan plan_manifest(const std::vector<Record>& records) {
-    if (records.empty() || (records.front().kind != Kind::Header && records.front().kind != Kind::HeaderV2 && records.front().kind != Kind::HeaderV3 && records.front().kind != Kind::HeaderV4 && records.front().kind != Kind::HeaderV5)) {
+    if (records.empty() || (records.front().kind != Kind::Header && records.front().kind != Kind::HeaderV2 && records.front().kind != Kind::HeaderV3 && records.front().kind != Kind::HeaderV4 && !pipelined_header(records.front().kind))) {
         throw Corrupt("manifest has no durable header");
     }
     ManifestPlan plan;
-    plan.materialized = records.front().kind == Kind::HeaderV2 || records.front().kind == Kind::HeaderV3 || records.front().kind == Kind::HeaderV4 || records.front().kind == Kind::HeaderV5;
+    plan.materialized = records.front().kind == Kind::HeaderV2 || records.front().kind == Kind::HeaderV3 || records.front().kind == Kind::HeaderV4 || pipelined_header(records.front().kind);
     plan.parent.assign(records.front().payload);
     if (!plan.parent.empty()) {
         try { id_valid(plan.parent); } catch (const std::invalid_argument&) { throw Corrupt("invalid parent manifest ID"); }
     }
     std::size_t end = 13 + records.front().payload.size();
     bool base = false, log = false;
+    std::pair<std::uint64_t, std::string> current_log;
     for (std::size_t i = 1; i < records.size(); ++i) {
         const auto& record = records[i]; end += 13 + record.payload.size();
         if (record.kind == Kind::Activation || record.kind == Kind::Ready) {
@@ -571,7 +610,7 @@ ManifestPlan plan_manifest(const std::vector<Record>& records) {
         } else if (control_record(record.kind)) {
             // V4 candidates may carry unfinished checkpoint requests in their
             // baseline. Readers still wait for Activation/Ready before applying.
-            if (!plan.ready && ((records.front().kind != Kind::HeaderV4 && records.front().kind != Kind::HeaderV5) ||
+            if (!plan.ready && ((records.front().kind != Kind::HeaderV4 && !pipelined_header(records.front().kind)) ||
                 (record.kind == Kind::Control && decode_control(record.payload).type != ControlType::Checkpoint)))
                 throw Corrupt("immediate Manifest control precedes activation");
         } else if (record.kind == Kind::StagingRef) {
@@ -586,7 +625,19 @@ ManifestPlan plan_manifest(const std::vector<Record>& records) {
             if (!plan.materialized || base || log || plan.activated) throw Corrupt("invalid base checkpoint ordering");
             plan.base_lsn = decode_reference(record.payload).first; base = true;
         } else if (record.kind == Kind::LogRef) {
-            decode_reference(record.payload); log = true;
+            const auto ref = decode_reference(record.payload);
+            if (const auto b = plan.boundaries.find(current_log.second); b != plan.boundaries.end()) {
+                if (b->second.lsn == UINT64_MAX || ref.first != b->second.lsn + 1)
+                    throw Corrupt("successor log does not follow its sealed boundary");
+            }
+            current_log = ref; log = true;
+        } else if (record.kind == Kind::LogBoundary) {
+            auto payload = record.payload;
+            ManifestPlan::Boundary b{take64(payload), take64(payload), take64(payload)};
+            if (records.front().kind != Kind::HeaderV6 || !plan.ready || current_log.second != payload ||
+                !current_log.first || b.lsn < current_log.first - 1 || b.lsn < plan.activation_lsn || b.bytes > max_chunk_bytes ||
+                !plan.boundaries.emplace(std::string(payload), b).second)
+                throw Corrupt("invalid sealed log boundary");
         } else if (record.kind == Kind::CheckpointRef) {
             if (plan.materialized && !plan.ready) throw Corrupt("checkpoint precedes activation");
             decode_reference(record.payload);
@@ -597,7 +648,7 @@ ManifestPlan plan_manifest(const std::vector<Record>& records) {
 }
 
 Recovery recover_generation(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& manifest,
-                            std::set<std::string>& ancestors) {
+                            std::set<std::string>& ancestors, bool streaming = false) {
     if (ancestors.size() >= max_parent_depth || !ancestors.insert(manifest).second) {
         throw Corrupt("manifest parent cycle or maximum ancestry depth (64) exceeded");
     }
@@ -610,7 +661,7 @@ Recovery recover_generation(const std::vector<std::shared_ptr<Replica>>& replica
     // predecessor. Never reinterpret a newly visible minority ancestor suffix
     // after a successor has committed its own recovered baseline.
     if ((!plan.materialized || !plan.activated) && !plan.parent.empty()) {
-        result = recover_generation(replicas, plan.parent, ancestors);
+        result = recover_generation(replicas, plan.parent, ancestors, streaming);
     }
     if (plan.materialized && !plan.activated) { ancestors.erase(manifest); return result; }
     std::set<std::string> references;
@@ -626,11 +677,11 @@ Recovery recover_generation(const std::vector<std::shared_ptr<Replica>>& replica
     if (anchor) {
         const auto set = decode_snapshot(records[anchor].payload);
         result.has_checkpoint = true; result.checkpoint_lsn = result.last_lsn = set.lsn;
-        result.checkpoint_data = read_snapshot(replicas, set, true); result.entries.clear();
+        load_snapshot(result, replicas, set, true, streaming); result.entries.clear();
         for (const auto& part : set.parts) references.insert(part.id);
     }
     for (std::size_t i = begin; i < records.size(); ++i) {
-        if (snapshot_set(records[i].kind) || records[i].kind == Kind::StagingRef || control_record(records[i].kind)) continue;
+        if (snapshot_set(records[i].kind) || records[i].kind == Kind::StagingRef || records[i].kind == Kind::LogBoundary || control_record(records[i].kind)) continue;
         const auto& record = records[i];
         if (record.kind == Kind::Activation || record.kind == Kind::Ready) {
             if (plan.activation_lsn > result.last_lsn) throw Corrupt("activation exceeds recovered baseline");
@@ -638,7 +689,12 @@ Recovery recover_generation(const std::vector<std::shared_ptr<Replica>>& replica
         }
         const auto [lsn, id] = decode_reference(record.payload);
         if (ancestors.contains(id) || !references.insert(id).second) throw Corrupt("duplicate or cyclic manifest Chunk reference");
-        const auto content = seal_read(replicas, id);
+        auto content = seal_read(replicas, id);
+        const auto boundary = plan.boundaries.find(id);
+        if (boundary != plan.boundaries.end()) {
+            if (content.size() < boundary->second.bytes) throw Unavailable("sealed log lost its committed prefix");
+            content.resize(boundary->second.bytes);
+        }
         const auto entries = parse(content);
         if (record.kind == Kind::LogRef) {
             if (result.last_lsn == UINT64_MAX || lsn != result.last_lsn + 1) throw Corrupt("noncontiguous LogChunk reference");
@@ -647,6 +703,9 @@ Recovery recover_generation(const std::vector<std::shared_ptr<Replica>>& replica
                     result.entries.push_back({result.last_lsn, std::string(user_payload(entry))});
                 }
             }
+            if (boundary != plan.boundaries.end() && (result.last_lsn != boundary->second.lsn ||
+                (!entries.empty() && explicit_commit(entries.back().kind) && watermark(entries.back()).lsn != boundary->second.transport)))
+                throw Corrupt("sealed log boundary disagrees with committed records");
         } else {
             if (entries.size() != 1 || entries.front().kind != Kind::Checkpoint) throw Corrupt("invalid checkpoint Chunk");
             auto payload = entries.front().payload; const auto covered = take64(payload);
@@ -655,7 +714,7 @@ Recovery recover_generation(const std::vector<std::shared_ptr<Replica>>& replica
                 throw Corrupt("checkpoint coverage does not match committed log history");
             }
             if (record.kind == Kind::BaseCheckpointRef) result.last_lsn = covered;
-            result.checkpoint_lsn = covered; result.checkpoint_data.assign(payload); result.has_checkpoint = true;
+            result.checkpoint_lsn = covered; result.checkpoint_data.assign(payload); result.checkpoint_source = {}; result.has_checkpoint = true;
             std::erase_if(result.entries, [&](const auto& entry) { return entry.lsn <= covered; });
         }
     }
@@ -666,12 +725,12 @@ Recovery recover_generation(const std::vector<std::shared_ptr<Replica>>& replica
     return result;
 }
 
-Recovery tail_generation(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& manifest, Tail* progress) {
+Recovery tail_generation(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& manifest, Tail* progress, bool streaming) {
     const auto prefix = read_prefix(replicas, manifest);
     const auto records = parse(prefix.bytes);
     const auto plan = plan_manifest(records);
-    if (records.front().kind == Kind::HeaderV5 || std::any_of(records.begin(), records.end(), [](const auto& record) { return snapshot_set(record.kind) || control_record(record.kind); })) {
-        TailCursor cursor; cursor.quorum_read = true; return ShardJournal::tail_incremental(replicas, manifest, cursor, 0, progress);
+    if (pipelined_header(records.front().kind) || std::any_of(records.begin(), records.end(), [](const auto& record) { return snapshot_set(record.kind) || control_record(record.kind); })) {
+        TailCursor cursor; cursor.quorum_read = true; return ShardJournal::tail_incremental(replicas, manifest, cursor, 0, progress, {}, streaming);
     }
     // Legacy live journals lack a stable materialized baseline. They remain
     // recoverable by an election, which upgrades them before FSM tailing.
@@ -691,7 +750,7 @@ Recovery tail_generation(const std::vector<std::shared_ptr<Replica>>& replicas, 
     for (std::size_t i = 1; i < records.size(); ++i) {
         const auto& record = records[i];
         manifest_end += 13 + record.payload.size();
-        if (record.kind == Kind::Activation || record.kind == Kind::Ready || record.kind == Kind::StagingRef || control_record(record.kind)) continue;
+        if (record.kind == Kind::Activation || record.kind == Kind::Ready || record.kind == Kind::StagingRef || record.kind == Kind::LogBoundary || control_record(record.kind)) continue;
         const auto [lsn, id] = decode_reference(record.payload);
         if (id == manifest || !references.insert(id).second) throw Corrupt("duplicate or cyclic tail reference");
         auto content = read_prefix(replicas, id);
@@ -760,9 +819,26 @@ struct ShardJournal::Impl {
     // remains in the original five-voter order for Journal catch-up state.
     std::array<bool, 5> available{true, true, true, true, true};
     Journal manifest;
-    std::unique_ptr<Journal> log;
+    std::shared_ptr<Journal> log;
+    bool replaying = false, dispatch_draining = false;
+    std::uint64_t replay_until = 0, committed_bytes = 0;
+    async::Event dispatch_changed;
+    // Only the commit owner may wait on dispatch_changed. A dispatcher that
+    // drains commit explicitly announces quiescence to avoid a lock cycle.
+    struct Admission {
+        Impl& state;
+        async::Mutex::Guard guard;
+        void release() { guard.reset(); state.dispatch_changed.notify(); }
+        ~Admission() { release(); }
+    };
+    struct DispatchDrain {
+        Impl& state;
+        explicit DispatchDrain(Impl& s) : state(s) { state.dispatch_draining = true; state.dispatch_changed.notify(); }
+        ~DispatchDrain() { state.dispatch_draining = false; state.dispatch_changed.notify(); }
+    };
     bool prepared = false, active = false, failed = false, log_closed = false;
     std::uint64_t checkpoint_lsn = 0, bytes_since_checkpoint = 0;
+    std::uint64_t checkpoint_bytes = 0, checkpoint_parts = 0, gc_attempts = 0, gc_retired = 0, gc_retries = 0;
     std::set<std::string> live_chunks, garbage_seen, ancestors_seen;
     std::set<std::string> control_ids;
     struct Garbage { std::string id; unsigned done = 0; };
@@ -805,8 +881,10 @@ struct ShardJournal::Impl {
         if (!log || log_closed) co_return;
         std::vector<std::shared_ptr<Replica>> reachable;
         for (std::size_t i = 0; i < replicas.size(); ++i) if (available[i]) reachable.push_back(replicas[i]);
-        const auto closed = co_await seal_read_async(reachable, log->id());
-        if (closed.size() != log->size()) throw Corrupt("rolled log differs from acknowledged length");
+        if (!co_await seal_known_async(reachable, log->id(), capacity, log->size())) {
+            const auto closed = co_await seal_read_async(reachable, log->id());
+            if (closed.size() != log->size()) throw Corrupt("rolled log differs from acknowledged length");
+        }
         log_closed = true;
     }
     ControlCommand checkpoint_request(std::uint64_t lsn) {
@@ -828,6 +906,7 @@ struct ShardJournal::Impl {
         if (needs_log(record.size())) open_log();
         log->append(record); bytes_since_checkpoint += record.size();
         committed_log_lsn = ++log_lsn;
+        committed_bytes = log->size();
         failed = false;
     }
     bool needs_log(std::size_t bytes) const {
@@ -874,6 +953,42 @@ struct ShardJournal::Impl {
         return set;
     }
     void open_log() { open_log_async().get(); }
+    async::Task<void> retry_log_async() {
+        replaying = true;
+        while (dispatch.locked() && !dispatch_draining) co_await dispatch_changed;
+        replay_until = reserved_last;
+        unsigned sealed = 0; bool has_prefix = committed_bytes == 0;
+        for (std::size_t i = 0; i < replicas.size(); ++i) {
+            if (!available[i]) continue;
+            try {
+                for (unsigned attempt = 0; attempt < 8; ++attempt) {
+                    Head head; bool missing = false;
+                    try { head = attempt ? co_await replicas[i]->head_async(log->id()) : co_await replicas[i]->probe_head_async(log->id()); }
+                    catch (const NotFound&) { missing = true; }
+                    if (missing) {
+                        co_await replicas[i]->create_journal_async(log->id(), capacity);
+                        head = co_await replicas[i]->head_async(log->id());
+                    }
+                    if (head.capacity != capacity || head.length > log->reserved_size())
+                        throw Corrupt("failed log has an unexpected capacity or tail");
+                    if (!head.sealed) {
+                        try { co_await replicas[i]->write_async(log->id(), head.length, {}, true); }
+                        catch (const Conflict&) { continue; }
+                    }
+                    has_prefix = has_prefix || head.length >= committed_bytes;
+                    ++sealed; break;
+                }
+            } catch (const NotFound&) {} catch (const Unavailable&) {}
+        }
+        if (sealed < quorum || !has_prefix) throw Unavailable("failed log cannot fence a quorum retaining the committed prefix");
+        // This certificate precedes the successor reference. A crash anywhere
+        // in the cutover cannot make recovery apply the old uncertain suffix
+        // in addition to the replayed commands in the successor.
+        std::string payload; u64(payload, last); u64(payload, committed_bytes); u64(payload, committed_log_lsn); payload += log->id();
+        co_await manifest.append_async(frame(Kind::LogBoundary, payload));
+        log_closed = true;
+        co_await open_log_async();
+    }
     async::Task<void> open_log_async() {
         if (last == UINT64_MAX || next_log == UINT64_MAX) throw Conflict("journal LSN or log IDs exhausted");
         // Seal before publishing the successor reference. Once a quorum is
@@ -881,10 +996,10 @@ struct ShardJournal::Impl {
         co_await close_log_async();
         const auto name = allocate(id + "-l" + std::to_string(next_log++));
         live_chunks.insert(name);
-        auto replacement = std::make_unique<Journal>(replicas, name, capacity, &available, true);
+        auto replacement = std::make_shared<Journal>(replicas, name, capacity, &available, true);
         co_await replacement->create_async();
         co_await manifest.append_async(reference(Kind::LogRef, last + 1, name));
-        log = std::move(replacement); log_closed = false;
+        log = std::move(replacement); log_closed = false; committed_bytes = 0;
     }
 };
 
@@ -898,11 +1013,12 @@ void ShardJournal::prepare(const std::string& parent_manifest_id) {
     if (parent_manifest_id == impl_->id) throw std::invalid_argument("manifest cannot be its own parent");
     impl_->failed = true;
     impl_->manifest.create();
-    impl_->manifest.append(frame(Kind::HeaderV5, parent_manifest_id));
+    impl_->manifest.append(frame(Kind::HeaderV6, parent_manifest_id));
     impl_->parent = parent_manifest_id; impl_->prepared = true; impl_->failed = false;
 }
 
-Recovery ShardJournal::activate(std::string_view consumed_change) {
+Recovery ShardJournal::activate(std::string_view consumed_change, bool streaming,
+        const std::function<void(std::uint64_t, std::uint64_t)>& checkpoint_progress) {
     if (!impl_->prepared || impl_->active || impl_->failed) throw Conflict("manifest candidate cannot activate");
     impl_->failed = true;
     // One timed-out voter must not add one timeout for every copied entry,
@@ -926,16 +1042,26 @@ Recovery ShardJournal::activate(std::string_view consumed_change) {
     Recovery recovered;
     if (!impl_->parent.empty()) {
         std::set<std::string> ancestors;
-        recovered = recover_generation(reachable, impl_->parent, ancestors);
+        recovered = recover_generation(reachable, impl_->parent, ancestors, streaming);
     }
     if (recovered.transfer && recovered.transfer->change_id != consumed_change) throw MembershipPending(*recovered.transfer);
     // Materialize the recovered state into this generation before publishing
     // activation. Sealed predecessor copies may contain a chosen suffix on
     // only one voter; new copies make the selected history quorum durable and
     // prevent later resurrection of an excluded minority ancestor suffix.
-    if (recovered.has_checkpoint && recovered.checkpoint_data.size() > impl_->capacity - 21) {
-        const auto set = impl_->write_snapshot(recovered.checkpoint_lsn, [&](const SnapshotSink& sink) { sink(recovered.checkpoint_data); }, {});
+    if (recovered.has_checkpoint && checkpoint_progress) checkpoint_progress(0, recovered.checkpoint_bytes());
+    if (recovered.has_checkpoint && (recovered.checkpoint_source || recovered.checkpoint_bytes() > impl_->capacity - 21)) {
+        std::uint64_t copied = 0;
+        const auto set = impl_->write_snapshot(recovered.checkpoint_lsn, [&](const SnapshotSink& sink) {
+            recovered.stream_checkpoint([&](std::string_view part) {
+                sink(part); copied += part.size();
+                if (checkpoint_progress) checkpoint_progress(copied, recovered.checkpoint_bytes());
+            });
+        }, {});
         impl_->manifest.append(frame(Kind::BaseCheckpointSet, encode_snapshot(set))); impl_->last = recovered.checkpoint_lsn;
+        impl_->checkpoint_parts = set.parts.size();
+        // The returned source must survive predecessor WAL/checkpoint retirement.
+        if (streaming) load_snapshot(recovered, impl_->replicas, set, false, true);
     } else if (recovered.has_checkpoint) {
         std::string payload; u64(payload, recovered.checkpoint_lsn); payload.append(recovered.checkpoint_data);
         const auto record = frame(Kind::Checkpoint, payload);
@@ -946,9 +1072,12 @@ Recovery ShardJournal::activate(std::string_view consumed_change) {
         checkpoint.create(); checkpoint.append(record);
         if (seal_read(reachable, name) != record) throw Corrupt("copied checkpoint disagrees");
         impl_->manifest.append(reference(Kind::BaseCheckpointRef, recovered.checkpoint_lsn, name));
+        impl_->checkpoint_parts = 1;
         impl_->last = recovered.checkpoint_lsn;
     }
+    if (recovered.has_checkpoint && checkpoint_progress) checkpoint_progress(recovered.checkpoint_bytes(), recovered.checkpoint_bytes());
     impl_->checkpoint_lsn = recovered.checkpoint_lsn;
+    impl_->checkpoint_bytes = recovered.checkpoint_bytes();
     std::vector<ControlCommand> continued;
     for (auto command : recovered.controls) {
         if (command.type != ControlType::Checkpoint ||
@@ -986,6 +1115,7 @@ Recovery ShardJournal::activate(std::string_view consumed_change) {
     impl_->manifest.append(frame(Kind::Ready, boundary));
     impl_->garbage_parent = impl_->parent;
     impl_->reserved_last = impl_->last;
+    impl_->committed_bytes = impl_->log->size();
     impl_->active = true; impl_->failed = false;
     return recovered;
 }
@@ -997,7 +1127,7 @@ async::Task<void> ShardJournal::append_async(std::uint64_t lsn, std::string data
 }
 async::Task<void> ShardJournal::append_batch_async(std::vector<LogEntry> entries) {
     if (entries.empty() || entries.size() > 128) throw std::invalid_argument("journal batch requires 1..128 commands");
-    auto admission = co_await impl_->dispatch.lock();
+    Impl::Admission admission{*impl_, co_await impl_->dispatch.lock()};
     impl_->require_active();
     auto expected = impl_->reserved_last;
     std::size_t bytes = 0;
@@ -1008,23 +1138,56 @@ async::Task<void> ShardJournal::append_batch_async(std::vector<LogEntry> entries
         bytes += 45 + entry.data.size();
     }
     if (entries.size() > UINT64_MAX - impl_->log_lsn) throw Conflict("transport log LSN exhausted");
-    if (impl_->needs_log(bytes)) {
+    if (impl_->replaying || impl_->needs_log(bytes)) {
+        Impl::DispatchDrain quiescent(*impl_);
         auto drained = co_await impl_->commit.lock();
         impl_->require_active();
-        try { co_await impl_->open_log_async(); } catch (...) { impl_->failed = true; throw; }
+        if (impl_->needs_log(bytes)) {
+            try { co_await impl_->open_log_async(); } catch (...) { impl_->failed = true; throw; }
+        }
     }
     std::string record; record.reserve(bytes);
+    auto last_transport = impl_->log_lsn;
     for (const auto& entry : entries) record += log_record(Kind::UserCommandV2,
-        {++impl_->log_lsn, impl_->committed_log_lsn, entry.lsn, impl_->last}, entry.data);
-    const auto last_transport = impl_->log_lsn;
-    impl_->reserved_last = expected;
-    auto write = impl_->log->append_async(std::move(record)); // Submit before awaiting the commit turn.
-    admission.reset();
+        {++last_transport, impl_->committed_log_lsn, entry.lsn, impl_->last}, entry.data);
+    auto retained = std::make_shared<const std::string>(std::move(record));
+    auto source = impl_->log; // Old RPCs retain their journal across a cutover.
+    // Allocation failures before this point have not consumed either LSN.
+    impl_->reserved_last = expected; impl_->log_lsn = last_transport;
+    async::Task<void> write;
+    try { write = source->append_retained(retained); } // Submit before awaiting the commit turn.
+    catch (...) { impl_->failed = true; throw; }
+    admission.release();
     auto ordered = co_await impl_->commit.lock();
     try {
-        co_await write;
+        std::exception_ptr error;
+        try { co_await write; } catch (const Unavailable&) { error = std::current_exception(); }
+        catch (const Conflict&) { error = std::current_exception(); }
         impl_->require_active();
+        unsigned retries = 0;
+        if (source == impl_->log && error) {
+            try { co_await impl_->retry_log_async(); }
+            catch (const Unavailable& retry) {
+                try { std::rethrow_exception(error); }
+                catch (const std::exception& original) { throw Unavailable(std::string(original.what()) + "; cutover: " + retry.what()); }
+            }
+            ++retries;
+        }
+        if (source != impl_->log) {
+            for (;;) {
+                if (impl_->needs_log(retained->size())) co_await impl_->open_log_async();
+                std::exception_ptr retry_error;
+                try { co_await impl_->log->append_retained(retained); }
+                catch (const Unavailable&) { retry_error = std::current_exception(); }
+                catch (const Conflict&) { retry_error = std::current_exception(); }
+                if (!retry_error) break;
+                if (retries++) std::rethrow_exception(retry_error);
+                co_await impl_->retry_log_async();
+            }
+        }
         impl_->last = expected; impl_->committed_log_lsn = last_transport;
+        impl_->committed_bytes += bytes;
+        if (impl_->last >= impl_->replay_until) impl_->replaying = false;
         impl_->bytes_since_checkpoint += bytes;
     } catch (...) { impl_->failed = true; throw; }
 }
@@ -1079,6 +1242,7 @@ void ShardJournal::checkpoint_stream(std::uint64_t lsn, const std::function<void
         for (const auto& id : impl_->live_chunks) if (!retained.contains(id)) impl_->queue_garbage(id);
         impl_->live_chunks.swap(retained);
         impl_->checkpoint_lsn = lsn; impl_->bytes_since_checkpoint = 0;
+        impl_->checkpoint_bytes = set.bytes; impl_->checkpoint_parts = set.parts.size();
     } catch (...) { impl_->failed = true; throw; }
 }
 
@@ -1086,7 +1250,7 @@ bool ShardJournal::checkpoint_due() const {
     impl_->require_active();
     return impl_->last != impl_->checkpoint_lsn || impl_->bytes_since_checkpoint >= std::min(impl_->capacity, journal_rollover_bytes) / 2;
 }
-unsigned ShardJournal::collect_garbage(unsigned budget) {
+unsigned ShardJournal::collect_garbage(unsigned budget, const std::function<void()>& maintenance) {
     impl_->require_idle();
     if (!budget || budget > 1024) throw std::invalid_argument("invalid journal GC budget");
     if (impl_->garbage.empty() && !impl_->garbage_parent.empty()) {
@@ -1110,17 +1274,25 @@ unsigned ShardJournal::collect_garbage(unsigned budget) {
     unsigned completed = 0;
     const auto count = std::min<std::size_t>(budget, impl_->garbage.size());
     for (std::size_t n = 0; n < count; ++n) {
-        auto item = std::move(impl_->garbage.front()); impl_->garbage.pop_front();
+        auto item = std::move(impl_->garbage.front()); impl_->garbage.pop_front(); ++impl_->gc_attempts;
         item.done = 0; // Reconfirm every position: a PG may have moved since the last attempt.
         try {
         for (unsigned i = 0; i < 5; ++i) if (!(item.done & (1u << i))) {
             try { impl_->replicas[i]->retire_journal(item.id); item.done |= 1u << i; }
             catch (const Unavailable&) {} catch (const Conflict&) {} catch (const RouteChanged&) { item.done = 0; break; }
         }
-        } catch (...) { impl_->garbage.push_front(std::move(item)); throw; }
-        if (item.done == 31) ++completed; else impl_->garbage.push_back(std::move(item));
+        } catch (...) { ++impl_->gc_retries; impl_->garbage.push_front(std::move(item)); throw; }
+        if (item.done == 31) { ++completed; ++impl_->gc_retired; }
+        else { ++impl_->gc_retries; impl_->garbage.push_back(std::move(item)); }
+        if (maintenance) maintenance();
     }
     return completed;
+}
+
+JournalStatus ShardJournal::status() const {
+    return {impl_->checkpoint_lsn, impl_->checkpoint_bytes, impl_->checkpoint_parts,
+            impl_->bytes_since_checkpoint, impl_->live_chunks.size(), impl_->garbage.size(),
+            impl_->gc_attempts, impl_->gc_retired, impl_->gc_retries, !impl_->garbage_parent.empty()};
 }
 
 const std::string& ShardJournal::manifest_id() const noexcept { return impl_->id; }
@@ -1138,7 +1310,7 @@ Tail ShardJournal::current_tail() const {
     impl_->require_active();
     return {impl_->log->id(), impl_->next_log, impl_->log->size(), false};
 }
-Recovery ShardJournal::recover(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& manifest_id) {
+Recovery ShardJournal::recover(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& manifest_id, bool streaming) {
     replicas_valid(replicas); id_valid(manifest_id);
     // Bound timeout amplification across a long Manifest ancestry: probe each
     // physical voter once, then use the reachable subset for THIS recovery.
@@ -1157,10 +1329,10 @@ Recovery ShardJournal::recover(const std::vector<std::shared_ptr<Replica>>& repl
     }
     if (reachable.size() < quorum) throw Unavailable("metadata recovery has fewer than three reachable voters");
     std::set<std::string> ancestors;
-    return recover_generation(reachable, manifest_id, ancestors);
+    return recover_generation(reachable, manifest_id, ancestors, streaming);
 }
 
-Recovery ShardJournal::tail(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& manifest_id, Tail* progress) {
+Recovery ShardJournal::tail(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& manifest_id, Tail* progress, bool streaming) {
     replicas_valid(replicas); id_valid(manifest_id);
     // Probe once so one unreachable voter does not add a timeout per log.
     std::vector<std::shared_ptr<Replica>> reachable;
@@ -1171,12 +1343,12 @@ Recovery ShardJournal::tail(const std::vector<std::shared_ptr<Replica>>& replica
         catch (const Unavailable&) {}
     }
     if (reachable.size() < quorum) throw Unavailable("metadata tail has fewer than three reachable voters");
-    return tail_generation(reachable, manifest_id, progress);
+    return tail_generation(reachable, manifest_id, progress, streaming);
 }
 
 Recovery ShardJournal::tail_incremental(const std::vector<std::shared_ptr<Replica>>& replicas, const std::string& manifest,
                                           TailCursor& cursor, std::uint64_t applied, Tail* progress,
-                                          const std::function<bool(const ControlCommand&)>& interrupt_for_control) {
+                                          const std::function<bool(const ControlCommand&)>& interrupt_for_control, bool streaming) {
     if (replicas.size() < quorum || replicas.size() > 5) throw Unavailable("invalid readable journal quorum");
     for (std::size_t i = 0; i < replicas.size(); ++i) {
         if (!replicas[i]) throw std::invalid_argument("null journal reader");
@@ -1204,7 +1376,7 @@ Recovery ShardJournal::tail_incremental(const std::vector<std::shared_ptr<Replic
         std::size_t end = 13 + records.front().payload.size();
         for (std::size_t i = 1; i < records.size(); ++i) {
             const auto& record = records[i]; end += 13 + record.payload.size();
-            if (record.kind == Kind::Activation || record.kind == Kind::Ready || record.kind == Kind::StagingRef || control_record(record.kind)) continue;
+            if (record.kind == Kind::Activation || record.kind == Kind::Ready || record.kind == Kind::StagingRef || record.kind == Kind::LogBoundary || control_record(record.kind)) continue;
             if (snapshot_set(record.kind)) {
                 auto set = decode_snapshot(record.payload);
                 for (const auto& part : set.parts) if (part.id == manifest || !references.insert(part.id).second) throw Corrupt("duplicate checkpoint part reference");
@@ -1237,7 +1409,7 @@ Recovery ShardJournal::tail_incremental(const std::vector<std::shared_ptr<Replic
             certified = std::max(certified, checkpoint->lsn);
             if (checkpoint->lsn > applied || (!applied && cursor.loaded_checkpoint != checkpoint->end)) {
                 if (segmented) {
-                    result.checkpoint_data = read_snapshot(replicas, *segmented, false);
+                    load_snapshot(result, replicas, *segmented, false, streaming);
                 } else {
                 const auto content = read_prefix(replicas, checkpoint->id); const auto entries = parse(content.bytes);
                 if (entries.size() != 1 || entries.front().kind != Kind::Checkpoint) throw Corrupt("invalid incremental checkpoint");
@@ -1258,8 +1430,20 @@ Recovery ShardJournal::tail_incremental(const std::vector<std::shared_ptr<Replic
             auto [it, inserted] = cursor.logs.try_emplace(log.id);
             auto& position = it->second;
             if (inserted) { position.lsn = log.lsn - 1; position.replica = cursor.preferred_replica % replicas.size(); }
-            const bool single = records.front().kind == Kind::HeaderV5 && !cursor.quorum_read;
-            const auto content = single ? read_one_suffix(replicas, log.id, position, now) : read_suffix(replicas, log.id, position.offset);
+            const bool single = pipelined_header(records.front().kind) && !cursor.quorum_read;
+            const auto boundary = plan.boundaries.find(log.id);
+            if (boundary != plan.boundaries.end()) {
+                if (position.offset > boundary->second.bytes || position.lsn > boundary->second.lsn)
+                    throw Corrupt("sealed boundary would roll back an applied prefix");
+                position.pending.resize(std::min<std::uint64_t>(position.pending.size(), boundary->second.bytes - position.offset));
+                certified = std::max(certified, boundary->second.lsn);
+                position.committed_transport_lsn = std::max(position.committed_transport_lsn, boundary->second.transport);
+            }
+            auto content = single ? read_one_suffix(replicas, log.id, position, now) : read_suffix(replicas, log.id, position.offset);
+            if (boundary != plan.boundaries.end()) {
+                content.bytes.resize(std::min<std::uint64_t>(content.bytes.size(), boundary->second.bytes - position.offset));
+                content.confirmed = std::min<std::uint64_t>(content.confirmed, boundary->second.bytes);
+            }
             if (progress && (log.end <= suffix.confirmed || content.confirmed != 0))
                 *progress = {log.id, i + 1, content.confirmed, suffix.sealed || content.sealed};
             cursor.preferred_replica = position.replica;
@@ -1311,7 +1495,7 @@ Recovery ShardJournal::tail_incremental(const std::vector<std::shared_ptr<Replic
             }
             if (single && next && result.last_lsn < next - 1) break;
         }
-        if ((cursor.quorum_read || records.front().kind != Kind::HeaderV5) && result.last_lsn < certified)
+        if ((cursor.quorum_read || !pipelined_header(records.front().kind)) && result.last_lsn < certified)
             throw Unavailable("incremental tail cannot read a certified prefix");
         cursor.expected_applied = result.last_lsn;
         return result;
@@ -1359,7 +1543,7 @@ Tail ShardJournal::observe_tail(const std::vector<std::shared_ptr<Replica>>& rep
     Tail result;
     std::set<std::string> logs;
     for (std::size_t i = 1; i < records.size(); ++i) {
-        if (records[i].kind == Kind::Activation || records[i].kind == Kind::Ready || snapshot_set(records[i].kind) || records[i].kind == Kind::StagingRef || control_record(records[i].kind)) continue;
+        if (records[i].kind == Kind::Activation || records[i].kind == Kind::Ready || snapshot_set(records[i].kind) || records[i].kind == Kind::StagingRef || records[i].kind == Kind::LogBoundary || control_record(records[i].kind)) continue;
         const auto [lsn, id] = decode_reference(records[i].payload);
         if (records[i].kind == Kind::LogRef) {
             if (!lsn || !logs.insert(id).second) throw Corrupt("invalid observed LogChunk reference");
@@ -1369,7 +1553,12 @@ Tail ShardJournal::observe_tail(const std::vector<std::shared_ptr<Replica>>& rep
     // A prepared root is observable before activation publishes its first log.
     // The caller may grant one activation interval when the ROOT changes; this
     // repeated empty tail must never count as continuing liveness progress.
-    if (result.log_id.empty()) return result;
+    if (result.log_id.empty()) {
+        if (plan.materialized && !plan.activated && std::any_of(records.begin(), records.end(),
+                [](const auto& record) { return record.kind == Kind::StagingRef; }))
+            result.activation_bytes = bytes.size();
+        return result;
+    }
     std::vector<std::uint64_t> lengths;
     capacity = 0; sealed = 0;
     for (const auto& replica : replicas) {

@@ -5,10 +5,29 @@
 #include "fha/fha_fsm.hpp"
 #include "fha/fha_lease.hpp"
 #include <functional>
+#include "common/resource_exhausted.hpp"
 
 namespace chunkstore::fha {
 
+struct CapacityLimits {
+    std::uint64_t fsm_bytes = 0; // Zero disables the estimated live KV budget.
+    std::uint64_t proposal_bytes = 64ULL * 1024 * 1024;
+};
+enum class RecoveryPhase : unsigned { Idle, Electing, CopyingCheckpoint, RestoringCheckpoint, ReplayingLog, Complete, Failed };
+struct RecoveryProgress {
+    RecoveryPhase phase = RecoveryPhase::Idle;
+    std::uint64_t attempts = 0, checkpoint_bytes = 0, checkpoint_processed = 0;
+    std::uint64_t replayed_entries = 0, applied_lsn = 0, target_lsn = 0;
+    std::uint64_t started_ms = 0, updated_ms = 0; // Monotonic process clock; durations only.
+};
 struct InstanceStatus {
+    JournalStatus journal;
+    std::uint64_t ingress_bytes = 0, ingress_rejections = 0; // Set by the RPC owner.
+    KvFsm::Capacity kv;
+    CapacityLimits limits;
+    std::uint64_t pending_proposals = 0, pending_proposal_bytes = 0, reserved_fsm_bytes = 0;
+    std::uint64_t capacity_rejections = 0, recovery_checkpoint_bytes = 0;
+
     // Diagnostic local belief, not a lease or authorization for local reads.
     bool leader = false;
     std::uint64_t slot = 0;
@@ -39,6 +58,7 @@ struct Progress {
     std::uint64_t length = 0;
     bool sealed = false;
     std::uint64_t config_epoch = 0;
+    std::uint64_t activation_bytes = 0;
 };
 
 // FHA consistency instance below KV; owns LOG/manifest and FSM. It is not
@@ -57,6 +77,10 @@ public:
 
     // Explicit initial provisioning; never call this to replace a lost voter.
     using ReplicaFactory = std::function<std::shared_ptr<Replica>(const std::string&)>;
+    void configure_capacity(CapacityLimits limits);
+    // Owner invokes this diagnostics-only observer with scalar snapshots.
+    // Exceptions from observers are ignored and never affect consensus.
+    void configure_recovery_observer(std::function<void(const RecoveryProgress&)> observer);
     void configure_journals(std::vector<std::shared_ptr<Replica>> replicas);
     void configure_membership(std::array<std::string, 5> members, ReplicaFactory factory);
     // The same immutable descriptor is used for retries. Success confirms the
@@ -79,7 +103,7 @@ public:
     void configure_local_checkpoints(std::filesystem::path directory);
     // Non-mutating quorum observation for failure detection, not a read lease.
     std::optional<Progress> observe();
-    // Normal V5 Log tail reads one replica; discovery/recovery retains quorum.
+    // Normal V5/V6 Log tail reads one replica; discovery/recovery retains quorum.
     // A durable membership intent/redirect
     // triggers helper completion; a targeted transfer intent triggers campaign.
     // Checkpoint controls generate local artifacts at the exact apply boundary.

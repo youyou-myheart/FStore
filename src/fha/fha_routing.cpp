@@ -14,7 +14,7 @@ class RoutedStorage::Position final : public Replica {
     struct Pin { std::uint64_t epoch; std::string endpoint; };
     std::map<std::string, Pin> writes_;
     std::shared_ptr<RpcReplica> resolve(const std::string& id, bool mutation) { return resolve_async(id, mutation).get(); }
-    async::Task<std::shared_ptr<RpcReplica>> resolve_async(std::string id, bool mutation) {
+    async::Task<std::shared_ptr<RpcReplica>> resolve_async(std::string id, bool mutation, bool probe = false) {
         const auto& route = owner_.route(id);
         // An owner can install new routes while this coroutine is suspended.
         // Keep the endpoint and epoch from the same resolution throughout.
@@ -36,7 +36,8 @@ class RoutedStorage::Position final : public Replica {
                 if (missing.size() != spare.size() || found == missing.end()) throw Conflict("Paxos routing requires bound membership identities");
                 endpoint = spare.at(found - missing.begin());
                 if (!mutation) {
-                    const auto head = co_await owner_.transport(endpoint, epoch)->head_async(id);
+                    auto transport = owner_.transport(endpoint, epoch);
+                    const auto head = co_await (probe ? transport->probe_head_async(id) : transport->head_async(id));
                     if (!head.sealed) throw Conflict("only terminal Paxos archives may follow PG replacement positions");
                 }
             }
@@ -61,10 +62,10 @@ public:
     Head head(const std::string& id) override { return head_async(id).get(); }
     RangeView read_range(const std::string& id, std::uint64_t offset, std::uint64_t length) override { return read_range_async(id, offset, length).get(); }
     template<class Call>
-    auto invoke_async(std::string id, bool mutation, Call call, const char* read_error = nullptr)
+    auto invoke_async(std::string id, bool mutation, Call call, const char* read_error = nullptr, bool probe = false)
         -> decltype(call(std::declval<RpcReplica&>())) {
         std::exception_ptr error;
-        try { auto transport = co_await resolve_async(id, mutation); co_return co_await call(*transport); }
+        try { auto transport = co_await resolve_async(id, mutation, probe); co_return co_await call(*transport); }
         catch (const Conflict&) { error = std::current_exception(); }
         co_await owner_.refresh_async(id);
         if (read_error) throw Unavailable(read_error);
@@ -87,6 +88,12 @@ public:
     }
     async::Task<Head> head_async(std::string id) override {
         co_return co_await invoke_async(id, false, [&](auto& transport) { return transport.head_async(id); }, "metadata head position has a stale or fenced PG epoch");
+    }
+    async::Task<Head> probe_head_async(std::string id) override {
+        co_return co_await invoke_async(id, false, [&](auto& transport) { return transport.probe_head_async(id); }, "metadata probe position has a stale or fenced PG epoch", true);
+    }
+    async::Task<View> probe_read_async(std::string id) override {
+        co_return co_await invoke_async(id, false, [&](auto& transport) { return transport.probe_read_async(id); }, "metadata snapshot probe position has a stale or fenced PG epoch", true);
     }
     async::Task<RangeView> read_range_async(std::string id, std::uint64_t offset, std::uint64_t length) override {
         co_return co_await invoke_async(id, false, [&](auto& transport) { return transport.read_range_async(id, offset, length); }, "metadata range position has a stale PG epoch");

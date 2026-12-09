@@ -21,6 +21,8 @@ public:
     std::atomic<unsigned> drop_accept_acks{0};
     std::atomic<unsigned> drop_prepare_acks{0};
     std::atomic<unsigned> create_calls{0}, write_calls{0};
+    bool cooling = false;
+    unsigned probes = 0;
     std::atomic<int> reject_chosen_slot{-1};
     struct Attempt { unsigned type; std::uint64_t offset; std::string bytes; };
     bool trace_writes = false, forbid_reads_between_prepare_and_accept = false;
@@ -35,11 +37,15 @@ public:
         if (!inserted && entry->second.capacity != capacity) throw Conflict("capacity mismatch");
     }
     View read(const std::string& id) override {
+        if (cooling) throw CoolingDown("cached transport failure");
         available(); std::lock_guard lock(mutex_);
         if (forbid_reads_between_prepare_and_accept && prepared_) throw Unavailable("unexpected read between Prepare and Accept");
         const auto found = chunks_.find(id);
         if (found == chunks_.end()) throw NotFound("missing");
         return found->second;
+    }
+    chunkstore::async::Task<View> probe_read_async(std::string id) override {
+        ++probes; cooling = false; co_return read(id);
     }
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) override {
         ++write_calls;
@@ -657,6 +663,27 @@ void intervening_chosen_record_requires_a_new_prepare() {
     }
 }
 
+void recovery_probe_preserves_quorum_and_validation() {
+    for (unsigned fault = 0; fault < 3; ++fault) {
+        Cluster c; PaxosRoot root(c.replicas, "root", "primary"); root.bootstrap(); root.propose(0, "chosen");
+        c.nodes[0]->cooling = c.nodes[1]->cooling = true;
+        check(root.observe() == RootEntry{0, "chosen"}, "healthy quorum should not need a probe");
+        check(!c.nodes[0]->probes && !c.nodes[1]->probes, "healthy quorum bypassed cooldown");
+        c.nodes[0]->cooling = c.nodes[1]->cooling = false;
+        c.nodes[0]->down = c.nodes[1]->down = true;
+        if (fault == 1) c.nodes[2]->lose("root");
+        if (fault == 2) c.nodes[2]->corrupt("root");
+        const auto creates = c.nodes[2]->create_calls.load(), writes = c.nodes[2]->write_calls.load();
+        c.nodes[2]->cooling = true;
+        if (!fault) check(root.observe() == RootEntry{0, "chosen"}, "cooled live quorum could not recover");
+        if (fault == 1) unit::expect<Unavailable>([&] { root.observe(); });
+        if (fault == 2) unit::expect<Corrupt>([&] { root.observe(); });
+        check(c.nodes[2]->probes == 1, "quorum recovery must probe a cooled voter only once");
+        check(c.nodes[2]->create_calls == creates && c.nodes[2]->write_calls == writes,
+              "read probe recreated or rewrote Paxos history");
+    }
+}
+
 void missing_prepare_reply_cannot_supply_an_accept_offset() {
     Cluster c; PaxosRoot root(c.replicas, "root", "primary"); root.bootstrap();
     for (auto& node : c.nodes) node->trace_writes = true;
@@ -673,6 +700,7 @@ void missing_prepare_reply_cannot_supply_an_accept_offset() {
 }
 int main() {
     return unit::run({{"accept_uses_each_prepares_end_without_another_read", accept_uses_each_prepares_end_without_another_read},
+        {"recovery_probe_preserves_quorum_and_validation", recovery_probe_preserves_quorum_and_validation},
         {"intervening_chosen_record_requires_a_new_prepare", intervening_chosen_record_requires_a_new_prepare},
         {"missing_prepare_reply_cannot_supply_an_accept_offset", missing_prepare_reply_cannot_supply_an_accept_offset},
         {"transfer_writes_excluded_voter_but_does_not_count_it", transfer_writes_excluded_voter_but_does_not_count_it},

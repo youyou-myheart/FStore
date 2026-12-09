@@ -63,6 +63,8 @@ void complete(google::protobuf::Closure* done, rpc::Status& status, Operation op
     brpc::ClosureGuard guard(done);
     try {
         operation();
+    } catch (const chunkstore::ResourceExhausted& e) {
+        fail(status, rpc::RESOURCE_EXHAUSTED, e.what());
     } catch (const chunkstore::RestoreConflict& e) {
         fail(status, rpc::RESTORE_CONFLICT, e.what());
     } catch (const chunkstore::RepairConflict& e) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fha/fha_storage.hpp"
+#include "fha/fha_snapshot.hpp"
 
 #include <map>
 #include <array>
@@ -18,10 +19,13 @@ public:
     virtual ~Fsm() = default;
     virtual void validate(std::string_view command) const = 0;
     virtual void apply(std::uint64_t lsn, std::string_view command) = 0;
-    using SnapshotSink = std::function<void(std::string_view)>;
+    using SnapshotSink = fha::SnapshotSink;
     virtual std::string snapshot() const = 0;
     virtual void snapshot_to(const SnapshotSink& sink) const { const auto bytes = snapshot(); sink(bytes); }
     virtual void restore(std::uint64_t lsn, std::string_view snapshot) = 0;
+    // Compatibility fallback for custom FSMs. KvFsm consumes fragments without
+    // allocating a full serialized image and publishes only after validation.
+    virtual void restore_from(std::uint64_t lsn, std::uint64_t bytes, const SnapshotSource& source);
     virtual std::uint64_t last_applied() const = 0;
 };
 
@@ -51,6 +55,17 @@ void validate_set(std::string_view command);
 
 class KvFsm final : public Fsm {
 public:
+    struct Capacity {
+        std::uint64_t keys = 0, key_bytes = 0, value_bytes = 0;
+        std::uint64_t dedup_keys = 0, dedup_bytes = 0;
+        std::uint64_t estimated_bytes = 0, retry_identity_bytes = 0;
+    };
+    // An admission estimate, not allocator RSS: payload plus 128 bytes/key.
+    static constexpr std::uint64_t estimated_entry_overhead = 128;
+    Capacity capacity() const;
+    // Atomic net growth, without credits for other pending deletes. When proposals overlap, reserve the
+    // entire Put footprint so an earlier delete cannot cause over-admission.
+    std::uint64_t reservation(std::string_view command, bool pending) const;
     // In-memory partitioning; not an FHA shard or a persisted routing choice.
     static constexpr std::size_t bucket_count = 64;
     static std::size_t bucket_index(std::string_view key) noexcept;
@@ -66,6 +81,7 @@ public:
     // restore(0, {}) resets the initial empty state. Every other restore must
     // supply a complete snapshot whose embedded LSN matches the argument.
     void restore(std::uint64_t lsn, std::string_view snapshot) override;
+    void restore_from(std::uint64_t lsn, std::uint64_t bytes, const SnapshotSource& source) override;
     std::uint64_t last_applied() const override;
     std::optional<std::string> get(std::string_view key) const;
     // Byte-ordered prefix scan. nullopt starts at the first matching key;
@@ -86,6 +102,7 @@ private:
     const std::thread::id owner_;
     Buckets buckets_;
     std::size_t size_ = 0;
+    std::uint64_t key_bytes_ = 0, value_bytes_ = 0, dedup_keys_ = 0, dedup_bytes_ = 0;
     std::uint64_t last_applied_ = 0;
     std::string last_command_;
 };

@@ -94,8 +94,78 @@ void idle_wait_does_not_busy_loop() {
     check(cpu() - before < 20000000, "bounded polling kept a CPU busy during an idle wait");
     check(destroyed == 1, "idle completion escaped its owner");
 }
+void inbox_mpsc_fifo_and_timed_wakeup() {
+    struct Node { Node* next = nullptr; unsigned producer = 0, sequence = 0; };
+    chunkstore::MpscInbox<Node> inbox;
+    constexpr unsigned producers = 8, count = 10000;
+    std::vector<std::vector<Node>> nodes(producers, std::vector<Node>(count));
+    std::vector<std::jthread> threads;
+    for (unsigned p = 0; p < producers; ++p) threads.emplace_back([&, p] {
+        for (unsigned i = 0; i < count; ++i) {
+            auto& n = nodes[p][i]; n.producer = p; n.sequence = i; inbox.push(&n);
+            if (!(i % 17)) std::this_thread::yield();
+        }
+    });
+    std::vector<unsigned> next(producers);
+    unsigned received = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (received < producers * count) {
+        auto* batch = inbox.take();
+        if (!batch) {
+            check(std::chrono::steady_clock::now() < deadline, "inbox lost a final wakeup");
+            inbox.wait(deadline); continue;
+        }
+        while (batch) {
+            check(batch->sequence == next[batch->producer]++, "inbox lost FIFO or duplicated a node");
+            ++received; batch = batch->next;
+        }
+    }
+    threads.clear();
+    // Consume the coalesced token left by a consumer that never had to sleep.
+    inbox.wait(std::chrono::steady_clock::now());
+    inbox.wait(std::chrono::steady_clock::time_point::min());
+    const auto before = std::chrono::steady_clock::now();
+    inbox.wait(before + std::chrono::milliseconds(10));
+    check(std::chrono::steady_clock::now() >= before + std::chrono::milliseconds(10), "inbox returned before its deadline");
+    std::jthread wake([&] { std::this_thread::sleep_for(std::chrono::milliseconds(10)); inbox.notify(); });
+    inbox.wait(std::chrono::steady_clock::time_point::max());
+    check(!inbox.take(), "shutdown notification manufactured a request");
+}
+void inbox_notifications_between_empty_check_and_wait() {
+    struct Node { Node* next = nullptr; unsigned sequence = 0; } node;
+    chunkstore::MpscInbox<Node> inbox;
+    std::atomic<unsigned> phase{0};
+    constexpr unsigned rounds = 10000;
+    std::jthread producer([&] {
+        for (unsigned i = 0; i < rounds; ++i) {
+            while (phase.load(std::memory_order_acquire) != i * 3 + 1) std::this_thread::yield();
+            node.sequence = i; inbox.push(&node);
+            phase.store(i * 3 + 2, std::memory_order_release);
+            while (phase.load(std::memory_order_acquire) < i * 3 + 3) std::this_thread::yield();
+        }
+    });
+    bool correct = true;
+    for (unsigned i = 0; i < rounds; ++i) {
+        correct &= inbox.take() == nullptr;
+        phase.store(i * 3 + 1, std::memory_order_release);
+        while (phase.load(std::memory_order_acquire) != i * 3 + 2) std::this_thread::yield();
+        // Publication happened after our empty check and before the actual
+        // wait. A past deadline must still consume the pending notification.
+        inbox.wait(std::chrono::steady_clock::time_point::min());
+        auto* value = inbox.take();
+        correct &= value == &node && node.sequence == i;
+        phase.store(i * 3 + 3, std::memory_order_release);
+    }
+    producer.join();
+    check(correct, "notification between empty check and wait was lost");
+    const auto begin = std::chrono::steady_clock::now();
+    inbox.wait(begin + std::chrono::milliseconds(5));
+    check(std::chrono::steady_clock::now() >= begin + std::chrono::milliseconds(5), "pending token was not consumed");
+}
 }
 int main() { return unit::run({{"eager_move_errors_and_affinity", eager_move_errors_and_affinity},
     {"foreign_notifications_and_abandoned_task_drain", foreign_notifications_and_abandoned_task_drain},
     {"concurrent_and_reentrant_loop", concurrent_and_reentrant_loop},
-    {"idle_wait_does_not_busy_loop", idle_wait_does_not_busy_loop}}); }
+    {"idle_wait_does_not_busy_loop", idle_wait_does_not_busy_loop},
+    {"inbox MPSC FIFO, deadline and shutdown", inbox_mpsc_fifo_and_timed_wakeup},
+    {"inbox notification before wait", inbox_notifications_between_empty_check_and_wait}}); }

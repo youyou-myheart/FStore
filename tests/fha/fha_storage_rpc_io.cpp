@@ -1,4 +1,5 @@
 #include "fha/fha_storage_rpc.hpp"
+#include "fha/fha_paxos.hpp"
 #include "common/metaspace.hpp"
 #include "support/unit.hpp"
 
@@ -33,7 +34,7 @@ struct Directory {
     ~Directory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
 };
 
-// Only this test executable wraps fsync. The gate pauses an actual durability
+// Only this test executable wraps fsync/fdatasync. The gate pauses an actual durability
 // boundary, testing scheduling/lifetime invariants, not simulated performance.
 struct SyncGate {
     std::mutex mutex;
@@ -56,6 +57,7 @@ struct SyncGate {
         std::lock_guard lock(mutex); armed.store(false); released = true; changed.notify_all();
     }
 } gate;
+std::atomic<bool> fail_group_sync{false};
 struct GateScope {
     GateScope() { gate.arm(); }
     ~GateScope() { gate.release(); }
@@ -265,7 +267,7 @@ void concurrent_producers_reuse_all_descriptor_words() {
 
 void ordered_journal_appends_never_create_holes() {
     Node node({2, 32, 32 * 1024 * 1024}); fha::RpcReplica peer(node.endpoint);
-    peer.create_journal("ordered", 4096);
+    peer.create_journal("blocked-ordered", 4096);
     std::array<WriteCall, 16> calls;
     std::array<std::string, 16> data;
     std::string expected;
@@ -273,22 +275,33 @@ void ordered_journal_appends_never_create_holes() {
         data[i] = i ? std::string(4, static_cast<char>('a' + i)) : "FJM1";
         expected += data[i];
     }
-    for (unsigned i = 15; i; --i) calls[i].start(node, "ordered", i * 4, data[i], 3000, 2000);
+    for (unsigned i = 15; i; --i) calls[i].start(node, "blocked-ordered", i * 4, data[i], 3000, 2000);
     pending(node, 15);
-    check(peer.head("ordered").length == 0, "out-of-order tail created a hole");
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    while (node.service.io_stats().ordered_waiting != 15 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
+    check(node.service.io_stats().ordered_waiting == 15, "tails did not reach owner gap queue");
+    check(peer.head("blocked-ordered").length == 0, "out-of-order tail created a hole");
     for (unsigned i = 1; i < calls.size(); ++i)
         check(calls[i].future.wait_for(0ms) != std::future_status::ready, "tail completed before prefix");
-    calls[0].start(node, "ordered", 0, data[0], 3000, 2000);
+    {
+        GateScope sync;
+        calls[0].start(node, "blocked-ordered", 0, data[0], 3000, 2000);
+        gate.wait(1);
+        for (auto& call : calls) check(call.future.wait_for(0ms) != std::future_status::ready, "group replied before fsync completed");
+        check(node.service.io_stats().group_commits == 0, "group published success before durability");
+    }
     for (auto& call : calls) call.status(wire::OK);
-    check(peer.read("ordered").data == expected, "reordering lost or rearranged bytes");
+    check(node.service.io_stats().group_commits == 1 && node.service.io_stats().grouped_requests == 16,
+          "queued consecutive appends did not share one durable group");
+    check(peer.read("blocked-ordered").data == expected, "reordering lost or rearranged bytes");
     WriteCall duplicate, overlap, expired, strict, forbidden;
-    duplicate.start(node, "ordered", 0, data[0], 3000, 1000); duplicate.status(wire::OK);
-    overlap.start(node, "ordered", 1, data[0], 3000, 1000); overlap.status(wire::CONFLICT);
-    expired.start(node, "ordered", 68, "tail", 3000, 30); expired.status(wire::UNAVAILABLE);
-    check(peer.head("ordered").length == 64, "gap timeout published the missing region");
-    peer.write("ordered", 64, "head");
-    check(peer.head("ordered").length == 68, "expired tail resurrected after prefix arrived");
-    strict.start(node, "ordered", 72, "tail"); strict.status(wire::CONFLICT);
+    duplicate.start(node, "blocked-ordered", 0, data[0], 3000, 1000); duplicate.status(wire::OK);
+    overlap.start(node, "blocked-ordered", 1, data[0], 3000, 1000); overlap.status(wire::CONFLICT);
+    expired.start(node, "blocked-ordered", 68, "tail", 3000, 30); expired.status(wire::UNAVAILABLE);
+    check(peer.head("blocked-ordered").length == 64, "gap timeout published the missing region");
+    peer.write("blocked-ordered", 64, "head");
+    check(peer.head("blocked-ordered").length == 68, "expired tail resurrected after prefix arrived");
+    strict.start(node, "blocked-ordered", 72, "tail"); strict.status(wire::CONFLICT);
     peer.create_paxos("paxos-ordering-forbidden", 4096);
     forbidden.start(node, "paxos-ordering-forbidden", 0, "FHP1", 3000, 1000);
     forbidden.status(wire::CONFLICT);
@@ -303,20 +316,81 @@ void invalid_executor_configuration() {
                                fha::MetaIoOptions{1, 1, 1, 65}, fha::MetaIoOptions{1, 1, 1, 0, 1001}})
         unit::expect<std::invalid_argument>([&] { fha::MetaService service(directory.path, {}, options); });
 }
+void group_sync_failure_never_acknowledges_a_member() {
+    Node node({2, 32, 32 * 1024 * 1024}); fha::RpcReplica peer(node.endpoint);
+    peer.create_journal("failed-group", 4096);
+    std::array<WriteCall, 4> calls;
+    for (unsigned i = 3; i; --i) calls[i].start(node, "failed-group", i * 4, "data", 3000, 2000);
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    while (node.service.io_stats().ordered_waiting != 3 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
+    check(node.service.io_stats().ordered_waiting == 3, "failure fixture did not queue suffix");
+    struct Fail { Fail() { fail_group_sync = true; } ~Fail() { fail_group_sync = false; } } fail;
+    calls[0].start(node, "failed-group", 0, "FJM1", 3000, 2000);
+    for (auto& call : calls) call.status(wire::UNAVAILABLE);
+    check(node.service.io_stats().group_commits == 0, "failed sync counted as a committed group");
+    unit::expect<fha::Unavailable>([&] { peer.head("failed-group"); });
+    pending(node, 0);
+}
+
+void recovered_voter_cooldown_must_not_hide_a_live_quorum() {
+    std::array<std::unique_ptr<Node>, 5> nodes;
+    std::vector<std::shared_ptr<fha::Replica>> voters;
+    for (auto& node : nodes) {
+        node = std::make_unique<Node>(fha::MetaIoOptions{1, 16, 32 * 1024 * 1024});
+        voters.push_back(std::make_shared<fha::RpcReplica>(node->endpoint, 500));
+    }
+    const std::string root = "cooldown-root";
+    fha::PaxosRoot initial(voters, root, "original", 8192);
+    initial.bootstrap(); initial.propose(0, "chosen-manifest");
+    nodes[0]->server.Stop(0); nodes[0]->server.Join();
+    nodes[1]->server.Stop(0); nodes[1]->server.Join();
+
+    auto recovering = std::make_shared<fha::RpcReplica>(nodes[2]->endpoint, 50);
+    voters[2] = recovering;
+    recovering->create_journal("blocked-recovered-voter", 8192);
+    WriteCall blocked;
+    {
+        GateScope hold;
+        blocked.start(*nodes[2], "blocked-recovered-voter", 0, "FJM1-durable");
+        gate.wait(1);
+        // A real deadline expires behind another fsync on the same fixed
+        // owner. No Paxos bytes are modified by this blocked operation.
+        unit::expect<fha::Unavailable>([&] { recovering->head(root); });
+    }
+    blocked.status(wire::OK); pending(*nodes[2], 0);
+    unit::expect<fha::Unavailable>([&] { recovering->head(root); }); // Still locally cooled down.
+    std::array<std::uint64_t, 3> lengths;
+    for (unsigned i = 2; i < 5; ++i) lengths[i - 2] = nodes[i]->service.store().head(root).length;
+    fha::PaxosRoot reader(voters, root, "successor", 8192);
+    const auto chosen = reader.observe();
+    check(chosen && chosen->slot == 0 && chosen->manifest_id == "chosen-manifest",
+          "a recovered third voter was excluded by stale transport cooldown");
+    for (unsigned i = 2; i < 5; ++i)
+        check(nodes[i]->service.store().head(root).length == lengths[i - 2], "fresh quorum observation wrote voting history");
+    check(reader.propose(1, "next-manifest").manifest_id == "next-manifest", "recovered quorum could not elect");
+    nodes[2]->server.Stop(0); nodes[2]->server.Join();
+    unit::expect<fha::Unavailable>([&] { reader.observe(); }); // Two actual replies still cannot form quorum.
+}
 } // namespace
 
 extern "C" int __real_fsync(int);
-extern "C" int __wrap_fsync(int fd) {
-    if (gate.armed.load()) {
+extern "C" int __real_fdatasync(int);
+static int intercepted_sync(int fd, int (*real)(int)) {
+    if (gate.armed.load() || fail_group_sync.load()) {
         char link[64], path[4096];
         const int size = std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
         const auto count = size > 0 ? ::readlink(link, path, sizeof(path)) : -1;
+        if (count > 0 && fail_group_sync.load() && std::string_view(path, count).find("/failed-group.") != std::string_view::npos) {
+            errno = EIO; return -1;
+        }
         if (count > 0 && std::string_view(path, count).find("/blocked-") != std::string_view::npos && !gate.enter()) {
             errno = ETIMEDOUT; return -1;
         }
     }
-    return __real_fsync(fd);
+    return real(fd);
 }
+extern "C" int __wrap_fsync(int fd) { return intercepted_sync(fd, __real_fsync); }
+extern "C" int __wrap_fdatasync(int fd) { return intercepted_sync(fd, __real_fdatasync); }
 int main() {
     if (bthread_setconcurrency(8) != 0) return 1;
     return unit::run({
@@ -327,6 +401,8 @@ int main() {
         {"coroutine timeout preserves live server request", coroutine_timeout_keeps_server_request_alive},
         {"concurrent producers reuse all descriptor bitmap words", concurrent_producers_reuse_all_descriptor_words},
         {"ordered journal appends, gaps, expiry and Paxos separation", ordered_journal_appends_never_create_holes},
+        {"group sync failure rejects every request", group_sync_failure_never_acknowledges_a_member},
+        {"recovered voter cooldown cannot hide a live quorum", recovered_voter_cooldown_must_not_hide_a_live_quorum},
         {"invalid executor configuration", invalid_executor_configuration},
     });
 }

@@ -9,6 +9,7 @@ enum Code {
   UNAVAILABLE = 3;
   CORRUPT = 4;
   NOT_FOUND = 5;
+  RESOURCE_EXHAUSTED = 6;
 }
 message Status { Code code = 1; string message = 2; }
 message CreateRequest { string space = 1; string chunk_id = 2; uint64 capacity = 3; optional uint32 pg_id = 4; bool journal = 5; bool paxos = 6; uint64 pg_epoch = 7; }

@@ -194,7 +194,7 @@ SDK 会先校验整批回复的 ID、游标、Space ID 与规格一致性，再�
 
 默认 FHA 模式将 Space/PG、节点与盘、修复状态作为一个配置快照提交到 KV。配置 shard 的主节点接受管理命令，备节点通过 FHA 重建 Store 投影及本地 `configuration.pb` 备份，不再分别手工创建 Space。`topology.pb` / `spaces.pb` 只保留迁移前文件和所有权标记；不能用它们独立恢复写服务。Blob 保存的 Space 身份/规格与投影不一致时，续分配和定位拒绝服务。查询投影允许落后；当前仍禁止全部 PG 解绑。分片布局、首次导入和配置备份的边界见 [FHA 说明](fha.md)。
 
-FSM 的 Batch Set 最多 4096 个不同 key，整个命令受 metadata Chunk 容量限制。日志可滚动，但 checkpoint 当前必须装入单个最大 8 MiB 的 Chunk，编码也占空间；逐 Chunk 清单和去重记录持续增长，尚无多 Chunk checkpoint 或记录回收，不能把它作为无界 Blob 目录使用。
+FSM 的 Batch Set 最多 4096 个不同 key，整个命令受 metadata Chunk 容量限制。日志支持滚动和基于持久化 Checkpoint 的 GC；Checkpoint 已分段写入多个 Chunk，去重记录默认保留 24 小时。FSM 仍在内存中，恢复仍需要完整 Checkpoint image 和重建 map 的空间，不能当作无界 Blob 目录。容量统计与提交前限额见 [容量保护](capacity.md)。
 
 Space 目录有独立 revision。创建、绑定、解绑支持末尾 `--expected-revision=N`，从 `spaces/space/pg-pool` 查询该版本。序号段预留不改变配置版本。
 

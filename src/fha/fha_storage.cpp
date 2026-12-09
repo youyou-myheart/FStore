@@ -17,6 +17,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace chunkstore::fha {
@@ -58,6 +59,14 @@ void sync(int fd) {
     do { result = ::fsync(fd); } while (result < 0 && errno == EINTR);
     if (result < 0) io_error("sync metadata file");
 }
+// A frame (including its seal flag) is file data. fdatasync also persists
+// retrieval metadata such as the extended file length. Namespace publication,
+// xattr kind markers and retirement/fence metadata continue to use full fsync.
+void data_sync(int fd) {
+    int result;
+    do { result = ::fdatasync(fd); } while (result < 0 && errno == EINTR);
+    if (result < 0) io_error("sync metadata record data");
+}
 bool kind_mark(int fd, const char* attribute) {
     char value = 0;
     const auto n = ::fgetxattr(fd, attribute, &value, 1);
@@ -75,6 +84,23 @@ void write_all(int fd, std::uint64_t offset, std::string_view bytes) {
         if (count < 0) io_error("write metadata frame");
         if (!count) throw Unavailable("metadata write made no progress");
         bytes.remove_prefix(static_cast<std::size_t>(count)); offset += count;
+    }
+}
+void write_vectors(int fd, std::uint64_t offset, std::span<iovec> parts) {
+    while (!parts.empty()) {
+        const auto written = ::pwritev(fd, parts.data(), static_cast<int>(parts.size()), static_cast<off_t>(offset));
+        if (written < 0 && errno == EINTR) continue;
+        if (written < 0) io_error("write metadata vectors");
+        if (!written) throw Unavailable("metadata vector write made no progress");
+        offset += written;
+        auto remaining = static_cast<std::size_t>(written);
+        while (!parts.empty() && remaining >= parts.front().iov_len) {
+            remaining -= parts.front().iov_len; parts = parts.subspan(1);
+        }
+        if (remaining) {
+            parts.front().iov_base = static_cast<char*>(parts.front().iov_base) + remaining;
+            parts.front().iov_len -= remaining;
+        }
     }
 }
 void read_all(int fd, std::uint64_t offset, char* data, std::size_t size) {
@@ -245,6 +271,11 @@ struct FileReplica::Impl {
         Anchors anchors{};
         struct stat stamp{};
         std::uint64_t used = 0;
+        // A bounded, already checksummed small range. Inline storage belongs
+        // to the same lifetime as the startup-allocated descriptor array.
+        std::array<char, 4096> range{};
+        std::uint64_t range_offset = 0;
+        std::size_t range_size = 0;
     };
     struct alignas(64) Bucket {
         std::recursive_mutex mutex;
@@ -264,6 +295,7 @@ struct FileReplica::Impl {
         PGState state;
     };
     std::array<PGSlot, metaspace::pg_count> pgs;
+    std::shared_ptr<DiskCapacity> capacity; // Cold control state; preserve the public hot object layout.
     Bucket& bucket(const std::string& id) { return buckets[metadata_bucket(id)]; }
     PGSlot& pg_slot(std::uint32_t pg) { return pgs.at(pg - metaspace::pg_begin); }
     // std::shared_mutex is not recursive. Keep a stack-only TLS chain so RPC
@@ -372,7 +404,7 @@ struct FileReplica::Impl {
             item->stamp.st_mtim.tv_nsec == st.st_mtim.tv_nsec && item->stamp.st_ctim.tv_sec == st.st_ctim.tv_sec &&
             item->stamp.st_ctim.tv_nsec == st.st_ctim.tv_nsec) { item->used = ++cache_tick; return *item; }
         if (!item) item = &*std::min_element(cache.begin(), cache.end(), [](const auto& a, const auto& b) { return a.used < b.used; });
-        item->id[0] = 0;
+        item->id[0] = 0; item->range_size = 0;
         if (item->file.fd >= 0) ::close(item->file.fd);
         item->file.fd = -1;
         item->file.fd = open(id); item->anchors = {}; item->magic = {};
@@ -566,6 +598,11 @@ std::size_t FileReplica::metadata_bucket(std::string_view id) noexcept {
 
 FileReplica::FileReplica(const fs::path& directory, bool pg_layout) : impl_(std::make_unique<Impl>(directory, pg_layout)) {}
 FileReplica::~FileReplica() = default;
+void FileReplica::configure_capacity(std::shared_ptr<DiskCapacity> capacity) { impl_->capacity = std::move(capacity); }
+DiskCapacity::Status FileReplica::capacity_status() const { return impl_->capacity ? impl_->capacity->status() : DiskCapacity::Status{}; }
+DiskCapacity::Reservation FileReplica::reserve_disk(std::uint64_t bytes) {
+    return impl_->capacity ? impl_->capacity->reserve(bytes) : DiskCapacity::Reservation{};
+}
 
 void FileReplica::create(const std::string& id, std::uint64_t capacity) { create_impl(id, capacity, false); }
 void FileReplica::create_paxos(const std::string& id, std::uint64_t capacity) { create_impl(id, capacity, true); }
@@ -589,6 +626,7 @@ void FileReplica::create_impl(const std::string& id, std::uint64_t capacity, boo
     } catch (const NotFound&) {}
     const auto directory = impl_->chunk_directory(id);
     if (impl_->paxos_guard(id)) throw Conflict("lost Paxos history cannot be recreated; allocate a new root");
+    auto space = reserve_disk(4096);
     const auto temporary = id + ".creating", destination = id + ".meta";
     std::array<char, file_header_size> header{};
     std::memcpy(header.data(), file_magic.data(), file_magic.size());
@@ -642,10 +680,17 @@ RangeView FileReplica::read_range(const std::string& id, std::uint64_t offset, s
     RangeView result{cached.head.capacity, cached.head.length, offset, cached.head.sealed, {}};
     result.data.resize(count);
     if (!count) return result;
+    if (offset >= cached.range_offset && offset - cached.range_offset <= cached.range_size &&
+        count <= cached.range_size - (offset - cached.range_offset)) {
+        // cached() has just checked inode, size, mtime and ctime. Append-only
+        // mutations retain this immutable prefix; replacement reloads clear it.
+        std::memcpy(result.data.data(), cached.range.data() + offset - cached.range_offset, count);
+        return result;
+    }
     auto position = cached.anchors[offset / anchor_stride].physical;
     // Read adjacent frame header/payload/trailer in one bounded syscall. The
     // entire intersecting frame is still checksummed, including unrequested
-    // payload bytes. No payload cache survives this operation.
+    // payload bytes. Only a fully validated small range may enter the cache.
     struct Reader {
         int fd;
         std::uint64_t end, begin = 0, loaded = 0;
@@ -685,6 +730,10 @@ RangeView FileReplica::read_range(const std::string& id, std::uint64_t offset, s
             position += frame_header_size + size + frame_trailer_size;
         }
     } catch (...) { impl_->failed = true; throw; }
+    if (count <= cached.range.size()) {
+        std::memcpy(cached.range.data(), result.data.data(), count);
+        cached.range_offset = offset; cached.range_size = count;
+    }
     return result;
 }
 
@@ -714,11 +763,16 @@ void FileReplica::write(const std::string& id, std::uint64_t offset, std::string
     std::array<char, frame_trailer_size> trailer{};
     put32(trailer.data(), crc32c(data, crc32c(std::string_view(header.data(), 28))));
     std::memcpy(trailer.data() + 4, "DONE", 4);
+    auto space = reserve_disk(data.empty() ? 0 : data.size() + frame_header_size + frame_trailer_size);
     Impl::Mutation mutation(*impl_);
-    write_all(cached.file.fd, cached.disk_end, view(header));
-    write_all(cached.file.fd, cached.disk_end + header.size(), data);
-    write_all(cached.file.fd, cached.disk_end + header.size() + data.size(), view(trailer));
-    sync(cached.file.fd);
+    // Preserve the frame and retry boundaries, while writing the complete
+    // header/payload/trailer with one syscall in the normal (non-short) case.
+    std::array<iovec, 3> vectors{{
+        {header.data(), header.size()},
+        {const_cast<char*>(data.data()), data.size()},
+        {trailer.data(), trailer.size()}}};
+    write_vectors(cached.file.fd, cached.disk_end, vectors);
+    data_sync(cached.file.fd);
     // Publish only after durability. A failed syscall keeps the entire store
     // latched until restart, including all cached logical lengths.
     index_frame(cached.anchors, offset, data.size(), cached.disk_end);
@@ -730,6 +784,50 @@ void FileReplica::write(const std::string& id, std::uint64_t offset, std::string
     if (magic == "FJM1" || (offset == 0 && data.empty() && journal_mark(cached.file.fd)))
         impl_->bucket(id).journals[metaspace::pg(id)][id] = cached.head;
     if (magic == "FHP1") impl_->bucket(id).roots[metaspace::pg(id)][id] = cached.head;
+    mutation.commit();
+}
+
+void FileReplica::append_batch(const std::string& id, std::span<const Append> requests) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { append_batch(id, requests); });
+    valid_id(id);
+    if (requests.empty() || requests.size() > 128) throw std::invalid_argument("journal group requires 1..128 requests");
+    Impl::ChunkGuard lock(*impl_, id); impl_->available();
+    auto& cached = impl_->cached(id);
+    if (cached.head.sealed ||
+        (std::string_view(cached.magic.data(), cached.magic.size()) != "FJM1" && !journal_mark(cached.file.fd)) || impl_->paxos_guard(id))
+        throw Conflict("group append requires an open registered journal");
+    auto end = cached.head.length;
+    for (const auto& request : requests) {
+        if (request.offset != end || request.data.empty() || request.data.size() > cached.head.capacity - end)
+            throw Conflict("group append must be continuous and within capacity");
+        end += request.data.size();
+    }
+    std::array<std::array<char, frame_header_size>, 128> headers{};
+    std::array<std::array<char, frame_trailer_size>, 128> trailers{};
+    std::array<iovec, 384> vectors;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        const auto& r = requests[i]; auto& header = headers[i]; auto& trailer = trailers[i];
+        std::memcpy(header.data(), frame_magic.data(), frame_magic.size());
+        put64(header.data() + 8, r.offset); put64(header.data() + 16, r.data.size());
+        put32(header.data() + 28, crc32c(std::string_view(header.data(), 28)));
+        put32(trailer.data(), crc32c(r.data, crc32c(std::string_view(header.data(), 28))));
+        std::memcpy(trailer.data() + 4, "DONE", 4);
+        vectors[3 * i] = {header.data(), header.size()};
+        vectors[3 * i + 1] = {const_cast<char*>(r.data.data()), r.data.size()};
+        vectors[3 * i + 2] = {trailer.data(), trailer.size()};
+    }
+    auto space = reserve_disk(end - cached.head.length + requests.size() * (frame_header_size + frame_trailer_size));
+    Impl::Mutation mutation(*impl_);
+    write_vectors(cached.file.fd, cached.disk_end, std::span(vectors).first(requests.size() * 3));
+    data_sync(cached.file.fd);
+    for (const auto& r : requests) {
+        index_frame(cached.anchors, r.offset, r.data.size(), cached.disk_end);
+        cached.disk_end += frame_header_size + r.data.size() + frame_trailer_size;
+    }
+    if (!cached.head.length && requests.front().data.size() >= 4) std::copy_n(requests.front().data.begin(), 4, cached.magic.begin());
+    cached.head.length = end;
+    if (::fstat(cached.file.fd, &cached.stamp) < 0) io_error("stat durable journal group");
+    impl_->bucket(id).journals[metaspace::pg(id)][id] = cached.head;
     mutation.commit();
 }
 
@@ -824,6 +922,7 @@ void FileReplica::install_closed(const std::string& id, std::uint64_t capacity, 
     } catch (const NotFound&) {}
     const auto directory = impl_->chunk_directory(id);
     const auto temporary = id + ".creating", destination = id + ".meta";
+    auto space = reserve_disk(bytes.size() + 4096);
     // Reuse the crash-recoverable create staging suffix. Publication is atomic;
     // no partially installed logical stream is ever visible to FHA readers.
     Impl::Mutation mutation(*impl_);

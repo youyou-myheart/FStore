@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import subprocess
@@ -62,7 +63,16 @@ def verify(root):
                               capture_output=True, timeout=20)
 
     def command(tool, peer, *args):
-        result = run(tool, addresses[5+peer], *args)
+        deadline = time.monotonic() + 5
+        while True:
+            result = run(tool, addresses[5+peer], *args)
+            # Configuration propagation explicitly rejects before executing
+            # the command. Retry only that response with identical arguments
+            # and request_id; transport/lease/quorum failures still fail here.
+            busy = re.fullmatch(rb"FMaster error \(CONFLICT\): (?:FHA shard \d+: )?configuration is busy; retry\n?", result.stderr)
+            if not (tool == "fmaster_cli" and result.returncode and busy and time.monotonic() < deadline):
+                break
+            time.sleep(.02)
         assert result.returncode == 0, (tool, peer, args, result.stdout, result.stderr)
         return json.loads(result.stdout)
 

@@ -164,6 +164,7 @@ std::uint64_t RepairReceiver::receive(const wire::RepairBlock& block, butil::IOB
     transfer.busy = true;
     lock.unlock();
     try {
+        auto space = store_.reserve_disk(transfer.metadata ? 0 : data.size() + 4096);
         if (!transfer.file.is_valid()) {
             transfer.file.reset(transfer.metadata ? ::memfd_create("fha-repair", MFD_CLOEXEC) :
                 store_.open_repair_file(transfer.id, transfer.epoch, transfer.recovery_token));

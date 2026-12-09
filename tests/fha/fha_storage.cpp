@@ -46,6 +46,36 @@ void identifier_alphabet_is_unchanged() {
     check(valid_chunk_id(std::string(128, 'x')) && !valid_chunk_id(std::string(129, 'x')),
           "metadata ID length boundary changed");
 }
+
+void grouped_append_preserves_retry_boundaries_and_restart() {
+    Directory directory;
+    const std::array<fha::FileReplica::Append, 3> requests{{{0, "FJM1"}, {4, "aaaa"}, {8, "bbbb"}}};
+    {
+        fha::FileReplica store(directory.path); store.create_journal("group", 128);
+        store.append_batch("group", requests);
+        check(store.read("group").data == "FJM1aaaabbbb", "group changed payload order");
+        for (const auto& r : requests) store.write("group", r.offset, r.data);
+        const std::array<fha::FileReplica::Append, 2> gap{{{12, "cccc"}, {20, "gap"}}};
+        unit::expect<fha::Conflict>([&] { store.append_batch("group", gap); });
+        const std::string too_large(200, 'x');
+        const std::array<fha::FileReplica::Append, 1> overflow{{{12, too_large}}};
+        unit::expect<fha::Conflict>([&] { store.append_batch("group", overflow); });
+        unit::expect<std::invalid_argument>([&] { store.append_batch("group", {}); });
+        check(store.head("group").length == 12, "invalid group partially wrote its valid first request");
+        store.create_paxos("root-group", 128);
+        unit::expect<fha::Conflict>([&] { store.append_batch("root-group", requests); });
+        check(store.head("root-group").length == 0, "group path changed Paxos history");
+        store.write("group", 12, {}, true);
+        unit::expect<fha::Conflict>([&] { store.append_batch("group", overflow); });
+        // Older journals were identified by FJM1 before the explicit xattr.
+        store.create("legacy-group", 128); store.write("legacy-group", 0, "FJM1");
+        store.append_batch("legacy-group", std::span(requests).subspan(1));
+        check(store.read("legacy-group").data == "FJM1aaaabbbb", "group rejected a recognized legacy journal");
+    }
+    fha::FileReplica reopened(directory.path);
+    check(reopened.head("group").sealed && reopened.read("group").data == "FJM1aaaabbbb", "restart lost grouped records or seal");
+    for (const auto& r : requests) reopened.write("group", r.offset, r.data);
+}
 void legacy_crc_format_is_unchanged() {
     // Golden bytes produced by the pre-optimization bitwise CRC implementation,
     // independent of the writer under test. Includes a NUL and a high-bit byte.
@@ -95,6 +125,9 @@ void cached_ranges_retry_eviction_and_replacement() {
     for (const auto offset : {0u, 65530u, 65536u, 130000u}) {
         const auto part = replica.read_range("log", offset, 1234);
         check(part.length == all.size() && part.offset == offset && part.data == all.substr(offset, 1234), "cached range crossed frame/anchor incorrectly");
+        check(replica.read_range("log", offset, 1234).data == part.data &&
+              replica.read_range("log", offset + 7, 11).data == all.substr(offset + 7, 11),
+              "repeated or contained small range differs");
     }
     replica.write("log", 0, a); unit::expect<fha::Conflict>([&] { replica.write("log", 0, a.substr(1)); });
     replica.write("log", all.size(), {}, true);
@@ -104,6 +137,26 @@ void cached_ranges_retry_eviction_and_replacement() {
     unit::expect<fha::NotFound>([&] { (void)replica.head("log"); });
     replica.create("log", 16); replica.write("log", 0, "new");
     check(replica.read_range("log", 0, 16).data == "new", "cache retained an unlinked/replaced inode");
+}
+void cached_range_tracks_append_seal_and_external_replacement() {
+    Directory root, replacement;
+    fha::FileReplica replica(root.path); replica.create("log", 16384); replica.write("log", 0, "first");
+    check(replica.read_range("log", 0, 4096).data == "first", "initial short range");
+    replica.write("log", 5, "second");
+    check(replica.read_range("log", 0, 4096).data == "firstsecond", "cached EOF hid a committed append");
+    replica.write("log", 11, {}, true);
+    const auto sealed = replica.read_range("log", 0, 4096);
+    check(sealed.sealed && sealed.length == 11 && sealed.data == "firstsecond", "cached data hid seal or length");
+    {
+        fha::FileReplica other(replacement.path); other.create("log", 16384); other.write("log", 0, "replacement", true);
+    }
+    const auto file = root.path / "log.meta";
+    const auto saved = fs::last_write_time(file);
+    save(file, bytes(replacement.path / "log.meta")); fs::last_write_time(file, saved + std::chrono::seconds(1));
+    check(replica.read_range("log", 0, 4096).data == "replacement", "same-inode replacement retained cached payload");
+    auto damaged = bytes(file); damaged.back() ^= 1; save(file, damaged);
+    fs::last_write_time(file, saved + std::chrono::seconds(2));
+    unit::expect<fha::Corrupt>([&] { (void)replica.read_range("log", 0, 4096); });
 }
 void head_length_and_default_compatibility() {
     struct ReadOnly final : fha::Replica {
@@ -435,7 +488,7 @@ void metaspace_pg_migration_and_restart() {
 
 }
 int main() {
-    return unit::run({{"cached range, eviction and replaced inode", cached_ranges_retry_eviction_and_replacement},{"metaspace PG migration and restart", metaspace_pg_migration_and_restart}, {"conditional_append_and_retry", conditional_append_and_retry},
+    return unit::run({{"group append, validation and restart", grouped_append_preserves_retry_boundaries_and_restart}, {"cached range, eviction and replaced inode", cached_ranges_retry_eviction_and_replacement}, {"cached payload tracks append, seal and replacement", cached_range_tracks_append_seal_and_external_replacement},{"metaspace PG migration and restart", metaspace_pg_migration_and_restart}, {"conditional_append_and_retry", conditional_append_and_retry},
         {"legacy CRC format is unchanged", legacy_crc_format_is_unchanged},
         {"metadata identifier alphabet is unchanged", identifier_alphabet_is_unchanged},
         {"head_length_and_default_compatibility", head_length_and_default_compatibility}, {"concurrent_cas", concurrent_cas},
