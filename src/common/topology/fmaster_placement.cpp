@@ -63,15 +63,33 @@ wire::PlacementGroup group(const wire::SpaceState& state, std::uint32_t pg) {
 
     const auto range = std::lower_bound(state.ranges().begin(), state.ranges().end(), pg,
         [](const wire::PGRange& value, std::uint32_t id) { return value.end() <= id; });
-    if (range == state.ranges().end() || pg < range->begin() || range->algorithm_version() != 1) {
+    if (range == state.ranges().end() || pg < range->begin() || (range->algorithm_version() != 1 && range->algorithm_version() != 2)) {
         throw Error(wire::STORAGE_ERROR, "missing or unsupported PG placement range");
     }
     struct Candidate { const wire::ReplicaTarget* node; std::uint64_t score; };
     std::vector<Candidate> nodes;
     std::map<std::string, std::size_t> available;
+    // Select a Volume within each FServer first. More disks must not give a
+    // server extra replica votes or change the node-level failure domain.
+    if (range->algorithm_version() == 1) {
+        for (const auto& node : range->candidates()) {
+            nodes.push_back({&node, score(state.space().id(), pg, node.server_id())});
+            ++available[node.datacenter()];
+        }
+    } else {
+    std::map<std::string, const wire::ReplicaTarget*> per_server;
     for (const auto& node : range->candidates()) {
-        nodes.push_back({&node, score(state.space().id(), pg, node.server_id())});
-        ++available[node.datacenter()];
+        auto [it, inserted] = per_server.emplace(node.server_id(), &node);
+        if (!inserted) {
+            const auto volume_score = [&](const auto& n) { return score(state.space().id(), pg, n.server_id() + "/" + n.volume_id()); };
+            if (volume_score(node) > volume_score(*it->second) ||
+                (volume_score(node) == volume_score(*it->second) && node.volume_id() < it->second->volume_id())) it->second = &node;
+        }
+    }
+    for (const auto& [id, node] : per_server) {
+        nodes.push_back({node, score(state.space().id(), pg, id)});
+        ++available[node->datacenter()];
+    }
     }
     std::sort(nodes.begin(), nodes.end(), [](const Candidate& a, const Candidate& b) {
         return a.score != b.score ? a.score > b.score : a.node->server_id() < b.node->server_id();
@@ -150,11 +168,11 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
         std::uint32_t next = 0, bound = 0;
         for (const auto& range : state.ranges()) {
             require(range.begin() >= next && range.end() > range.begin() && range.end() <= pg_count &&
-                    range.algorithm_version() == 1, "invalid PG activation ranges");
+                    (range.algorithm_version() == 1 || range.algorithm_version() == 2), "invalid PG activation ranges");
             std::set<std::string> servers, endpoints;
             for (const auto& node : range.candidates()) {
                 require(!node.server_id().empty() && !node.endpoint().empty() &&
-                        servers.insert(node.server_id()).second && endpoints.insert(node.endpoint()).second,
+                        servers.insert(node.server_id() + (range.algorithm_version() == 2 ? "/" + node.volume_id() : "")).second && endpoints.insert(node.endpoint()).second,
                         "invalid or duplicate placement candidate");
                 const auto& allowed = spec.placement_policy().datacenters();
                 require(allowed.empty() || std::find(allowed.begin(), allowed.end(), node.datacenter()) != allowed.end(),
@@ -224,9 +242,17 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
             }
             group(check, job.pg_id());
         }
-        for (const auto& failed : job.failed_servers()) require(old_members.contains(failed) && !new_members.contains(failed) &&
+        for (const auto& failed : job.failed_servers()) require(old_members.contains(failed) &&
             failed_members.insert(failed).second, "invalid failed recovery member");
-        require(failed_members.size() < old_members.size(), "recovery has no surviving source");
+        std::size_t shared = 0;
+        for (const auto& old : job.old_pg().replicas()) {
+            const bool retained = std::any_of(job.new_pg().replicas().begin(), job.new_pg().replicas().end(), [&](const auto& n) {
+                return n.server_id() == old.server_id() && n.endpoint() == old.endpoint() ;
+            });
+            if (retained) ++shared;
+            else require(failed_members.contains(old.server_id()), "unrecorded removed Volume");
+        }
+        require(shared || job.planned_move(), "recovery has no surviving source");
         for (const auto& node : old_members) require(new_members.contains(node) || failed_members.contains(node), "unrecorded removed replica");
         require(job.cursor().empty() || ((job.phase() == wire::SEALING || job.phase() == wire::COPYING || job.phase() == wire::VERIFYING) &&
                 (job.space_name() == metaspace::name ? job.cursor().size() <= 128 && job.cursor().find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == job.cursor().npos && metaspace::pg(job.cursor()) == job.pg_id() : job.cursor().size() == 30 && valid_storage_chunk_id(job.cursor()) && ChunkId::parse(job.cursor()).pg() == job.pg_id())), "invalid recovery cursor");
@@ -240,6 +266,9 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
     for (const auto& state : catalog.spaces()) for (const auto& pg : state.overrides()) {
         require(!pg.recovering() || pending.contains({state.space().name(), pg.id()}), "repair route has no recovery job");
     }
+    std::set<std::pair<std::string, std::string>> volume_failures;
+    for (const auto& f : catalog.volume_failures()) require(!f.server_id().empty() && !f.endpoint().empty() && f.since_unix_ms() &&
+        volume_failures.emplace(f.server_id(), f.endpoint()).second, "invalid Volume failure timer");
     std::set<std::string> failures;
     for (const auto& failure : catalog.failures()) require(!failure.server_id().empty() && failure.since_unix_ms() && failures.insert(failure.server_id()).second,
                                                          "invalid server failure record");
@@ -289,9 +318,12 @@ void validate_topology(const wire::SpaceCatalog& catalog, const wire::Topology& 
     for (const auto& server : topology.servers()) servers.emplace(server.id(), &server);
     auto check_target = [&](const wire::ReplicaTarget& node) {
         const auto found = servers.find(node.server_id());
-        if (found == servers.end() || found->second->endpoint() != node.endpoint() || found->second->datacenter() != node.datacenter()) {
-            throw Error(wire::CONFLICT, "FServer is referenced by PG recovery: " + node.server_id());
-        }
+        bool valid = found != servers.end() && found->second->datacenter() == node.datacenter();
+        if (valid && node.volume_id().empty()) valid = found->second->endpoint() == node.endpoint();
+        else if (valid) valid = std::any_of(found->second->disks().begin(), found->second->disks().end(), [&](const auto& disk) {
+            return disk.id() == node.volume_id() && disk.data_endpoint() == node.endpoint();
+        });
+        if (!valid) throw Error(wire::CONFLICT, "FServer/Volume is referenced by PG placement; drain before removal/address change: " + node.server_id() + "/" + node.volume_id());
     };
     for (const auto& job : catalog.recoveries()) {
         if (job.phase() != wire::RECOVERED) for (const auto& node : job.new_pg().replicas()) check_target(node);
@@ -300,11 +332,7 @@ void validate_topology(const wire::SpaceCatalog& catalog, const wire::Topology& 
     for (const auto& state : catalog.spaces()) {
         for (const auto& range : state.ranges()) {
             for (const auto& node : range.candidates()) {
-                const auto it = servers.find(node.server_id());
-                if (it == servers.end() || it->second->endpoint() != node.endpoint() ||
-                    it->second->datacenter() != node.datacenter()) {
-                    throw Error(wire::CONFLICT, "FServer is referenced by space placement; removal/address/location change requires migration: " + node.server_id());
-                }
+                check_target(node);
             }
         }
     }

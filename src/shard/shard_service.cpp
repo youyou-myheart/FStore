@@ -1,3 +1,4 @@
+#include "kv/coordination.hpp"
 #include "common/routing/space_shard.hpp"
 #include "shard/shard_service.hpp"
 #include "fha/fha_fsm.hpp"
@@ -14,6 +15,7 @@
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
 #include <butil/endpoint.h>
+#include <butil/logging.h>
 #include <bthread/countdown_event.h>
 #include <google/protobuf/text_format.h>
 
@@ -128,6 +130,8 @@ control::Config validate_control_config(control::Config config) {
     if (!config.has_capacity()) config.set_capacity(max_chunk_bytes);
     if (config.capacity() < 1024 || config.capacity() > max_chunk_bytes) throw std::invalid_argument("FHA chunk capacity must be 1024..8388608 bytes");
     if (!config.has_checkpoint_interval_ms()) config.set_checkpoint_interval_ms(60000);
+    if (!config.has_gc_chunks_per_round()) config.set_gc_chunks_per_round(1);
+    if (config.gc_chunks_per_round() > 1024) throw std::invalid_argument("GC budget must be 0..1024");
     if (!config.has_proposal_byte_limit()) config.set_proposal_byte_limit(64ULL * 1024 * 1024);
     if (!config.proposal_byte_limit()) throw std::invalid_argument("proposal_byte_limit must be positive");
     if (config.fsm_byte_limit() && config.has_kv_fsm() && !config.kv_fsm()) throw std::invalid_argument("fsm_byte_limit requires kv_fsm");
@@ -212,11 +216,13 @@ struct ShardService::Impl : master::ConfigurationReplication {
         // Typed mode applies recovery inside the FHA instance before becoming leader.
         std::optional<CampaignResult> automatic_recovery;
         std::string last_error;
+        const std::string node;
+        const std::uint32_t shard;
         std::uint64_t attempts = 0, successes = 0, random;
 
         Runtime(const control::Config& config, std::uint32_t shard, Clock::time_point now)
             : lease(std::chrono::milliseconds(config.election_timeout_ms()), now),
-              next_tick(now + std::chrono::milliseconds(config.heartbeat_interval_ms())), random(14695981039346656037ULL) {
+              next_tick(now + std::chrono::milliseconds(config.heartbeat_interval_ms())), node(config.node_id()), shard(shard), random(14695981039346656037ULL) {
             for (const auto c : config.node_id()) random = (random ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
             random = hash_chunk_index(random ^ shard);
             if (!random) random = 1;
@@ -225,7 +231,11 @@ struct ShardService::Impl : master::ConfigurationReplication {
             random ^= random << 13; random ^= random >> 7; random ^= random << 17;
             return std::chrono::milliseconds(random % (static_cast<std::uint64_t>(interval) + 1));
         }
-        void error(const std::exception& e) { last_error.assign(e.what(), std::min<std::size_t>(std::strlen(e.what()), 1023)); }
+        void error(const std::exception& e) {
+            const std::string_view detail(e.what(), std::min<std::size_t>(std::strlen(e.what()), 1023));
+            if (last_error != detail) LOG(WARNING) << "FHA maintenance node=" << node << " shard=" << shard << " error=" << detail;
+            last_error.assign(detail);
+        }
         void observe(Progress progress, Clock::time_point now) {
             const ProgressPosition position{progress.slot, progress.log_sequence, progress.length, progress.config_epoch, progress.activation_bytes};
             if (lease.observe(position, now)) {
@@ -241,8 +251,8 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 static_cast<std::uint64_t>(lease.remaining(now).count()), last_error.c_str(), attempts, successes};
         }
     };
-    enum class Operation { DrainPG, Bootstrap, Campaign, ChangeMember, StepDown, TransferLeader, Status, CollectGarbage, Append, Checkpoint, Propose, LocalGet, Snapshot, ConfigurationBarrier,
-        CreateBlob, AllocateBlobs, AllocateChunks, GetBlob, ListBlobChunks, FinalizeChunk, LocateChunk, CommitConfiguration, PutKV, DeleteKV, WriteKV, GetKV, ScanKV };
+    enum class Operation { ConfigureRuntime, DrainPG, Bootstrap, Campaign, ChangeMember, StepDown, TransferLeader, Status, CollectGarbage, Append, Checkpoint, Propose, LocalGet, Snapshot, ConfigurationBarrier,
+        CreateBlob, AllocateBlobs, AllocateChunks, GetBlob, ListBlobChunks, FinalizeChunk, FreezeBlobChunk, FinalizeBlob, DeleteBlob, GetBlobDeletion, LocateChunk, CommitConfiguration, PutKV, DeleteKV, WriteKV, ConditionalWriteKV, GetKV, ScanKV, Watch, GrantLease, KeepAlive, RevokeLease, BeginNotify, AckNotify, GetNotify };
     struct Job {
         Operation operation;
         std::string_view data;
@@ -262,6 +272,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
         wire::Code error = wire::OK;
         master_wire::Code master_error = master_wire::OK;
         std::array<char, 1024> message{};
+        const control::Config* runtime_config = nullptr;
         const control::ChangeMemberRequest* membership = nullptr;
         const control::TransferLeaderRequest* transfer = nullptr;
         const control::DrainPGRequest* drain = nullptr;
@@ -278,7 +289,8 @@ struct ShardService::Impl : master::ConfigurationReplication {
     };
     struct Worker {
         Impl& parent;
-        const control::Config config;
+        control::Config config;
+        std::uint64_t ingress_limit;
         const control::ShardConfig spec;
         std::atomic<bool> provisioning;
         master::Store* store;
@@ -297,7 +309,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
         std::jthread thread;
 
         Worker(Impl& p, const control::Config& c, const control::ShardConfig& s, master::Store* attached)
-            : parent(p), config(c), spec(s), provisioning(s.provisioning()), store(attached) {
+            : parent(p), config(c), ingress_limit(c.proposal_byte_limit()), spec(s), provisioning(s.provisioning()), store(attached) {
             // Start only after every member (including routing/recovery state
             // declared below thread) has finished initialization. Starting in
             // thread's initializer races those later member initializers.
@@ -387,15 +399,25 @@ struct ShardService::Impl : master::ConfigurationReplication {
             std::optional<master_wire::GetBlobResponse> found_blob;
             std::optional<master_wire::ListBlobChunksResponse> listed_chunks;
             std::optional<master_wire::FinalizeChunkResponse> finalized_chunk;
+            std::optional<meta_wire::FreezeBlobChunkResponse> frozen_blob_chunk;
+            std::optional<meta_wire::DeleteBlobResponse> deleted_blob;
+            std::optional<meta_wire::FinalizeBlobResponse> finalized_blob;
             std::optional<master_wire::LocateChunkResponse> located_chunk;
             std::optional<meta_wire::KVWriteResponse> kv_written;
+            std::optional<meta_wire::ConditionalWriteKVResponse> kv_conditional;
             std::optional<meta_wire::KVGetResponse> kv_found;
             std::optional<meta_wire::KVScanResponse> kv_scanned;
+            std::optional<meta_wire::WatchResponse> watched;
+            std::optional<meta_wire::LeaseResponse> lease_result;
+            std::optional<meta_wire::NotifyResponse> notify_result;
             try {
-                if (parent.authorized && !parent.authorized()) throw Unavailable("FMeta configuration expired");
-                if (provisioning.load() && job.operation != Operation::Bootstrap && job.operation != Operation::Status)
+                // This internal control installs the fresh configuration that
+                // reauthorizes an expired/provisioning worker. It performs no IO,
+                // user write or election and is never exposed as an RPC opcode.
+                if (job.operation != Operation::ConfigureRuntime && parent.authorized && !parent.authorized()) throw Unavailable("FMeta configuration expired");
+                if (provisioning.load() && job.operation != Operation::ConfigureRuntime && job.operation != Operation::Bootstrap && job.operation != Operation::Status)
                     throw master::Error(master_wire::NOT_LEADER, "Shard is awaiting initial provisioning");
-                if (job.operation != Operation::CommitConfiguration) refresh_routes();
+                if (job.operation != Operation::CommitConfiguration && job.operation != Operation::ConfigureRuntime) refresh_routes();
                 switch (job.operation) {
                     case Operation::DrainPG: {
                         if (!routing || !job.drain || !metaspace::contains(job.drain->pg_id()) || !job.drain->recovery_token()) throw std::invalid_argument("invalid metadata PG drain");
@@ -472,6 +494,16 @@ struct ShardService::Impl : master::ConfigurationReplication {
                     case Operation::ConfigurationBarrier:
                         if (!configuration_owner() || !db) throw Conflict("not a configuration shard");
                         (void)db->CheckReadLease(); break;
+                    case Operation::ConfigureRuntime: {
+                        const auto& updated = *job.runtime_config;
+                        instance.configure_capacity({updated.fsm_byte_limit(), updated.proposal_byte_limit()});
+                        config.set_gc_chunks_per_round(updated.gc_chunks_per_round());
+                        config.set_fsm_byte_limit(updated.fsm_byte_limit());
+                        config.set_proposal_byte_limit(updated.proposal_byte_limit());
+                        config.set_checkpoint_interval_ms(updated.checkpoint_interval_ms());
+                        std::lock_guard lock(mutex); ingress_limit = updated.proposal_byte_limit();
+                        break;
+                    }
                     case Operation::Status: status = instance.status(); break;
                     case Operation::CollectGarbage: job.lsn = instance.collect_garbage(static_cast<unsigned>(job.expected_revision)); status = instance.status(); break;
                     case Operation::Append: job.lsn = co_await instance.append_async(std::string(job.data)); break;
@@ -499,6 +531,10 @@ struct ShardService::Impl : master::ConfigurationReplication {
                         if (!catalog) throw Conflict("KV API requires a business shard");
                         kv_written = co_await catalog->write_kv_async(*static_cast<const meta_wire::KVWriteRequest*>(job.blob_request));
                         job.blob_response = &*kv_written; break;
+                    case Operation::ConditionalWriteKV:
+                        if (!catalog) throw Conflict("conditional KV requires a business shard");
+                        kv_conditional=co_await catalog->conditional_write_kv_async(*static_cast<const meta_wire::ConditionalWriteKVRequest*>(job.blob_request));
+                        job.blob_response=&*kv_conditional;break;
                     case Operation::GetKV:
                         if (!catalog) throw Conflict("KV API requires a business shard");
                         kv_found = co_await catalog->get_kv_async(*static_cast<const meta_wire::KVGetRequest*>(job.blob_request));
@@ -507,6 +543,34 @@ struct ShardService::Impl : master::ConfigurationReplication {
                         if (!catalog) throw Conflict("KV API requires a business shard");
                         kv_scanned = co_await catalog->scan_kv_async(*static_cast<const meta_wire::KVScanRequest*>(job.blob_request));
                         job.blob_response = &*kv_scanned; break;
+                    case Operation::Watch:
+                        if (!catalog) throw Conflict("coordination requires a business shard");
+                        watched = co_await catalog->watch_async(*static_cast<const meta_wire::WatchRequest*>(job.blob_request));
+                        job.blob_response = &*watched; break;
+                    case Operation::GrantLease:
+                        if (!catalog) throw Conflict("coordination requires a business shard");
+                        lease_result = co_await catalog->grant_lease_async(*static_cast<const meta_wire::GrantLeaseRequest*>(job.blob_request));
+                        job.blob_response = &*lease_result; break;
+                    case Operation::KeepAlive:
+                        if (!catalog) throw Conflict("coordination requires a business shard");
+                        lease_result = co_await catalog->keep_alive_async(*static_cast<const meta_wire::LeaseRequest*>(job.blob_request));
+                        job.blob_response = &*lease_result; break;
+                    case Operation::RevokeLease:
+                        if (!catalog) throw Conflict("coordination requires a business shard");
+                        lease_result = co_await catalog->revoke_lease_async(*static_cast<const meta_wire::LeaseRequest*>(job.blob_request));
+                        job.blob_response = &*lease_result; break;
+                    case Operation::BeginNotify:
+                        if (!catalog) throw Conflict("coordination requires a business shard");
+                        notify_result = co_await catalog->begin_notify_async(*static_cast<const meta_wire::BeginNotifyRequest*>(job.blob_request));
+                        job.blob_response = &*notify_result; break;
+                    case Operation::AckNotify:
+                        if (!catalog) throw Conflict("coordination requires a business shard");
+                        notify_result = co_await catalog->ack_notify_async(*static_cast<const meta_wire::AckNotifyRequest*>(job.blob_request));
+                        job.blob_response = &*notify_result; break;
+                    case Operation::GetNotify:
+                        if (!catalog) throw Conflict("coordination requires a business shard");
+                        notify_result = co_await catalog->get_notify_async(*static_cast<const meta_wire::GetNotifyRequest*>(job.blob_request));
+                        job.blob_response = &*notify_result; break;
                     case Operation::CreateBlob:
                         if (!catalog) throw Conflict("FHA Blob catalog requires an attached Store and kv_fsm:true");
                         created_blob = co_await catalog->create_blob_async(*static_cast<const master_wire::CreateBlobRequest*>(job.blob_request));
@@ -531,12 +595,29 @@ struct ShardService::Impl : master::ConfigurationReplication {
                         if (!catalog) throw Conflict("FHA Blob catalog requires an attached Store and kv_fsm:true");
                         located_chunk = co_await catalog->locate_chunk_async(*static_cast<const master_wire::LocateChunkRequest*>(job.blob_request));
                         job.blob_response = &*located_chunk; break;
+                    case Operation::FreezeBlobChunk:
+                        if (!catalog) throw Conflict("FreezeBlobChunk requires the FHA Blob catalog");
+                        frozen_blob_chunk = co_await catalog->freeze_blob_chunk_async(*static_cast<const meta_wire::FreezeBlobChunkRequest*>(job.blob_request));
+                        job.blob_response = &*frozen_blob_chunk; break;
+                    case Operation::DeleteBlob:
+                        if (!catalog) throw Conflict("DeleteBlob requires the FHA Blob catalog");
+                        deleted_blob = co_await catalog->delete_blob_async(*static_cast<const meta_wire::DeleteBlobRequest*>(job.blob_request));
+                        job.blob_response = &*deleted_blob; break;
+                    case Operation::FinalizeBlob:
+                        if (!catalog) throw Conflict("FinalizeBlob requires the FHA Blob catalog");
+                        finalized_blob = co_await catalog->finalize_blob_async(*static_cast<const meta_wire::DeleteBlobRequest*>(job.blob_request));
+                        job.blob_response = &*finalized_blob; break;
+                    case Operation::GetBlobDeletion:
+                        if (!catalog) throw Conflict("GetBlobDeletion requires the FHA Blob catalog");
+                        deleted_blob = co_await catalog->get_blob_deletion_async(*static_cast<const meta_wire::DeleteBlobRequest*>(job.blob_request));
+                        job.blob_response = &*deleted_blob; break;
                     case Operation::FinalizeChunk:
                         if (!catalog) throw Conflict("FinalizeChunk requires the FHA Blob catalog");
                         finalized_chunk = co_await catalog->finalize_chunk_async(*static_cast<const master_wire::FinalizeChunkRequest*>(job.blob_request));
                         job.blob_response = &*finalized_chunk; break;
                 }
-            } catch (const master::Error& e) { job.master_error = e.code(); job.error = wire::UNAVAILABLE; message(job.message, e.what()); }
+            } catch (const kv::CoordinationError& e) { job.master_error = e.code; job.error = wire::UNAVAILABLE; message(job.message, e.what()); }
+              catch (const master::Error& e) { job.master_error = e.code(); job.error = wire::UNAVAILABLE; message(job.message, e.what()); }
               catch (const ResourceExhausted& e) { job.error = wire::RESOURCE_EXHAUSTED; message(job.message, e.what()); }
               catch (const Conflict& e) { job.error = wire::CONFLICT; message(job.message, e.what()); }
               catch (const Corrupt& e) { job.error = wire::CORRUPT; message(job.message, e.what()); }
@@ -602,6 +683,12 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 if (!runtime.election_due) runtime.election_due = now + runtime.jitter(config.heartbeat_interval_ms());
                 if (now >= *runtime.election_due) {
                     ++runtime.attempts;
+                    LOG(WARNING) << "FHA election node=" << config.node_id() << " shard=" << spec.id()
+                        << " elapsed_ms=" << runtime.lease.elapsed(now).count()
+                        << " observed_slot=" << (runtime.observed ? runtime.observed->slot : 0)
+                        << " observed_log=" << (runtime.observed ? runtime.observed->log_sequence : 0)
+                        << " observed_length=" << (runtime.observed ? runtime.observed->length : 0)
+                        << " cause=" << runtime.last_error;
                     try {
                         auto recovery = instance.campaign();
                         if (!config.kv_fsm()) runtime.automatic_recovery = std::move(recovery);
@@ -673,6 +760,8 @@ struct ShardService::Impl : master::ConfigurationReplication {
                     Worker& worker;
                     ~Registration() { std::lock_guard lock(worker.mutex); worker.incoming = nullptr; }
                 } registration{*this};
+                std::optional<async::Task<void>> blob_gc;
+                auto next_blob_gc=Clock::now();
                 struct Running { Job* job = nullptr; std::optional<async::Task<void>> task; };
                 std::vector<Running> running(queue_capacity);
                 std::vector<unsigned> occupied, available;
@@ -684,11 +773,18 @@ struct ShardService::Impl : master::ConfigurationReplication {
                     if (!job.reply) return false; // Legacy borrowed-stack handoff is a barrier.
                     switch (job.operation) {
                     case Operation::Propose: case Operation::LocalGet:
-                    case Operation::PutKV: case Operation::DeleteKV: case Operation::WriteKV:
+                    case Operation::PutKV: case Operation::DeleteKV: case Operation::WriteKV: case Operation::ConditionalWriteKV:
                     case Operation::GetKV: case Operation::ScanKV:
                     case Operation::CreateBlob: case Operation::AllocateBlobs: case Operation::AllocateChunks:
                     case Operation::GetBlob: case Operation::ListBlobChunks: case Operation::LocateChunk:
-                    case Operation::FinalizeChunk: return true;
+                    case Operation::Watch:
+                    case Operation::GrantLease:
+                    case Operation::KeepAlive:
+                    case Operation::RevokeLease:
+                    case Operation::BeginNotify:
+                    case Operation::AckNotify:
+                    case Operation::GetNotify:
+                    case Operation::FinalizeChunk: case Operation::FreezeBlobChunk: case Operation::FinalizeBlob: case Operation::DeleteBlob: case Operation::GetBlobDeletion: return true;
                     default: return false;
                     }
                 };
@@ -714,6 +810,10 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 { std::lock_guard lock(mutex); incoming = &arrivals; started = true; }
                 changed.notify_all();
                 for (;;) {
+                    if(blob_gc && blob_gc->ready()) {
+                        try {blob_gc->get();}catch(const std::exception& e){runtime.error(e);}
+                        blob_gc.reset();
+                    }
                     if (admissions >= 128) { async::poll(128); admissions = 0; }
                     for (std::size_t i = 0; i < occupied.size();) {
                         const auto index = occupied[i]; auto& call = running[index];
@@ -725,29 +825,34 @@ struct ShardService::Impl : master::ConfigurationReplication {
                     Job* job = nullptr;
                     {
                         std::unique_lock lock(mutex);
-                        if (!first && stopping && !active) break;
+                        if (!first && stopping && !active && !blob_gc) break;
                         const bool maintenance_due = !stopping && Clock::now() >= runtime.next_tick;
-                        if (maintenance_due && !active) {
+                        if (maintenance_due && !active && !blob_gc) {
                             lock.unlock();
                             maintain(instance, runtime);
                             if (instance.status().leader) try {
+                                if (config.checkpoint_interval_ms()) next_checkpoint = std::min(next_checkpoint, Clock::now() + std::chrono::milliseconds(config.checkpoint_interval_ms()));
                                 if (db && config.checkpoint_interval_ms() && Clock::now() >= next_checkpoint) {
                                     if (instance.checkpoint_due()) db->Checkpoint();
                                     next_checkpoint = Clock::now() + std::chrono::milliseconds(config.checkpoint_interval_ms());
                                 }
-                                if (catalog) catalog->collect_expired_requests();
-                                instance.collect_garbage(1);
+                                if (catalog) { catalog->collect_expired_requests(); catalog->maintain_coordination(); }
+                                if (config.gc_chunks_per_round()) instance.collect_garbage(config.gc_chunks_per_round());
                                 instance.renew_lease_if_due(std::chrono::milliseconds(config.heartbeat_interval_ms()));
                             } catch (const std::exception& e) { runtime.error(e); }
                             sync_configuration(db.get(), runtime);
+                            if(catalog && instance.status().leader && Clock::now()>=next_blob_gc) {
+                                next_blob_gc=Clock::now()+std::chrono::seconds(1);
+                                blob_gc.emplace(catalog->collect_deleted_blobs_async());
+                            }
                             continue;
                         }
                         // A control command or a due maintenance tick drains
                         // all earlier business tasks before changing topology,
                         // leadership, checkpoint or dedup collection state.
-                        if (first && !maintenance_due && active < running.size() && (!active || concurrent(*first))) {
+                        if (first && (!maintenance_due || blob_gc) && active < running.size() && ((!active && !blob_gc) || concurrent(*first))) {
                             job = first; first = first->next; if (!first) last = nullptr; --pending;
-                        } else if (!active) {
+                        } else if (!active && !blob_gc) {
                             changed.wait_until(lock, runtime.next_tick, [&] { return stopping || first; });
                             continue;
                         }
@@ -786,15 +891,18 @@ struct ShardService::Impl : master::ConfigurationReplication {
         std::uint64_t admit(Operation operation, const google::protobuf::Message* request,
                             std::string_view data, std::string_view second) {
             // Called under the existing queue mutex, before borrowing RPC
-            // buffers or entering row-lock wait queues. Controls/reads bypass.
+            // buffers or entering row-lock wait queues. Controls and ordinary
+            // data reads bypass; copied coordination requests share this budget.
             switch (operation) {
             case Operation::Propose: case Operation::Append:
             case Operation::CreateBlob: case Operation::AllocateBlobs: case Operation::AllocateChunks:
-            case Operation::FinalizeChunk: case Operation::PutKV: case Operation::DeleteKV: case Operation::WriteKV: break;
+            case Operation::Watch: case Operation::GrantLease: case Operation::KeepAlive: case Operation::RevokeLease:
+            case Operation::BeginNotify: case Operation::AckNotify: case Operation::GetNotify:
+            case Operation::FinalizeChunk: case Operation::FreezeBlobChunk: case Operation::FinalizeBlob: case Operation::DeleteBlob: case Operation::PutKV: case Operation::DeleteKV: case Operation::WriteKV: case Operation::ConditionalWriteKV: break;
             default: return 0;
             }
             const auto bytes = data.size() + second.size() + (request ? request->ByteSizeLong() : 0);
-            if (ingress_bytes > config.proposal_byte_limit() || bytes > config.proposal_byte_limit() - ingress_bytes) {
+            if (ingress_bytes > ingress_limit || bytes > ingress_limit - ingress_bytes) {
                 ++ingress_rejections; throw ResourceExhausted("FHA RPC write buffer budget exhausted");
             }
             ingress_bytes += bytes; return bytes;
@@ -951,7 +1059,11 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 case wire::CONFLICT: code = master_wire::CONFLICT; break;
                 default: code = master_wire::STORAGE_ERROR; break;
             }
-            if (code == master_wire::OK && job.blob_response) output.CopyFrom(*static_cast<const Response*>(job.blob_response));
+            if (code == master_wire::OK && job.blob_response) {
+                output.CopyFrom(*static_cast<const Response*>(job.blob_response));
+                if (!output.has_status()) output.mutable_status()->set_code(master_wire::OK);
+                return; // Preserve explicit COMPACTED and its replay boundary.
+            }
             else if (code == master_wire::OK) code = master_wire::STORAGE_ERROR;
             output.mutable_status()->set_code(code);
             if (code != master_wire::OK) {
@@ -1030,6 +1142,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
         to->set_recovery_checkpoint_bytes(from.recovery_checkpoint_bytes);
         to->set_rpc_write_bytes(from.ingress_bytes); to->set_rpc_capacity_rejections(from.ingress_rejections);
         to->set_shared_checkpoint_lsn(from.journal.checkpoint_lsn);
+        to->set_checkpoint_lag_entries(from.last_applied > from.journal.checkpoint_lsn ? from.last_applied - from.journal.checkpoint_lsn : 0);
         to->set_shared_checkpoint_bytes(from.journal.checkpoint_bytes); to->set_shared_checkpoint_parts(from.journal.checkpoint_parts);
         to->set_wal_bytes_since_checkpoint(from.journal.bytes_since_checkpoint); to->set_journal_live_chunks(from.journal.live_chunks);
         to->set_gc_pending_chunks(from.journal.gc_pending); to->set_gc_attempts(from.journal.gc_attempts);
@@ -1079,6 +1192,9 @@ void ShardService::reconfigure(const control::Config& input, const std::vector<s
     auto config = validate_control_config(input);
     auto old_base = impl_->config, new_base = config;
     old_base.clear_shards(); new_base.clear_shards();
+    for (auto* base : {&old_base, &new_base}) {
+        base->clear_gc_chunks_per_round(); base->clear_fsm_byte_limit(); base->clear_proposal_byte_limit(); base->clear_checkpoint_interval_ms();
+    }
     if (old_base.SerializeAsString() != new_base.SerializeAsString()) throw std::invalid_argument("FHA storage/runtime identity cannot change online");
     for (const auto& old : impl_->config.shards()) {
         const control::ShardConfig* next = nullptr;
@@ -1102,6 +1218,16 @@ void ShardService::reconfigure(const control::Config& input, const std::vector<s
             for (const auto& spec : config.shards()) if (spec.id() == it->first) it->second->provisioning.store(spec.provisioning());
             ++it;
         }
+    }
+    const bool runtime_changed = impl_->config.fsm_byte_limit() != config.fsm_byte_limit() ||
+        impl_->config.proposal_byte_limit() != config.proposal_byte_limit() ||
+        impl_->config.checkpoint_interval_ms() != config.checkpoint_interval_ms() ||
+        impl_->config.gc_chunks_per_round() != config.gc_chunks_per_round();
+    if (runtime_changed) for (auto id : local) {
+        Impl::Job job(Impl::Operation::ConfigureRuntime); job.runtime_config = &config;
+        impl_->execute_on_owner(id, job, [](const Impl::Job& completed) {
+            if (completed.error != wire::OK) throw std::runtime_error(completed.message.data());
+        });
     }
     impl_->config.Swap(&config);
 }
@@ -1186,7 +1312,7 @@ void ShardService::RecoveryStatus(google::protobuf::RpcController* controller, c
         response->set_phase(static_cast<control::RecoveryPhase>(progress.phase)); response->set_attempts(progress.attempts);
         response->set_checkpoint_bytes(progress.checkpoint_bytes); response->set_checkpoint_processed_bytes(progress.checkpoint_processed);
         response->set_replayed_entries(progress.replayed_entries); response->set_applied_lsn(progress.applied_lsn);
-        response->set_target_lsn(progress.target_lsn);
+        response->set_target_lsn(progress.target_lsn); response->set_last_error(progress.last_error.data());
         if (progress.phase != fha::RecoveryPhase::Idle) {
             const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(fha::LeaseClock::system().now()).count());
             const auto end = progress.phase == fha::RecoveryPhase::Complete || progress.phase == fha::RecoveryPhase::Failed ? progress.updated_ms : now;
@@ -1212,8 +1338,9 @@ void ShardService::Propose(google::protobuf::RpcController* controller, const co
     if (done) { ProposeAsync(controller, request, response, {done}); return; }
     complete(controller, done, response, [&] {
         if (impl_->role == ServiceRole::Topology) throw Conflict("FMaster accepts topology resource mutations only");
-        if (std::string_view(request->key()).starts_with("fmaster/") || std::string_view(request->key()).starts_with("fuser/")) {
-            throw std::invalid_argument("fmaster/ keys are reserved for the FMaster Blob catalog");
+        if (std::string_view(request->key()).starts_with("fmaster/") || std::string_view(request->key()).starts_with("fuser/") ||
+            std::string_view(request->key()).starts_with("fgroup/") || std::string_view(request->key()).starts_with("fcoord/")) {
+            throw std::invalid_argument("catalog, user KV groups and coordination keys require their typed FMeta APIs");
         }
         if (request->key().size() > max_chunk_bytes || request->value().size() > max_chunk_bytes - request->key().size()) {
             throw std::invalid_argument("KV payload exceeds 8 MiB");
@@ -1231,8 +1358,9 @@ void ShardService::ProposeAsync(google::protobuf::RpcController* controller, con
     bool accepted = false;
     complete(controller, nullptr, response, [&] {
         if (impl_->role == ServiceRole::Topology) throw Conflict("FMaster accepts topology resource mutations only");
-        if (std::string_view(request->key()).starts_with("fmaster/") || std::string_view(request->key()).starts_with("fuser/")) {
-            throw std::invalid_argument("fmaster/ keys are reserved for the FMaster Blob catalog");
+        if (std::string_view(request->key()).starts_with("fmaster/") || std::string_view(request->key()).starts_with("fuser/") ||
+            std::string_view(request->key()).starts_with("fgroup/") || std::string_view(request->key()).starts_with("fcoord/")) {
+            throw std::invalid_argument("catalog, user KV groups and coordination keys require their typed FMeta APIs");
         }
         if (request->key().size() > max_chunk_bytes || request->value().size() > max_chunk_bytes - request->key().size()) {
             throw std::invalid_argument("KV payload exceeds 8 MiB");
@@ -1448,14 +1576,82 @@ void ShardService::finalize_chunk_async(const master_wire::FinalizeChunkRequest&
       catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
     completion.run();
 }
+void ShardService::freeze_blob_chunk(const meta_wire::FreezeBlobChunkRequest& request, meta_wire::FreezeBlobChunkResponse& response) {
+    const auto target = impl_->route_sequence(ChunkId::parse(request.chunk_id()).seq_id);
+    Impl::Job job(Impl::Operation::FreezeBlobChunk); job.blob_request = &request;
+    impl_->execute_blob(target, job, response);
+}
+void ShardService::freeze_blob_chunk_async(const meta_wire::FreezeBlobChunkRequest& request, meta_wire::FreezeBlobChunkResponse& response, rpc::Completion completion) {
+    try {
+
+    const auto target = impl_->route_sequence(ChunkId::parse(request.chunk_id()).seq_id);
+        impl_->submit_blob(target, Impl::Operation::FreezeBlobChunk, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
+void ShardService::delete_blob(const meta_wire::DeleteBlobRequest& request, meta_wire::DeleteBlobResponse& response) {
+    const auto target = impl_->route_sequence(request.seq_id());
+    Impl::Job job(Impl::Operation::DeleteBlob); job.blob_request = &request;
+    impl_->execute_blob(target, job, response);
+}
+void ShardService::delete_blob_async(const meta_wire::DeleteBlobRequest& request, meta_wire::DeleteBlobResponse& response, rpc::Completion completion) {
+    try {
+
+    const auto target = impl_->route_sequence(request.seq_id());
+        impl_->submit_blob(target, Impl::Operation::DeleteBlob, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
+void ShardService::finalize_blob(const meta_wire::DeleteBlobRequest& request, meta_wire::FinalizeBlobResponse& response) {
+    const auto target = impl_->route_sequence(request.seq_id());
+    Impl::Job job(Impl::Operation::FinalizeBlob); job.blob_request = &request;
+    impl_->execute_blob(target, job, response);
+}
+void ShardService::finalize_blob_async(const meta_wire::DeleteBlobRequest& request, meta_wire::FinalizeBlobResponse& response, rpc::Completion completion) {
+    try {
+
+    const auto target = impl_->route_sequence(request.seq_id());
+        impl_->submit_blob(target, Impl::Operation::FinalizeBlob, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
+void ShardService::get_blob_deletion(const meta_wire::DeleteBlobRequest& request, meta_wire::DeleteBlobResponse& response) {
+    const auto target = impl_->route_sequence(request.seq_id());
+    Impl::Job job(Impl::Operation::GetBlobDeletion); job.blob_request = &request;
+    impl_->execute_blob(target, job, response);
+}
+void ShardService::get_blob_deletion_async(const meta_wire::DeleteBlobRequest& request, meta_wire::DeleteBlobResponse& response, rpc::Completion completion) {
+    try {
+
+    const auto target = impl_->route_sequence(request.seq_id());
+        impl_->submit_blob(target, Impl::Operation::GetBlobDeletion, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
 void ShardService::put_kv(const meta_wire::KVPutRequest& request, meta_wire::KVWriteResponse& response) {
-    const auto target = impl_->route_named(request.space(), request.pool(), request.key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
     Impl::Job job(Impl::Operation::PutKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::put_kv_async(const meta_wire::KVPutRequest& request, meta_wire::KVWriteResponse& response, rpc::Completion completion) {
     try {
 
-    const auto target = impl_->route_named(request.space(), request.pool(), request.key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
         impl_->submit_blob(target, Impl::Operation::PutKV, request, response, completion);
         return;
     } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
@@ -1465,13 +1661,13 @@ void ShardService::put_kv_async(const meta_wire::KVPutRequest& request, meta_wir
     completion.run();
 }
 void ShardService::delete_kv(const meta_wire::KVDeleteRequest& request, meta_wire::KVWriteResponse& response) {
-    const auto target = impl_->route_named(request.space(), request.pool(), request.key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
     Impl::Job job(Impl::Operation::DeleteKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::delete_kv_async(const meta_wire::KVDeleteRequest& request, meta_wire::KVWriteResponse& response, rpc::Completion completion) {
     try {
 
-    const auto target = impl_->route_named(request.space(), request.pool(), request.key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
         impl_->submit_blob(target, Impl::Operation::DeleteKV, request, response, completion);
         return;
     } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
@@ -1482,14 +1678,14 @@ void ShardService::delete_kv_async(const meta_wire::KVDeleteRequest& request, me
 }
 void ShardService::write_kv(const meta_wire::KVWriteRequest& request, meta_wire::KVWriteResponse& response) {
     if (request.mutations().empty()) throw std::invalid_argument("KV batch is empty");
-    const auto target = impl_->route_named(request.space(), request.pool(), request.mutations(0).key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.mutations(0).key());
     Impl::Job job(Impl::Operation::WriteKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::write_kv_async(const meta_wire::KVWriteRequest& request, meta_wire::KVWriteResponse& response, rpc::Completion completion) {
     try {
 
     if (request.mutations().empty()) throw std::invalid_argument("KV batch is empty");
-    const auto target = impl_->route_named(request.space(), request.pool(), request.mutations(0).key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.mutations(0).key());
         impl_->submit_blob(target, Impl::Operation::WriteKV, request, response, completion);
         return;
     } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
@@ -1498,14 +1694,32 @@ void ShardService::write_kv_async(const meta_wire::KVWriteRequest& request, meta
       catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
     completion.run();
 }
+void ShardService::conditional_write_kv(const meta_wire::ConditionalWriteKVRequest& request, meta_wire::ConditionalWriteKVResponse& response) {
+    if (request.compares().empty()) throw std::invalid_argument("KV batch is empty");
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.compares(0).key());
+    Impl::Job job(Impl::Operation::ConditionalWriteKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::conditional_write_kv_async(const meta_wire::ConditionalWriteKVRequest& request, meta_wire::ConditionalWriteKVResponse& response, rpc::Completion completion) {
+    try {
+
+    if (request.compares().empty()) throw std::invalid_argument("KV batch is empty");
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.compares(0).key());
+        impl_->submit_blob(target, Impl::Operation::ConditionalWriteKV, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
 void ShardService::get_kv(const meta_wire::KVGetRequest& request, meta_wire::KVGetResponse& response) {
-    const auto target = impl_->route_named(request.space(), request.pool(), request.key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
     Impl::Job job(Impl::Operation::GetKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::get_kv_async(const meta_wire::KVGetRequest& request, meta_wire::KVGetResponse& response, rpc::Completion completion) {
     try {
 
-    const auto target = impl_->route_named(request.space(), request.pool(), request.key());
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
         impl_->submit_blob(target, Impl::Operation::GetKV, request, response, completion);
         return;
     } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
@@ -1523,6 +1737,118 @@ void ShardService::scan_kv_async(const meta_wire::KVScanRequest& request, meta_w
 
     const auto target = request.shard_id();
         impl_->submit_blob(target, Impl::Operation::ScanKV, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
+void ShardService::watch(const meta_wire::WatchRequest& request, meta_wire::WatchResponse& response) {
+    const auto target = request.shard_id();
+    Impl::Job job(Impl::Operation::Watch); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::watch_async(const meta_wire::WatchRequest& request, meta_wire::WatchResponse& response, rpc::Completion completion) {
+    try {
+
+    const auto target = request.shard_id();
+        impl_->submit_blob(target, Impl::Operation::Watch, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
+void ShardService::grant_lease(const meta_wire::GrantLeaseRequest& request, meta_wire::LeaseResponse& response) {
+    const auto target = request.shard_id();
+    Impl::Job job(Impl::Operation::GrantLease); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::grant_lease_async(const meta_wire::GrantLeaseRequest& request, meta_wire::LeaseResponse& response, rpc::Completion completion) {
+    try {
+
+    const auto target = request.shard_id();
+        impl_->submit_blob(target, Impl::Operation::GrantLease, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
+void ShardService::keep_alive(const meta_wire::LeaseRequest& request, meta_wire::LeaseResponse& response) {
+    const auto target = request.shard_id();
+    Impl::Job job(Impl::Operation::KeepAlive); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::keep_alive_async(const meta_wire::LeaseRequest& request, meta_wire::LeaseResponse& response, rpc::Completion completion) {
+    try {
+
+    const auto target = request.shard_id();
+        impl_->submit_blob(target, Impl::Operation::KeepAlive, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
+void ShardService::revoke_lease(const meta_wire::LeaseRequest& request, meta_wire::LeaseResponse& response) {
+    const auto target = request.shard_id();
+    Impl::Job job(Impl::Operation::RevokeLease); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::revoke_lease_async(const meta_wire::LeaseRequest& request, meta_wire::LeaseResponse& response, rpc::Completion completion) {
+    try {
+
+    const auto target = request.shard_id();
+        impl_->submit_blob(target, Impl::Operation::RevokeLease, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
+void ShardService::begin_notify(const meta_wire::BeginNotifyRequest& request, meta_wire::NotifyResponse& response) {
+    const auto target = request.shard_id();
+    Impl::Job job(Impl::Operation::BeginNotify); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::begin_notify_async(const meta_wire::BeginNotifyRequest& request, meta_wire::NotifyResponse& response, rpc::Completion completion) {
+    try {
+
+    const auto target = request.shard_id();
+        impl_->submit_blob(target, Impl::Operation::BeginNotify, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
+void ShardService::ack_notify(const meta_wire::AckNotifyRequest& request, meta_wire::NotifyResponse& response) {
+    const auto target = request.shard_id();
+    Impl::Job job(Impl::Operation::AckNotify); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::ack_notify_async(const meta_wire::AckNotifyRequest& request, meta_wire::NotifyResponse& response, rpc::Completion completion) {
+    try {
+
+    const auto target = request.shard_id();
+        impl_->submit_blob(target, Impl::Operation::AckNotify, request, response, completion);
+        return;
+    } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
+      catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }
+      catch (const ResourceExhausted& error) { response.mutable_status()->set_code(master_wire::RESOURCE_EXHAUSTED); response.mutable_status()->set_message(error.what()); }
+      catch (const std::exception& error) { response.mutable_status()->set_code(master_wire::STORAGE_ERROR); response.mutable_status()->set_message(error.what()); }
+    completion.run();
+}
+void ShardService::get_notify(const meta_wire::GetNotifyRequest& request, meta_wire::NotifyResponse& response) {
+    const auto target = request.shard_id();
+    Impl::Job job(Impl::Operation::GetNotify); job.blob_request = &request; impl_->execute_blob(target, job, response);
+}
+void ShardService::get_notify_async(const meta_wire::GetNotifyRequest& request, meta_wire::NotifyResponse& response, rpc::Completion completion) {
+    try {
+
+    const auto target = request.shard_id();
+        impl_->submit_blob(target, Impl::Operation::GetNotify, request, response, completion);
         return;
     } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
       catch (const std::invalid_argument& error) { response.mutable_status()->set_code(master_wire::INVALID_ARGUMENT); response.mutable_status()->set_message(error.what()); }

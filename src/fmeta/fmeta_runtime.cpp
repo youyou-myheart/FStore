@@ -94,6 +94,7 @@ void Runtime::push(const wire::PushConfigurationRequest& request, wire::MetaStat
             config.set_routing_version(topology.metadata().routing_version());
             if (topology.metadata().has_checkpoint_interval_ms()) config.set_checkpoint_interval_ms(topology.metadata().checkpoint_interval_ms());
             if (topology.metadata().has_dedup_retention_ms()) config.set_dedup_retention_ms(topology.metadata().dedup_retention_ms());
+            if (topology.metadata().has_gc_chunks_per_round()) config.set_gc_chunks_per_round(topology.metadata().gc_chunks_per_round());
             if (topology.metadata().has_fsm_byte_limit()) config.set_fsm_byte_limit(topology.metadata().fsm_byte_limit());
             if (topology.metadata().has_proposal_byte_limit()) config.set_proposal_byte_limit(topology.metadata().proposal_byte_limit());
             config.set_capacity(topology.metadata().capacity()); config.set_bucket_count(topology.metadata().bucket_count());

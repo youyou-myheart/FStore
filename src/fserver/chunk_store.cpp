@@ -301,8 +301,8 @@ void read_exact(int fd, std::uint64_t offset, std::span<char> output) {
 } // namespace
 
 struct ChunkStore::Impl {
-    Impl(const fs::path& directory, std::uint64_t rate, AppendSync sync)
-        : root(fs::canonical(directory)), append_sync(sync), traffic(rate) {
+    Impl(const fs::path& directory, std::uint64_t rate, AppendSync sync, std::shared_ptr<TrafficLimiter> shared)
+        : root(fs::canonical(directory)), append_sync(sync), traffic(shared ? std::move(shared) : std::make_shared<TrafficLimiter>(rate)) {
         if (sync != AppendSync::Always && sync != AppendSync::None) {
             throw std::invalid_argument("invalid append sync policy");
         }
@@ -439,15 +439,15 @@ struct ChunkStore::Impl {
         return {chunk->version, chunk->version->length.load(std::memory_order_relaxed),
                 chunk->version->state.load(std::memory_order_acquire)};
     }
-    TrafficLimiter traffic;
+    std::shared_ptr<TrafficLimiter> traffic;
     std::mutex collector_mutex;
     std::jthread cleaner;
 };
 
-ChunkStore::ChunkStore(const fs::path& directory, std::uint64_t rate, AppendSync append_sync)
-    : impl_(std::make_unique<Impl>(directory, rate, append_sync)) { impl_->start_cleaner(*this); }
+ChunkStore::ChunkStore(const fs::path& directory, std::uint64_t rate, AppendSync append_sync, std::shared_ptr<TrafficLimiter> shared)
+    : impl_(std::make_unique<Impl>(directory, rate, append_sync, std::move(shared))) { impl_->start_cleaner(*this); }
 
-TrafficLimiter& ChunkStore::traffic() { return impl_->traffic; }
+TrafficLimiter& ChunkStore::traffic() { return *impl_->traffic; }
 PGInventory& ChunkStore::inventory() { return *impl_->inventory; }
 ChunkStore::~ChunkStore() { stop_background(); }
 void ChunkStore::stop_background() {
@@ -467,7 +467,7 @@ void ChunkStore::collect_trash(std::uint64_t now_ns, std::stop_token stop) {
         const auto shard = entry.path().filename().native();
         if (shard.size() == 2 && shard.find_first_not_of(hex) == shard.npos &&
             fs::is_directory(entry.symlink_status())) {
-            try { purge_shard(entry.path(), shard, now_ns, stop, impl_->traffic, *this); }
+            try { purge_shard(entry.path(), shard, now_ns, stop, *impl_->traffic, *this); }
             catch (const std::system_error& e) { std::fprintf(stderr, "trash cleanup: %s\n", e.what()); }
         }
     }
@@ -826,13 +826,28 @@ std::string ChunkStore::read_chunk(std::string_view id, std::uint64_t offset,
     return output;
 }
 
-std::uint64_t ChunkStore::delete_chunk(std::string_view id, std::uint64_t epoch) {
-    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return delete_chunk(id, epoch); });
-    auto pg_guard = impl_->inventory->guard(id, epoch, PGAccess::Namespace);
+std::uint64_t ChunkStore::delete_chunk(std::string_view id, std::uint64_t epoch, bool permanent) {
+    if(off_owner(id)) [[unlikely]]return on_owner(id,[&]{return delete_chunk(id,epoch,permanent);});
+    if(permanent)impl_->inventory->tombstone(id);
+    try {return trash_chunk(id,epoch,false,permanent);}
+    catch(const std::system_error& e) {
+        if(permanent && e.code()==std::errc::no_such_file_or_directory)return 0;
+        throw;
+    }
+}
+void ChunkStore::retire_pg_chunks(std::uint32_t pg, std::uint64_t token, unsigned limit) {
+    if (!token || !limit || limit > 128) throw std::invalid_argument("invalid retired PG collection budget");
+    const auto page = inventory().page(pg, {}, limit);
+    if (page.mode != PGMode::Retired || page.token != token) return;
+    for (const auto& chunk : page.chunks) trash_chunk(chunk.id, token, true);
+}
+std::uint64_t ChunkStore::trash_chunk(std::string_view id, std::uint64_t epoch, bool retired, bool permanent) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return trash_chunk(id, epoch, retired, permanent); });
+    auto pg_guard = impl_->inventory->guard(id, epoch, permanent ? PGAccess::Purge : retired ? PGAccess::Retire : PGAccess::Namespace, retired ? epoch : 0);
     const auto handle = impl_->find(id);
     auto& chunk = *handle;
     std::lock_guard lock(chunk.writer);
-    chunk.check_writable();
+    if (!permanent) chunk.check_writable();
     if (!chunk.version) {
         system_failure("chunk not found", ENOENT);
     }

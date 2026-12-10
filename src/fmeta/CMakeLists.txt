@@ -1,5 +1,5 @@
-add_library(fmeta_shard STATIC fmeta_shard.cpp)
-target_link_libraries(fmeta_shard PUBLIC fmaster_store replicated_kv fmeta_rpc)
+add_library(fmeta_shard STATIC fmeta_shard.cpp blob_freezer.cpp)
+target_link_libraries(fmeta_shard PUBLIC fmaster_store replicated_kv kv_coordination fmeta_rpc chunk_client)
 add_library(fmaster_blob ALIAS fmeta_shard)
 add_library(fmeta_runtime STATIC fmeta_runtime.cpp)
 target_link_libraries(fmeta_runtime PUBLIC fconfig_delta shard_service fmaster_store)

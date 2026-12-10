@@ -20,22 +20,31 @@ std::int64_t cost_ns(std::uint64_t bytes, std::uint64_t rate) {
 }
 
 TrafficLimiter::TrafficLimiter(std::uint64_t rate)
-    : rate_(rate), burst_ns_(rate ? cost_ns(quantum, rate) : 0),
-      finish_ns_(std::chrono::duration_cast<Ns>(Clock::now().time_since_epoch()).count() - burst_ns_) {
+    : rate_(rate),
+      finish_ns_(std::chrono::duration_cast<Ns>(Clock::now().time_since_epoch()).count() - (rate ? cost_ns(quantum, rate) : 0)) {
     if (!rate) throw std::invalid_argument("traffic rate must be positive");
     dispatcher_ = std::jthread([this](std::stop_token stop) { run(stop); });
 }
 
 TrafficLimiter::~TrafficLimiter() = default;
+void TrafficLimiter::set_rate(std::uint64_t bytes_per_second) {
+    if (!bytes_per_second) throw std::invalid_argument("traffic rate must be positive");
+    rate_.store(bytes_per_second, std::memory_order_relaxed);
+    // Preserve accrued virtual debt and queue fairness. Wake a dispatcher that
+    // calculated its next refill under the preceding rate.
+    incoming_.notify();
+}
 
 // Both inline grants and queued quanta debit the same token bucket. Its virtual
 // finish time can lag real time by at most one quantum when charging a request.
 Clock::time_point TrafficLimiter::charge(std::uint64_t bytes, Clock::time_point now) {
     const auto ns = std::chrono::duration_cast<Ns>(now.time_since_epoch()).count();
-    const auto cost = cost_ns(bytes, rate_);
+    const auto current_rate = rate();
+    const auto cost = cost_ns(bytes, current_rate);
+    const auto burst_ns = cost_ns(quantum, current_rate);
     auto before = finish_ns_.load(std::memory_order_relaxed);
     for (;;) {
-        const auto after = std::max(before, ns - burst_ns_) + cost;
+        const auto after = std::max(before, ns - burst_ns) + cost;
         if (after > ns) return Clock::time_point(Ns(after));
         if (finish_ns_.compare_exchange_weak(before, after, std::memory_order_relaxed))
             return Clock::time_point::min();

@@ -106,6 +106,7 @@ public:
     void apply_configuration(const wire::ConfigurationSnapshot& snapshot);
     bool configuration_writable() const;
     void list_recoveries(const wire::ListRecoveriesRequest&, wire::ListRecoveriesResponse&) const;
+    wire::RecoveryScheduling recovery_scheduling() const;
     void plan_recoveries(std::uint64_t now_ms, std::uint64_t grace_ms = 600000, std::uint32_t scan_limit = 256);
     void advance_recovery(std::uint64_t id, wire::RecoveryPhase expected, wire::RecoveryPhase next,
                           const std::string& cursor = {}, std::uint64_t chunks = 0, std::uint64_t bytes = 0);

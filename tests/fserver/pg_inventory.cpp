@@ -49,6 +49,24 @@ void lifecycle() {
         check(store.read_chunk(a, 0, 4) == "data" && store.read_chunk(c, 0, 4) == "copy", "scan preserved contents");
     }
 }
+void retired_volume_trash() {
+    Directory root; const auto key = id(10);
+    {
+        ChunkStore store(root.path); store.create_chunk(key, 100); store.append(key, "retained");
+        store.inventory().fence(37, 10, 0, PGMode::Retired);
+        store.retire_pg_chunks(37, 9); check(store.inventory().chunk_count() == 1, "stale GC touched newer fence");
+        store.retire_pg_chunks(37, 10);
+        check(store.inventory().chunk_count() == 0, "retired chunks stayed in live inventory");
+        store.collect_trash(0); // Must not bypass retention.
+    }
+    ChunkStore restarted(root.path); restarted.retire_pg_chunks(37, 10);
+    unsigned files = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(root.path)) if (entry.path().filename().string().starts_with(key + ".")) {
+        check(entry.path().parent_path().filename() == ".trash", "retired file not quarantined");
+        std::ifstream input(entry.path()); std::string bytes; input >> bytes; check(bytes == "retained", "retirement lost bytes"); ++files;
+    }
+    check(files == 1, "retired data not retained across restart");
+}
 void fences() {
     Directory root;
     const auto a = id(1), b = id(2);
@@ -110,5 +128,5 @@ void malformed_scan() {
     unit::expect<std::runtime_error>([&] { ChunkStore store(root.path); });
 }
 }
-int main() { return unit::run({{"inventory lifecycle and restart", lifecycle}, {"durable PG fences", fences},
+int main() { return unit::run({{"retired volume trash", retired_volume_trash}, {"inventory lifecycle and restart", lifecycle}, {"durable PG fences", fences},
                               {"in-flight namespace barrier", inflight_barrier}, {"reject corrupt scan", malformed_scan}}); }

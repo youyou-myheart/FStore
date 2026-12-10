@@ -282,6 +282,11 @@ void push_pg(ChunkStore& store, const wire::RepairPGRequest& request, wire::Repa
         wire::RepairRequest copy; copy.set_chunk_id(chunk.id); copy.set_destination(request.destination());
         copy.set_priority(request.priority()); copy.set_recovery_token(request.recovery_token());
         wire::RepairResponse result; push_replica(store, copy, result);
+        if(result.status().code()==wire::DELETED) {
+            // The destination has an authoritative Blob tombstone. Retire the
+            // stale source instead of resurrecting it through PG migration.
+            store.delete_chunk(chunk.id,0,true);continue;
+        }
         if (result.status().code() != wire::OK) { *response.mutable_status() = result.status(); return; }
         response.set_copied_chunks(response.copied_chunks() + 1);
         response.set_copied_bytes(response.copied_bytes() + result.length());

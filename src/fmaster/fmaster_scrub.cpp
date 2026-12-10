@@ -3,6 +3,7 @@
 #include "fha_storage.pb.h"
 #include "common/chunk_id.hpp"
 #include "common/metaspace.hpp"
+#include "common/topology/recovery_policy.hpp"
 #include "common/rpc/chunk_wire_state.hpp"
 #include <brpc/channel.h>
 #include <brpc/controller.h>
@@ -36,7 +37,13 @@ void validate(const data::PGInventoryResponse& response, const wire::PlacementGr
     if (response.mode() != data::PG_ACTIVE || response.pg_epoch() != pg.epoch())
         throw std::runtime_error("PG is fenced or its epoch changed; defer Chunk repair");
     for (const auto& entry : response.chunks()) {
-        if (!entry.has_lengths() || (!entry.retired() && !entry.capacity()) || (entry.retired() && !metadata) || entry.length() > entry.capacity() ||
+        // A permanent user tombstone describes absence, not a zero-capacity
+        // data file. Keep its validation separate from ordinary replica data.
+        const bool invalid_payload = entry.deleted()
+            ? (metadata || entry.retired() || entry.length() || entry.capacity())
+            : (!entry.has_lengths() || (!entry.retired() && !entry.capacity()) ||
+               (entry.retired() && !metadata) || entry.length() > entry.capacity());
+        if (invalid_payload ||
             (metadata ? metaspace::pg(entry.chunk_id()) : ChunkId::parse(entry.chunk_id()).pg()) != pg.id())
             throw std::runtime_error("invalid or legacy Chunk inventory");
     }
@@ -146,6 +153,14 @@ struct ChunkScrubber::Impl {
             }
             copies.push_back(std::move(entry));
         }
+        if(!job.metadata() && std::any_of(copies.begin(),copies.end(),[](const auto& copy){return copy.deleted();})) {
+            data::ChunkRequest request;request.set_chunk_id(job.chunk_id());request.set_permanent(true);
+            for(const auto& node:job.pg().replicas()) {
+                const auto reply=call(node.endpoint(),request,&data::ChunkService_Stub::DeleteChunk,stop,timeout);
+                if(!reply.permanent())throw std::runtime_error("peer does not support durable deletion");
+            }
+            store.finish_chunk_repair(job.id());return;
+        }
         if (job.metadata() && std::any_of(copies.begin(), copies.end(), [](const auto& copy) { return copy.retired(); })) {
             // Retirement follows a committed checkpoint; repair propagates that
             // decision instead of copying an obsolete payload from a lagging voter.
@@ -227,7 +242,10 @@ struct ChunkScrubber::Impl {
         std::uint32_t next = 0; std::optional<ScrubPG> group; std::string after;
         while (!stop.stop_requested()) {
             try {
-                if (store.configuration_writable()) for (unsigned budget = 0; budget < pages_per_round && !stop.stop_requested(); ++budget) {
+                const auto settings = store.recovery_scheduling(); const RecoveryPolicy policy(settings);
+                const auto pages = settings.has_scrub_pages() ? settings.scrub_pages() : pages_per_round;
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(policy.round_ms);
+                if (!policy.paused && store.configuration_writable()) for (unsigned budget = 0; budget < pages && !stop.stop_requested() && std::chrono::steady_clock::now() < until; ++budget) {
                     if (!group) { group = store.next_scrub_pg(next); if (!group) { next = 0; break; } }
                     next = group->pg.id() + 1;
                     if (group->pg.recovering()) { group.reset(); after.clear(); continue; }
@@ -248,7 +266,7 @@ struct ChunkScrubber::Impl {
         std::uint64_t cursor = 0;
         while (!stop.stop_requested()) {
             try {
-                if (store.configuration_writable()) {
+                if (!store.recovery_scheduling().paused() && store.configuration_writable()) {
                     const auto jobs = store.chunk_repairs();
                     auto it = std::find_if(jobs.begin(), jobs.end(), [&](const auto& j) { return j.id() > cursor; });
                     if (it == jobs.end()) it = jobs.begin();

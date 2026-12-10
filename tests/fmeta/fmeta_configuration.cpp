@@ -2,6 +2,8 @@
 #include "common/config/fconfig_delta.hpp"
 #include "support/unit.hpp"
 #include <functional>
+#include <brpc/controller.h>
+#include <brpc/details/controller_private_accessor.h>
 #include <future>
 #include <thread>
 #include <unistd.h>
@@ -95,6 +97,28 @@ meta::wire::PushConfigurationRequest request(master::Store& store) {
     store.enable_fha_blob_catalog(); store.enable_fha_configuration("master-layout");
     meta::wire::PushConfigurationRequest result; *result.mutable_snapshot() = store.configuration_seed();
     store.apply_configuration(result.snapshot()); store.list(*result.mutable_observations()); return result;
+}
+void runtime_budget_update() {
+    Directory directory; master::Store source(directory.path / "source");
+    wire::ApplyConfigRequest seed; *seed.mutable_topology() = topology(); source.apply_config(seed);
+    auto push = request(source); meta::wire::MetaStatus result;
+    meta::Runtime runtime(directory.path / "meta", "m0", "test-cluster", "127.0.0.1:19100", std::chrono::milliseconds(500));
+    runtime.push(push, result);
+    std::this_thread::sleep_for(std::chrono::milliseconds(550)); // Fresh config must reopen an expired owner.
+    auto next = push; next.mutable_snapshot()->set_revision(push.snapshot().revision() + 1);
+    auto* layout = next.mutable_snapshot()->mutable_topology()->mutable_metadata();
+    layout->set_fsm_byte_limit(1000000); layout->set_proposal_byte_limit(65536); layout->set_checkpoint_interval_ms(1000);
+    *next.mutable_observations()->mutable_topology() = next.snapshot().topology();
+    runtime.push(next, result); check(result.ready(), "runtime policy update stopped serving");
+    {
+        meta::Runtime::Call call(runtime);
+        ::fstore::fha::control::v1::ShardRequest query; query.set_shard_id(1);
+        ::fstore::fha::control::v1::StatusResponse status;
+        brpc::Controller controller; brpc::ControllerPrivateAccessor(&controller).set_request_protocol(brpc::PROTOCOL_BAIDU_STD); call.control().Status(&controller, &query, &status, nullptr);
+        check(status.status().code() == ::fstore::fha::v1::OK && status.shard().fsm_byte_limit() == 1000000 &&
+              status.shard().proposal_byte_limit() == 65536, "runtime budget not applied on existing owner");
+    }
+    runtime.push(next, result); check(result.ready(), "repeated runtime update failed");
 }
 void push_version_identity_and_restart() {
     Directory directory; master::Store source(directory.path / "source");
@@ -208,7 +232,7 @@ void concurrent_worker_reassignment() {
 }
 
 }
-int main() { return unit::run({{"topology resources and invariants", resources_and_validation},
+int main() { return unit::run({{"online owner capacity update", runtime_budget_update}, {"topology resources and invariants", resources_and_validation},
     {"scheduler configuration CAS and restart", scheduling_configuration_cas_and_restart},
     {"push identity/version, expiry, revocation and restart", push_version_identity_and_restart},
     {"delta order, lost ACK, freshness and restart fallback", delta_order_retry_and_restart},

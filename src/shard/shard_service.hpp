@@ -71,6 +71,7 @@ public:
     void put_kv(const ::fstore::meta::v1::KVPutRequest&, ::fstore::meta::v1::KVWriteResponse&);
     void delete_kv(const ::fstore::meta::v1::KVDeleteRequest&, ::fstore::meta::v1::KVWriteResponse&);
     void write_kv(const ::fstore::meta::v1::KVWriteRequest&, ::fstore::meta::v1::KVWriteResponse&);
+    void conditional_write_kv(const ::fstore::meta::v1::ConditionalWriteKVRequest&, ::fstore::meta::v1::ConditionalWriteKVResponse&);
     void get_kv(const ::fstore::meta::v1::KVGetRequest&, ::fstore::meta::v1::KVGetResponse&);
     void scan_kv(const ::fstore::meta::v1::KVScanRequest&, ::fstore::meta::v1::KVScanResponse&);
     void create_blob(const ::fstore::master::v1::CreateBlobRequest&, ::fstore::master::v1::CreateBlobResponse&);
@@ -79,6 +80,10 @@ public:
     void get_blob(const ::fstore::master::v1::GetBlobRequest&, ::fstore::master::v1::GetBlobResponse&);
     void list_blob_chunks(const ::fstore::master::v1::ListBlobChunksRequest&, ::fstore::master::v1::ListBlobChunksResponse&);
     void finalize_chunk(const ::fstore::master::v1::FinalizeChunkRequest&, ::fstore::master::v1::FinalizeChunkResponse&);
+    void freeze_blob_chunk(const ::fstore::meta::v1::FreezeBlobChunkRequest&, ::fstore::meta::v1::FreezeBlobChunkResponse&);
+    void delete_blob(const ::fstore::meta::v1::DeleteBlobRequest&, ::fstore::meta::v1::DeleteBlobResponse&);
+    void finalize_blob(const ::fstore::meta::v1::DeleteBlobRequest&, ::fstore::meta::v1::FinalizeBlobResponse&);
+    void get_blob_deletion(const ::fstore::meta::v1::DeleteBlobRequest&, ::fstore::meta::v1::DeleteBlobResponse&);
     void locate_chunk(const ::fstore::master::v1::LocateChunkRequest&, ::fstore::master::v1::LocateChunkResponse&);
     // Borrow request/response until completion; server framework owns these messages.
     void create_blob_async(const ::fstore::master::v1::CreateBlobRequest&, ::fstore::master::v1::CreateBlobResponse&, rpc::Completion);
@@ -88,14 +93,33 @@ public:
     void list_blob_chunks_async(const ::fstore::master::v1::ListBlobChunksRequest&, ::fstore::master::v1::ListBlobChunksResponse&, rpc::Completion);
     void locate_chunk_async(const ::fstore::master::v1::LocateChunkRequest&, ::fstore::master::v1::LocateChunkResponse&, rpc::Completion);
     void finalize_chunk_async(const ::fstore::master::v1::FinalizeChunkRequest&, ::fstore::master::v1::FinalizeChunkResponse&, rpc::Completion);
+    void freeze_blob_chunk_async(const ::fstore::meta::v1::FreezeBlobChunkRequest&, ::fstore::meta::v1::FreezeBlobChunkResponse&, rpc::Completion);
+    void delete_blob_async(const ::fstore::meta::v1::DeleteBlobRequest&, ::fstore::meta::v1::DeleteBlobResponse&, rpc::Completion);
+    void finalize_blob_async(const ::fstore::meta::v1::DeleteBlobRequest&, ::fstore::meta::v1::FinalizeBlobResponse&, rpc::Completion);
+    void get_blob_deletion_async(const ::fstore::meta::v1::DeleteBlobRequest&, ::fstore::meta::v1::DeleteBlobResponse&, rpc::Completion);
     void put_kv_async(const ::fstore::meta::v1::KVPutRequest&, ::fstore::meta::v1::KVWriteResponse&, rpc::Completion);
     void delete_kv_async(const ::fstore::meta::v1::KVDeleteRequest&, ::fstore::meta::v1::KVWriteResponse&, rpc::Completion);
     void write_kv_async(const ::fstore::meta::v1::KVWriteRequest&, ::fstore::meta::v1::KVWriteResponse&, rpc::Completion);
+    void conditional_write_kv_async(const ::fstore::meta::v1::ConditionalWriteKVRequest&, ::fstore::meta::v1::ConditionalWriteKVResponse&, rpc::Completion);
     void get_kv_async(const ::fstore::meta::v1::KVGetRequest&, ::fstore::meta::v1::KVGetResponse&, rpc::Completion);
     void scan_kv_async(const ::fstore::meta::v1::KVScanRequest&, ::fstore::meta::v1::KVScanResponse&, rpc::Completion);
     void ProposeAsync(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ProposeRequest*, ::fstore::fha::control::v1::DataResponse*, rpc::Completion);
     void LocalGetAsync(google::protobuf::RpcController*, const ::fstore::fha::control::v1::LocalGetRequest*, ::fstore::fha::control::v1::LocalGetResponse*, rpc::Completion);
     void AppendAsync(google::protobuf::RpcController*, const ::fstore::fha::control::v1::DataRequest*, ::fstore::fha::control::v1::DataResponse*, rpc::Completion);
+    void watch(const ::fstore::meta::v1::WatchRequest&, ::fstore::meta::v1::WatchResponse&);
+    void watch_async(const ::fstore::meta::v1::WatchRequest&, ::fstore::meta::v1::WatchResponse&, rpc::Completion);
+    void grant_lease(const ::fstore::meta::v1::GrantLeaseRequest&, ::fstore::meta::v1::LeaseResponse&);
+    void grant_lease_async(const ::fstore::meta::v1::GrantLeaseRequest&, ::fstore::meta::v1::LeaseResponse&, rpc::Completion);
+    void keep_alive(const ::fstore::meta::v1::LeaseRequest&, ::fstore::meta::v1::LeaseResponse&);
+    void keep_alive_async(const ::fstore::meta::v1::LeaseRequest&, ::fstore::meta::v1::LeaseResponse&, rpc::Completion);
+    void revoke_lease(const ::fstore::meta::v1::LeaseRequest&, ::fstore::meta::v1::LeaseResponse&);
+    void revoke_lease_async(const ::fstore::meta::v1::LeaseRequest&, ::fstore::meta::v1::LeaseResponse&, rpc::Completion);
+    void begin_notify(const ::fstore::meta::v1::BeginNotifyRequest&, ::fstore::meta::v1::NotifyResponse&);
+    void begin_notify_async(const ::fstore::meta::v1::BeginNotifyRequest&, ::fstore::meta::v1::NotifyResponse&, rpc::Completion);
+    void ack_notify(const ::fstore::meta::v1::AckNotifyRequest&, ::fstore::meta::v1::NotifyResponse&);
+    void ack_notify_async(const ::fstore::meta::v1::AckNotifyRequest&, ::fstore::meta::v1::NotifyResponse&, rpc::Completion);
+    void get_notify(const ::fstore::meta::v1::GetNotifyRequest&, ::fstore::meta::v1::NotifyResponse&);
+    void get_notify_async(const ::fstore::meta::v1::GetNotifyRequest&, ::fstore::meta::v1::NotifyResponse&, rpc::Completion);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

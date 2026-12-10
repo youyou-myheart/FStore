@@ -158,6 +158,18 @@ void background_inventory_categories_and_shutdown() {
     check(state.trash_bytes == 5 && state.meta_bytes == 3 && state.repair_bytes == 5,
           "root name or category overlap corrupted file statistics");
 }
+void online_policy_preserves_reservations() {
+    DiskCapacity disk("unused", {4096, 0, 0}, [] { return DiskCapacity::Sample{65536,32768,true}; }, false);
+    auto held = disk.reserve(8192);
+    disk.configure({30000, 0, 0, 0, 1});
+    check(disk.status().pending_bytes == 8192 && disk.status().scan_entries_per_second == 0, "reconfigure refunded pending IO");
+    unit::expect<ResourceExhausted>([&] { disk.reserve(1); });
+    disk.configure({4096, 0, 0, 100, 2});
+    auto resumed = disk.reserve(4096);
+    check(disk.status().pending_bytes == 12288 && disk.status().scan_budget_ms == 2, "online resume lost accounting");
+    unit::expect<std::invalid_argument>([&] { disk.configure({0,0,100}); });
+    check(disk.status().floor_bytes == 4096, "invalid configuration partially applied");
+}
 void storage_rejects_before_mutating() {
     Directory d;
     DiskCapacity::Sample sample{1000000, 900000, true};
@@ -180,6 +192,7 @@ void storage_rejects_before_mutating() {
 }
 }
 int main() { return unit::run({
+    {"online policy retains reservations", online_policy_preserves_reservations},
     {"incremental FSM counters and restore", incremental_fsm_accounting},
     {"pending growth reservation and no LSN holes", pending_reservations_and_lsn},
     {"pending delete cannot lend capacity", overlapping_delete_cannot_lend_space},

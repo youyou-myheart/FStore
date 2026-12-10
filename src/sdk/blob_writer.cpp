@@ -1,4 +1,5 @@
 #include "sdk/blob_writer.hpp"
+#include "sdk/coordination_session.hpp"
 #include "sdk/space_client_validation.hpp"
 #include "common/rpc/chunk_rpc_limits.hpp"
 #include <cerrno>
@@ -13,7 +14,8 @@ struct BlobWriter::Impl {
     bool created = false, retiring = false, finalized = false;
     bool freeze_attempted = false, freeze_pending = false, closing = false;
 
-    bool busy = false;
+    bool busy = false, handing_off = false;
+    async::Event idle;
     const std::thread::id owner = std::this_thread::get_id();
     void check_owner() const { if (owner != std::this_thread::get_id()) throw std::logic_error("BlobWriter used outside owner OS thread"); }
     struct Active {
@@ -21,7 +23,7 @@ struct BlobWriter::Impl {
         explicit Active(Impl& s) : state(s) {
             s.check_owner(); if (s.busy) throw std::logic_error("BlobWriter requires sequential operations"); s.busy = true;
         }
-        ~Active() { state.busy = false; }
+        ~Active() { state.busy = false; if(state.handing_off)state.idle.notify(); }
     };
     Impl(const std::string& master, const std::string& pool, ClientOptions opts)
         : metadata(master, pool, opts.connect_timeout_ms, opts.timeout_ms), options(opts) {}
@@ -80,7 +82,7 @@ async::Task<std::unique_ptr<BlobWriter>> BlobWriter::create_async(std::string ma
     co_await impl->initialize(pool, std::move(name), std::move(token));
     co_return std::unique_ptr<BlobWriter>(new BlobWriter(std::move(impl)));
 }
-BlobWriter::~BlobWriter() { if (impl_ && impl_->owner != std::this_thread::get_id()) std::terminate(); }
+BlobWriter::~BlobWriter() { if (impl_ && (impl_->owner != std::this_thread::get_id() || impl_->busy || impl_->handing_off)) std::terminate(); }
 std::uint64_t BlobWriter::seq_id() const { impl_->check_owner(); return impl_->sequence; }
 std::uint64_t BlobWriter::length() const { impl_->check_owner(); return impl_->total; }
 const std::string& BlobWriter::chunk_id() const { impl_->check_owner(); return impl_->route.chunk_id(); }
@@ -120,6 +122,18 @@ async::Task<AppendResult> BlobWriter::append_async(butil::IOBuf data, std::uint3
         co_return AppendResult{offset, data.size()};
     }
     throw std::logic_error("unreachable Blob append state");
+}
+async::Task<meta::wire::NotifyResponse> BlobWriter::handoff_async(meta::LeaseSession& session,std::string notification_id) {
+    auto& s=*impl_;s.check_owner();
+    if(s.handing_off)throw std::logic_error("Blob handoff is already in progress");
+    s.handing_off=true;struct Done{bool& value;~Done(){value=false;}}done{s.handing_off};
+    // A currently running append may finish or abandon its Chunk. Its Active
+    // guard wakes us after its final committed length/route have been updated.
+    s.closing=true;
+    while(s.busy)co_await s.idle;
+    Impl::Active active(s);
+    meta::wire::BlobHandoff result;result.set_chunk_id(s.route.chunk_id());result.set_length(s.committed);result.set_writer_stopped(true);
+    co_return co_await session.AckBlobHandoffAsync(std::move(notification_id),std::move(result));
 }
 void BlobWriter::close() { close_async().get(); }
 async::Task<void> BlobWriter::close_async() {

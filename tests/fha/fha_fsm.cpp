@@ -493,6 +493,24 @@ void collisions_and_binary_keys_remain_distinct() {
     KvFsm restored; restored.restore(1, fsm.snapshot());
     check(restored.scan("", std::nullopt, 64) == entries, "collision bucket did not survive restore");
 }
+void bounded_reverse_scan_matches_reference() {
+    KvFsm fsm;std::map<std::string,std::string,std::less<>> reference;
+    reference.emplace("","empty");
+    for(unsigned i=0;i<256;++i)for(unsigned j=0;j<3;++j)reference.emplace(std::string(1,static_cast<char>(i))+std::string(j,static_cast<char>(255-i)),std::string(j+1,'v'));
+    std::vector<SetEntry> all;for(const auto& [k,v]:reference)all.push_back({k,v});fsm.apply(1,encode_set_batch(all));
+    const std::vector<std::string> values{"",std::string(1,'\0'),"a","b",std::string(1,'\xff'),std::string(2,'\xff')};
+    for(const auto& prefix:values)for(int lower=-1;lower<6;++lower)for(int upper=-1;upper<6;++upper)for(int after=-1;after<6;++after)for(bool reverse:{false,true}) {
+        std::optional<std::string_view> start,end,cursor;if(lower>=0)start=values[lower];if(upper>=0)end=values[upper];if(after>=0)cursor=values[after];
+        std::vector<SetEntry> expected;for(const auto& [k,v]:reference)if(k.starts_with(prefix)&&(!start||k>=*start)&&(!end||k<*end)&&(!cursor||(reverse?k<*cursor:k>*cursor)))expected.push_back({k,v});
+        if(reverse)std::reverse(expected.begin(),expected.end());
+        for(const auto budget:{1U,120U,100000U}){
+            std::vector<SetEntry> page;size_t used=0;for(const auto& e:expected){const auto bytes=e.key.size()+e.value.size()+16;if(page.size()==7||(!page.empty()&&(used>=budget||bytes>budget-used)))break;page.push_back(e);used+=bytes;}
+            bool more=false;const auto actual=fsm.scan(prefix,cursor,7,budget,&more,start,end,reverse);
+            check(actual==page&&more==(page.size()<expected.size()),"bounded forward/reverse tournament differs from ordered reference");
+        }
+    }
+}
+
 void cross_bucket_scans_match_ordered_reference() {
     KvFsm fsm; std::map<std::string, std::string, std::less<>> reference;
     reference.emplace("", "empty"); reference.emplace(std::string("\xff", 1), "high-byte");
@@ -646,6 +664,7 @@ int main() {
         {"shard_routing_does_not_collapse_fsm_buckets", shard_routing_does_not_collapse_fsm_buckets},
         {"collisions_and_binary_keys_remain_distinct", collisions_and_binary_keys_remain_distinct},
         {"cross_bucket_scans_match_ordered_reference", cross_bucket_scans_match_ordered_reference},
+        {"bounded_reverse_scan_matches_reference",bounded_reverse_scan_matches_reference},
         {"bucket_snapshots_are_legacy_compatible_and_globally_ordered", bucket_snapshots_are_legacy_compatible_and_globally_ordered},
         {"cross_bucket_batch_allocation_failure_is_atomic", cross_bucket_batch_allocation_failure_is_atomic},
         {"restore_allocation_failure_keeps_all_live_buckets", restore_allocation_failure_keeps_all_live_buckets},

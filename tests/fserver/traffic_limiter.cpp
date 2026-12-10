@@ -82,6 +82,14 @@ int main() {
     std::cout << "% (online, trash, normal, high, low)\n";
     cancel.request_stop();
 
+    TrafficLimiter dynamic(4096);
+    std::promise<bool> updated; auto completed = updated.get_future();
+    dynamic.enqueue(TrafficLane::CopyNormal, 128 * 1024, [&](bool ok) { updated.set_value(ok); });
+    check(completed.wait_for(20ms) == std::future_status::timeout, "test did not queue throttled traffic");
+    dynamic.set_rate(64ULL << 20);
+    check(dynamic.rate() == (64ULL << 20) && completed.wait_for(1s) == std::future_status::ready && completed.get(), "online rate update failed to wake queued work");
+    bool rejected = false; try { dynamic.set_rate(0); } catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected && dynamic.stats().bytes_per_second == (64ULL << 20), "invalid rate changed limiter");
     TrafficLimiter solo(rate);
     const auto single_start = std::chrono::steady_clock::now();
     check(solo.acquire(TrafficLane::CopyLow, rate / 4), "low priority acquire failed");

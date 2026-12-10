@@ -12,9 +12,10 @@ fsm_byte_limit: 536870912       # 每个 Shard 的估算存活 KV 预算：512 M
 proposal_byte_limit: 67108864  # 每个 Shard 的 pending command 预算：64 MiB
 ```
 
-FMeta 通过 FConfigSync 接收 `Topology.metadata` 中同名字段。配置必须在初始化
-MetadataLayout 时指定；和现有 FHA runtime 配置一样，本批不支持在线变更。重启实例可
-使用不同限额；恢复不会因新限额小于已有数据而丢失或跳过已提交数据。
+FMeta 通过 FConfigSync 接收 `Topology.metadata` 中同名字段，现在支持在线修改并在现有
+Shard owner 上生效；恢复不会因新限额小于已有数据而丢失或跳过已提交数据。
+拓扑 FHA 自身的启动限额仍使用 `--fha-config`。在线配置和 Volume 用法见
+[在线容量与盘级调度](volume-operations.md)。
 
 默认 `fsm_byte_limit=0`（不限），`proposal_byte_limit=64 MiB`，后者保持原有 proposal
 字节上限且必须大于零。限额按 Shard 分别计算，不是整个 FMeta 进程的 RSS 上限。
@@ -74,8 +75,8 @@ chunk_server DATA_DIR HOST:PORT --server-id=s1 \
 水位触发后，空间超过保留量加 `disk-resume-mib` 才恢复 admission，避免反复开关。
 这批是一个拒写水位加恢复迟滞，不是分优先级的多档空间配额。
 
-本批采用 DATA_DIR 单文件系统模型，不覆盖目录内另行挂载的文件系统。
-一个 FServer 的普通数据与 `.meta_space` 共用同一预算。新建文件、普通追加、FHA CAS/日志
+兼容 DATA_DIR 单盘模型，也支持显式注册多个独立 Volume；不自动探测目录内嵌套挂载。
+同一文件系统上的普通数据与 `.meta_space` 共用预算，不同文件系统分别计费。新建文件、普通追加、FHA CAS/日志
 追加和修复安装，在第一个数据变更 syscall 前预留；连续聚合请求按整组预留。
 成功/失败的尝试都不会立刻返还给缓存的可用空间。后台采样时对跨采样窗口的 in-flight 和
 刚完成 IO 继续保守扣除，防止旧的 `available` 被多次消费。小写入按 4 KiB 估算。

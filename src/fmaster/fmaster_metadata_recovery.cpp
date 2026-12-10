@@ -16,7 +16,7 @@ namespace data = ::chunkstore::rpc::v1;
 namespace control = ::fstore::fha::control::v1;
 namespace {
 bool contains(const wire::PlacementGroup& pg, const std::string& id) {
-    return std::any_of(pg.replicas().begin(), pg.replicas().end(), [&](const auto& n) { return n.server_id() == id; });
+    return std::any_of(pg.replicas().begin(), pg.replicas().end(), [&](const auto& n) { return n.endpoint() == id; });
 }
 struct Recovery {
     Store& store; ShardService& local; const wire::PGRecovery& job;
@@ -51,7 +51,7 @@ struct Recovery {
     }
     void fence(const wire::ReplicaTarget& node, unsigned mode) {
         const auto state = inventory(node, "", 1).state();
-        if (contains(job.old_pg(), node.server_id()) && state.epoch() != job.old_pg().epoch() &&
+        if (contains(job.old_pg(), node.endpoint()) && state.epoch() != job.old_pg().epoch() &&
             !(mode == 0 && state.epoch() == job.id() && state.token() == job.id() && state.mode() == 0))
             throw std::runtime_error("metadata source has an unexpected epoch");
         if (mode == 4 && state.token() == job.id() && state.mode() == 1) return;
@@ -108,7 +108,7 @@ struct Recovery {
         for (const auto& node : sources) fence(node, 4);
         for (const auto& node : targets) fence(node, 2);
         control::DrainPGRequest q; q.set_pg_id(job.pg_id()); q.set_recovery_token(job.id());
-        for (const auto& old : job.old_pg().replicas()) if (!contains(job.new_pg(), old.server_id())) q.add_failed_endpoints(old.endpoint());
+        for (const auto& old : job.old_pg().replicas()) if (!contains(job.new_pg(), old.endpoint())) q.add_failed_endpoints(old.endpoint());
         local.drain_pg(q);
         const auto snapshot = store.configuration_snapshot();
         for (const auto& node : snapshot.topology().fmetas()) {
@@ -152,7 +152,7 @@ struct Recovery {
         for (const auto& node : sources) if (node.endpoint() != source->endpoint()) copy(*source, node, id, false);
     }
     void run() {
-        for (const auto& n : job.new_pg().replicas()) (contains(job.old_pg(), n.server_id()) ? sources : targets).push_back(n);
+        for (const auto& n : job.new_pg().replicas()) (contains(job.old_pg(), n.endpoint()) ? sources : targets).push_back(n);
         if (sources.size() < 3 || targets.empty()) throw std::runtime_error("metadata recovery requires an old quorum and replacement");
         if (job.phase() == wire::PREPARING) { drain(); return; }
         if (job.phase() == wire::ACTIVATING) {

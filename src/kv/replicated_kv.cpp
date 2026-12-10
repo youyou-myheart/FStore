@@ -64,7 +64,10 @@ async::Task<std::uint64_t> DB::SubmitAsync(std::vector<fha::KvMutation> entries,
     CheckOwner();
     if (entries.empty()) throw std::invalid_argument("empty KV batch");
     std::vector<std::string> keys; keys.reserve(entries.size());
-    for (const auto& entry : entries) keys.push_back(entry.key);
+    for (const auto& entry : entries) {
+        if (watch_ && entry.key.starts_with(fha::watch_root)) throw std::invalid_argument("reserved Watch history namespace");
+        keys.push_back(entry.key);
+    }
     auto rows = co_await rows_.lock(std::move(keys));
     const auto encode = [&](std::uint64_t assigned) {
     if (stamp) {
@@ -80,6 +83,9 @@ async::Task<std::uint64_t> DB::SubmitAsync(std::vector<fha::KvMutation> entries,
     // Preserve the existing single-Put encoding as well as ordered batches.
     auto command = entries.size() == 1 && entries[0].operation == fha::KvOperation::Put
         ? fha::encode_set(entries[0].key, entries[0].value) : fha::encode_write_batch(entries);
+    if (watch_ && std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+        return std::any_of(watch_->prefixes.begin(), watch_->prefixes.end(), [&](const auto& prefix) { return entry.key.starts_with(prefix); });
+    })) command = fha::encode_watched(command, *watch_);
     return command;
     };
     co_return co_await instance_.propose_stamped_async(encode);
@@ -108,11 +114,12 @@ std::vector<Entry> DB::Scan(std::string_view prefix, std::optional<std::string_v
     if (has_more) *has_more = result.has_more;
     return std::move(result.entries);
 }
-async::Task<DB::ScanResult> DB::ScanAsync(std::string prefix, std::optional<std::string> start_after, std::size_t limit, ReadOptions options) {
+async::Task<DB::ScanResult> DB::ScanAsync(std::string prefix, std::optional<std::string> start_after, std::size_t limit, ReadOptions options,
+    std::optional<std::string> start, std::optional<std::string> end, bool reverse) {
     CheckOwner();
     if (limit > fha::max_set_batch_entries) throw std::invalid_argument("KV scan limit exceeds 4096");
     const auto term = PrepareRead(options);
-    auto result = co_await instance_.scan_async(std::move(prefix), std::move(start_after), limit, options.scan_max_bytes);
+    auto result = co_await instance_.scan_async(std::move(prefix), std::move(start_after), limit, options.scan_max_bytes, std::move(start), std::move(end), reverse);
     if (term) ValidateReadLease(*term);
     co_return ScanResult{std::move(result.entries), result.has_more};
 }
@@ -121,5 +128,34 @@ State DB::GetState() const {
     CheckOwner();
     const auto status = instance_.status();
     return {status.leader, status.last_applied};
+}
+void DB::ConfigureWatch(fha::WatchPolicy policy) {
+    CheckOwner(); (void)fha::encode_watched(fha::encode_set("validate", ""), policy);
+    watch_ = std::move(policy);
+}
+DB::WatchPage DB::Watch(std::string_view prefix, std::uint64_t from, std::size_t limit, std::size_t max_bytes) {
+    const auto term = CheckReadLease();
+    if (!watch_ || !limit || limit > 1024 || !max_bytes || from == UINT64_MAX) throw std::invalid_argument("invalid Watch configuration or page budget");
+    WatchPage page; page.revision = GetState().last_applied;
+    const auto floor = Get(std::string(fha::watch_root)+"floor", {ReadConsistency::Local});
+    page.compacted = floor ? fha::watch_number(*floor) : page.revision;
+    if (!from) { page.next_revision = page.revision+1; ValidateReadLease(term); return page; }
+    if (from <= page.compacted) { page.next_revision = page.compacted+1; ValidateReadLease(term); return page; }
+    const auto after = fha::watch_key(from-1);
+    bool more = false;
+    auto entries = Scan(std::string(fha::watch_root)+"events/", after, limit, {ReadConsistency::Local, max_bytes}, &more);
+    for (const auto& entry : entries) {
+        WatchBatch batch{fha::watch_number(std::string_view(entry.key).substr(entry.key.size()-16)), {}, {}};
+        std::uint32_t index = 0;
+        for (auto& mutation : fha::decode_mutations(entry.value)) {
+            if (mutation.key.starts_with(prefix)) { batch.mutations.push_back(std::move(mutation)); batch.indexes.push_back(index); }
+            ++index;
+        }
+        page.next_revision = batch.revision+1;
+        if (!batch.mutations.empty()) page.batches.push_back(std::move(batch));
+    }
+    page.more = more;
+    if (!more) page.next_revision = std::max(from, page.revision+1);
+    ValidateReadLease(term); return page;
 }
 } // namespace chunkstore::kv

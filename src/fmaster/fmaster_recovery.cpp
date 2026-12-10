@@ -2,6 +2,7 @@
 #include "fmaster/fmaster_scrub.hpp"
 #include "fmaster/fmaster_metadata_recovery.hpp"
 #include "common/metaspace.hpp"
+#include "common/topology/recovery_policy.hpp"
 #include "chunk.pb.h"
 #include "common/rpc/chunk_wire_state.hpp"
 #include <brpc/channel.h>
@@ -18,7 +19,7 @@ namespace chunkstore::master {
 namespace data = ::chunkstore::rpc::v1;
 namespace {
 bool contains(const wire::PlacementGroup& pg, const std::string& id) {
-    return std::any_of(pg.replicas().begin(), pg.replicas().end(), [&](const auto& node) { return node.server_id() == id; });
+    return std::any_of(pg.replicas().begin(), pg.replicas().end(), [&](const auto& node) { return node.endpoint() == id; });
 }
 std::uint64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -41,6 +42,8 @@ struct RecoveryMonitor::Impl {
     Store& store;
     ShardService* fha;
     std::chrono::milliseconds grace, interval, timeout;
+    unsigned page_chunks = 16;
+    std::uint64_t after_job = 0;
     std::jthread thread;
     std::unique_ptr<ChunkScrubber> scrubber;
     Impl(Store& value, std::chrono::milliseconds delay, std::chrono::milliseconds period, std::chrono::milliseconds rpc_timeout,
@@ -69,7 +72,7 @@ struct RecoveryMonitor::Impl {
     }
     void fence(const wire::PGRecovery& job, const wire::ReplicaTarget& node, data::PGFenceMode mode, std::stop_token stop) {
         data::PGFenceRequest request; request.set_pg_id(job.pg_id()); request.set_recovery_token(job.id());
-        request.set_expected_epoch(contains(job.old_pg(), node.server_id()) ? job.old_pg().epoch() : 0);
+        request.set_expected_epoch(contains(job.old_pg(), node.endpoint()) ? job.old_pg().epoch() : 0);
         if (mode == data::PG_TARGET) {
             // A spare may have hosted this PG in an earlier, completed recovery.
             data::PGInventoryRequest query; query.set_pg_id(job.pg_id()); query.set_limit(1);
@@ -79,7 +82,7 @@ struct RecoveryMonitor::Impl {
         request.set_mode(mode); call(node.endpoint(), request, &data::ChunkService_Stub::FencePG, stop);
     }
     data::PGInventoryResponse inventory(const wire::PGRecovery& job, const wire::ReplicaTarget& node, std::stop_token stop) {
-        data::PGInventoryRequest request; request.set_pg_id(job.pg_id()); request.set_after_chunk(job.cursor()); request.set_limit(16);
+        data::PGInventoryRequest request; request.set_pg_id(job.pg_id()); request.set_after_chunk(job.cursor()); request.set_limit(page_chunks);
         auto result = call(node.endpoint(), request, &data::ChunkService_Stub::GetPGInventory, stop);
         if (result.recovery_token() != job.id() || (result.mode() != data::PG_SOURCE && result.mode() != data::PG_TARGET)) {
             throw std::runtime_error("PG recovery fence changed during transfer");
@@ -88,7 +91,7 @@ struct RecoveryMonitor::Impl {
     }
     data::PGInventoryResponse seal(const wire::PGRecovery& job, const wire::ReplicaTarget& node, bool inspect, std::stop_token stop) {
         data::SealPGRequest request; request.set_pg_id(job.pg_id()); request.set_recovery_token(job.id());
-        request.set_after_chunk(job.cursor()); request.set_limit(16); request.set_inspect_only(inspect);
+        request.set_after_chunk(job.cursor()); request.set_limit(page_chunks); request.set_inspect_only(inspect);
         auto result = call(node.endpoint(), request, &data::ChunkService_Stub::SealPG, stop, true);
         if (result.recovery_token() != job.id() || result.mode() != data::PG_SOURCE) throw std::runtime_error("PG sealing fence changed");
         return result;
@@ -100,8 +103,9 @@ struct RecoveryMonitor::Impl {
         }
         std::vector<wire::ReplicaTarget> sources, targets;
         for (const auto& node : job.new_pg().replicas()) {
-            (contains(job.old_pg(), node.server_id()) ? sources : targets).push_back(node);
+            (contains(job.old_pg(), node.endpoint()) ? sources : targets).push_back(node);
         }
+        if (job.planned_move()) sources.assign(job.old_pg().replicas().begin(), job.old_pg().replicas().end());
         if (sources.empty() || targets.empty()) throw std::runtime_error("invalid PG recovery membership");
         if (job.phase() == wire::PREPARING) {
             for (const auto& node : sources) fence(job, node, data::PG_SOURCE, stop);
@@ -126,7 +130,7 @@ struct RecoveryMonitor::Impl {
             for (const auto& target : targets) {
                 if (job.phase() == wire::COPYING) {
                     data::RepairPGRequest request; request.set_pg_id(job.pg_id()); request.set_recovery_token(job.id());
-                    request.set_destination(target.endpoint()); request.set_after_chunk(job.cursor()); request.set_limit(16);
+                    request.set_destination(target.endpoint()); request.set_after_chunk(job.cursor()); request.set_limit(page_chunks);
                     auto result = call(sources.front().endpoint(), request, &data::ChunkService_Stub::RepairPG, stop, true);
                     if (result.copied_chunks() != static_cast<unsigned>(canonical.chunks_size()) || result.has_next_chunk() != canonical.has_next_chunk() ||
                         result.next_chunk() != canonical.next_chunk()) throw std::runtime_error("invalid PG copy acknowledgement");
@@ -149,11 +153,20 @@ struct RecoveryMonitor::Impl {
                     timer.wait_for(lock, stop, interval, [] { return false; });
                     continue;
                 }
-                store.plan_recoveries(now_ms(), grace.count());
+                const RecoveryPolicy policy(store.recovery_scheduling());
+                if (policy.paused) { timer.wait_for(lock, stop, interval, [] { return false; }); continue; }
+                page_chunks = policy.page;
+                store.plan_recoveries(now_ms(), grace.count(), policy.scan);
                 wire::ListRecoveriesRequest request; request.set_active_only(true); request.set_limit(1000);
                 wire::ListRecoveriesResponse response; store.list_recoveries(request, response);
-                for (const auto& job : response.recoveries()) {
-                    if (stop.stop_requested() || !store.configuration_writable()) break;
+                auto* jobs = response.mutable_recoveries();
+                const auto pivot = std::upper_bound(jobs->begin(), jobs->end(), after_job, [](auto id, const auto& job) { return id < job.id(); });
+                std::rotate(jobs->begin(), pivot, jobs->end());
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(policy.round_ms);
+                for (const auto& job : *jobs) {
+                    if (stop.stop_requested() || !store.configuration_writable() || std::chrono::steady_clock::now() >= deadline) break;
+                    after_job = job.id();
+                    if (job.retry_after_unix_ms() > now_ms()) continue;
                     try { step(job, stop); }
                     catch (const std::exception& error) { if (!stop.stop_requested()) store.recovery_error(job.id(), error.what()); }
                 }

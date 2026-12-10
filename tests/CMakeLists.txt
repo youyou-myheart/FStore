@@ -1,6 +1,6 @@
 include_directories("${CMAKE_CURRENT_SOURCE_DIR}")
 add_executable(blob_writer_test sdk/blob_writer.cpp)
-target_link_libraries(blob_writer_test PRIVATE space_client chunk_service fha_storage_rpc fmaster_rpc)
+target_link_libraries(blob_writer_test PRIVATE space_client chunk_service fha_storage_rpc fmaster_rpc fmeta_shard)
 add_test(NAME blob_writer COMMAND blob_writer_test)
 set_tests_properties(blob_writer PROPERTIES LABELS "integration" TIMEOUT 60)
 add_executable(fha_rollover_test fha/fha_rollover.cpp)
@@ -321,4 +321,69 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME capacity_onebox COMMAND "${Python3_EXECUTABLE}" -B
              "${CMAKE_CURRENT_SOURCE_DIR}/integration/capacity_onebox.py" "$<TARGET_FILE_DIR:chunk_server>")
     set_tests_properties(capacity_onebox PROPERTIES LABELS "integration;e2e" TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+
+add_executable(volume_placement_test common/volume_placement.cpp)
+target_link_libraries(volume_placement_test PRIVATE fmaster_store)
+add_test(NAME volume_placement COMMAND volume_placement_test)
+set_tests_properties(volume_placement PROPERTIES LABELS "unit" TIMEOUT 60)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME volume_recovery COMMAND "${Python3_EXECUTABLE}" -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/integration/volume_recovery.py" "$<TARGET_FILE_DIR:chunk_server>")
+    set_tests_properties(volume_recovery PROPERTIES LABELS "integration;e2e" TIMEOUT 180 RUN_SERIAL TRUE)
+endif()
+
+add_executable(kv_coordination_test kv/coordination.cpp)
+target_link_libraries(kv_coordination_test PRIVATE kv_coordination)
+add_test(NAME kv_coordination COMMAND kv_coordination_test)
+set_tests_properties(kv_coordination PROPERTIES LABELS "unit" TIMEOUT 60)
+
+add_executable(coordination_session_test sdk/coordination_session.cpp)
+target_link_libraries(coordination_session_test PRIVATE fmeta_client)
+add_test(NAME coordination_session COMMAND coordination_session_test)
+set_tests_properties(coordination_session PROPERTIES LABELS "unit" TIMEOUT 30)
+
+add_executable(vecdb_metadata_test fmeta/vecdb.cpp)
+target_link_libraries(vecdb_metadata_test PRIVATE fmeta_shard)
+add_test(NAME vecdb_metadata COMMAND vecdb_metadata_test)
+set_tests_properties(vecdb_metadata PROPERTIES LABELS "unit" TIMEOUT 60)
+add_executable(permanent_delete_test fserver/permanent_delete.cpp)
+target_link_libraries(permanent_delete_test PRIVATE chunk_store)
+add_test(NAME permanent_delete COMMAND permanent_delete_test)
+set_tests_properties(permanent_delete PROPERTIES LABELS "unit" TIMEOUT 30)
+add_executable(c_abi_test sdk/c_abi.cpp)
+target_link_libraries(c_abi_test PRIVATE fstore_c fstore_common)
+add_test(NAME c_abi COMMAND c_abi_test)
+set_tests_properties(c_abi PROPERTIES LABELS "unit" TIMEOUT 15)
+enable_language(C)
+add_executable(c_header_test sdk/c_header.c)
+target_include_directories(c_header_test PRIVATE ${PROJECT_SOURCE_DIR}/src/sdk/c)
+target_link_libraries(c_header_test PRIVATE fstore_c)
+add_test(NAME c_header COMMAND c_header_test)
+set_tests_properties(c_header PROPERTIES LABELS "unit" TIMEOUT 15)
+
+# Go is optional for C++ deployments. A program named `go` is not necessarily
+# the Go compiler (some environments install a different CLI with that name).
+find_program(FSTORE_GO_EXECUTABLE go)
+if(FSTORE_GO_EXECUTABLE)
+    execute_process(COMMAND "${FSTORE_GO_EXECUTABLE}" version
+        OUTPUT_VARIABLE FSTORE_GO_VERSION ERROR_QUIET)
+    if(FSTORE_GO_VERSION MATCHES "go version go")
+        file(GLOB FSTORE_GO_SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/bindings/go/*.go")
+        add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/fstore_go_test"
+            COMMAND ${CMAKE_COMMAND} -E env
+                "GOCACHE=${CMAKE_BINARY_DIR}/go-cache" "GOPATH=${CMAKE_BINARY_DIR}/go-path"
+                "CGO_LDFLAGS=-L${CMAKE_BINARY_DIR} -Wl,-rpath,${CMAKE_BINARY_DIR}"
+                "${FSTORE_GO_EXECUTABLE}" test -c -o "${CMAKE_BINARY_DIR}/fstore_go_test" .
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/bindings/go"
+            DEPENDS fstore_c ${FSTORE_GO_SOURCES} "${PROJECT_SOURCE_DIR}/bindings/go/go.mod")
+        add_custom_target(fstore_go_tests ALL DEPENDS "${CMAKE_BINARY_DIR}/fstore_go_test")
+        add_test(NAME go_sdk COMMAND "${CMAKE_BINARY_DIR}/fstore_go_test" -test.v)
+        set_tests_properties(go_sdk PROPERTIES LABELS "unit" TIMEOUT 30)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME vecdb_onebox COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/integration/vecdb_onebox.py" "${CMAKE_BINARY_DIR}")
+            set_tests_properties(vecdb_onebox PROPERTIES LABELS "integration;e2e" TIMEOUT 180 RUN_SERIAL TRUE)
+        endif()
+    endif()
 endif()

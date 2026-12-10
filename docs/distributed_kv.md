@@ -82,7 +82,7 @@ for (auto shard : db.Shards()) {
 
 SDK 与服务端都会拒绝跨 Shard 的原子批次，拒绝前不修改数据；不提供跨 Shard 事务或全局一致快照。分页之间可以发生写入，游标不持有快照。Blob 目录 SDK 还提供按名称或 seq_id 查询、继续分配 Chunk、列出 Chunk ID、定位 Chunk。创建 Blob 只提交目录分配，物理 Chunk 的创建和数据读写仍由 FServer 接口负责。
 
-写入通过 `Shard → KV → FHA → LOG 3/5 持久化 → FSM apply` 返回。request_id 可选，最多 128 个安全 ASCII 字符；在该 Pool 的目标 Shard 内对完整批次去重，重复相同请求返回原 LSN，同 token 不同内容返回冲突。token 不提供跨 Shard 去重，默认保留 24 小时，过期后同一 ID 可作为新请求使用；到期清理通过 FHA 复制。单批最多 4090 次操作；实际编码（含命名空间、去重记录）受单条日志容量限制，过大请求在提交前拒绝。Checkpoint 已支持分段写入，配套日志、快照及去重记录回收；用户 KV 的 TTL/CAS API 仍未提供。参数、恢复内存限制与升级要求见 [FHA 性能与回收](fha-performance.md)。
+写入通过 `Shard → KV → FHA → LOG 3/5 持久化 → FSM apply` 返回。request_id 可选，最多 128 个安全 ASCII 字符；在该 Pool 的目标 Shard 内对完整批次去重，重复相同请求返回原 LSN，同 token 不同内容返回冲突。token 不提供跨 Shard 去重，默认保留 24 小时，过期后同一 ID 可作为新请求使用；到期清理通过 FHA 复制。单批最多 4090 次操作；实际编码（含命名空间、去重记录）受单条日志容量限制，过大请求在提交前拒绝。Checkpoint 已支持分段写入，配套日志、快照及去重记录回收；已增加 ConditionalWriteKV 条件批写，用户 KV 的通用 TTL API 仍未提供。参数、恢复内存限制与升级要求见 [FHA 性能与回收](fha-performance.md)。
 
 SDK 在明确的 `NOT_LEADER/WRONG_SHARD` 提交前拒绝时尝试其他承载节点，并最多刷新一次路由；读请求还会尝试跳过不可达节点。写请求遇到网络错误或其他结果不确定错误直接返回，不自行重发；调用方可等待恢复、`Refresh()` 后携带相同 request_id 和参数重试。FMaster 地址由调用方提供，目前不自动发现 FMaster 主节点。
 
@@ -116,4 +116,22 @@ Pool 的元数据使用 `fmaster/pool-name/<pool-id>/...`、`fuser/pool/<pool-id
 
 ## 本地 Lease 强读
 
-Get/Scan 不再为每次查询追加 quorum 日志。读前获取 `(config_epoch, slot)`，读后再次检查角色、Lease 和完整 term，检查失败不发布 value、entries 或分页游标。后台日志心跳仍每 100 ms 续约；Lease 期限从发送日志的时刻计算，当前协议为 500 ms。Scan 每一页独立检查，没有跨页快照。Blob 元数据读按约定只做读前检查。接管等待、时钟假设和 HeaderV3 升级要求见 [FHA 读 Lease](fha-read-lease.md)。
+Get/Scan 不再为每次查询追加 quorum 日志。读前获取 `(config_epoch, slot)`，读后再次检查角色、Lease 和完整 term，检查失败不发布 value、entries 或分页游标。后台日志心跳仍每 100 ms 续约；Lease 期限从发送日志的时刻计算，当前协议为 500 ms。Scan 每一页独立检查，没有 MVCC 跨页快照；带 route_key 的扫描用组 revision 校验整个分页过程，变化时拒绝继续并要求重试。Blob 元数据读按约定只做读前检查。接管等待、时钟假设和 HeaderV3 升级要求见 [FHA 读 Lease](fha-read-lease.md)。
+
+通用 Watch、会话 Lease 和 NotifyBarrier 的接口、恢复语义及 SDK 示例见 [KV 协调模块](kv-coordination.md)。
+
+
+## vecdb 路由组、条件写与范围扫描
+
+请求式 SDK `WriteKVAsync/GetKVAsync/ConditionalWriteAsync/ScanKVAsync` 支持可选 `route_key`。
+存在 route_key 时，键身份是 `(Pool, route_key, key)`，组内 key 固定在一个 Shard，
+与旧的无 route 命名空间分开；存在但为空的 route 也是独立组。
+
+`ConditionalWriteKV` 原子校验 exists/value 比较并提交 Put/Delete；锁覆盖比较集和写集，
+包括未修改的比较 key。必填 request_id 去重成功与失败比较，默认 24 小时。
+可带同 Pool/Shard 的 lease_guard，租约准入锁保持到 apply，不能在检查和提交间被撤销穿过。
+
+Scan 增加包含 start_key、排除 end_key、reverse 和绑定参数的 cursor。route group 的
+每次成功修改会在同批增加组 revision，翻页检测变化返回 CONFLICT，必须丢弃整次扫描后重试。
+这是乐观校验，不保留旧版本；组内 revision 的串行更新也会限制单个热组的写并发。
+跨 Shard 事务仍不支持。Go/C ABI 与 WAL 发布协议见 [vecdb 接入](vecdb-integration.md)。

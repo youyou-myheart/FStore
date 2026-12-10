@@ -1,3 +1,4 @@
+#include <set>
 #include "fserver/pg_inventory.hpp"
 #include "common/chunk_id.hpp"
 #include "fserver/chunk_store.hpp"
@@ -42,6 +43,7 @@ struct PGInventory::Group {
     std::atomic<std::uint64_t> count{0}, open{0}, generation{0};
     std::uint64_t token = 0, epoch = 0;
     PGMode mode = PGMode::Active;
+    std::set<std::string,std::less<>> deleted; // Protected by the existing PG gate.
     struct Change {
         std::shared_lock<std::shared_mutex> lock;
         explicit Change(const Group& g) : lock(g.members, std::defer_lock) {
@@ -132,6 +134,24 @@ PGInventory::PGInventory(const fs::path& root) : impl_(std::make_shared<Impl>())
             throw std::runtime_error("invalid PG fence epoch");
         }
     }
+    const auto deletions=root_/".chunk_deletions";
+    fs::create_directory(deletions);
+    if(!fs::is_directory(fs::symlink_status(deletions)))throw std::runtime_error("invalid deletion directory");
+    sync_dir(root_);
+    for(const auto& bucket:fs::directory_iterator(deletions)) {
+        const auto prefix=bucket.path().filename().string();
+        if(prefix.size()!=2 || prefix.find_first_not_of(chunk_id_hex)!=prefix.npos || !fs::is_directory(bucket.symlink_status()))
+            throw std::runtime_error("invalid deletion bucket");
+        for(const auto& entry:fs::directory_iterator(bucket)) {
+            const auto id=entry.path().filename().string();
+            if(id.size()!=30 || !valid_storage_chunk_id(id) || !id.starts_with(prefix) ||
+               !fs::is_regular_file(entry.symlink_status()) || fs::file_size(entry.path())!=0 || ChunkId::parse(id).space_id==255)
+                throw std::runtime_error("invalid permanent Chunk tombstone");
+            group(ChunkId::parse(id).pg())->deleted.insert(id);
+        }
+        sync_dir(bucket.path());
+    }
+    sync_dir(deletions);
     for (const auto& shard : fs::directory_iterator(root_)) {
         const auto name = shard.path().filename().string();
         if (name.size() != 2 || name.find_first_not_of(chunk_id_hex) != name.npos) continue;
@@ -148,6 +168,7 @@ PGInventory::PGInventory(const fs::path& root) : impl_(std::make_shared<Impl>())
             auto& groups = impl_->index[chunk_bucket(id)].groups;
             const auto found = groups.find(pg);
             if (found != groups.end() && found->second.contains(id)) throw std::runtime_error("conflicting active Chunk files during PG scan");
+            if(deleted(id))continue;
             update(id, ext == ".frozen" ? load_closed_state(entry.path()) : State::Open);
         }
     }
@@ -164,9 +185,11 @@ PGInventory::Guard PGInventory::guard(std::string_view id, std::uint64_t epoch, 
     result.group_ = group(ChunkId::parse(id).pg());
     auto& g = *result.group_;
     result.lock_ = std::shared_lock(g.gate);
+    if(access==PGAccess::Purge)return result;
+    if(!g.deleted.empty() && g.deleted.contains(id))throw ChunkDeleted("Chunk has a permanent deletion tombstone");
     if (token) {
-        const auto expected = access == PGAccess::Repair ? PGMode::Target : PGMode::Source;
-        if ((access != PGAccess::Repair && access != PGAccess::Snapshot && access != PGAccess::Seal) || g.token != token || g.mode != expected) {
+        const auto expected = access == PGAccess::Retire ? PGMode::Retired : access == PGAccess::Repair ? PGMode::Target : PGMode::Source;
+        if ((access != PGAccess::Retire && access != PGAccess::Repair && access != PGAccess::Snapshot && access != PGAccess::Seal) || g.token != token || g.mode != expected) {
             throw WriteUnavailable("recovery token or PG role mismatch");
         }
     } else if (g.epoch != epoch || g.mode == PGMode::Target || g.mode == PGMode::Retired ||
@@ -174,6 +197,31 @@ PGInventory::Guard PGInventory::guard(std::string_view id, std::uint64_t epoch, 
         throw WriteUnavailable("stale PG epoch or PG recovery fence; refresh the route");
     }
     return result;
+}
+bool PGInventory::deleted(std::string_view id) const {
+    if(id.size()!=30)return false;
+    const auto g=group(ChunkId::parse(id).pg());std::shared_lock lock(g->gate);
+    return g->deleted.contains(id);
+}
+void PGInventory::tombstone(std::string_view id) {
+    if(id.size()!=30 || !valid_storage_chunk_id(id) || ChunkId::parse(id).space_id==255)
+        throw std::invalid_argument("permanent deletion requires a user Blob Chunk ID");
+    auto g=group(ChunkId::parse(id).pg());std::unique_lock lock(g->gate);
+    if(g->deleted.contains(id))return;
+    try {
+        const auto root=root_/".chunk_deletions",directory=root/id.substr(0,2);
+        fs::create_directory(directory);
+        if(!fs::is_directory(fs::symlink_status(directory)))throw std::runtime_error("invalid deletion bucket");
+        sync_dir(root);
+        const int fd=::open((directory/std::string(id)).c_str(),O_CREAT|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
+        if(fd<0)throw std::system_error(errno,std::generic_category(),"create Chunk tombstone");
+        const int rc=::fsync(fd),error=errno;::close(fd);
+        if(rc<0)throw std::system_error(error,std::generic_category(),"sync Chunk tombstone");
+        sync_dir(directory);g->deleted.emplace(id);
+    } catch(...) {impl_->failed.store(true);throw;}
+    // Startup and subsequent inventories exclude deleted data immediately,
+    // including a crash between tombstone persistence and the trash rename.
+    remove(id);
 }
 void PGInventory::update(std::string_view id, State state) {
     if (id.size() != 30) return;

@@ -4,6 +4,7 @@
 #include "fha/fha_snapshot.hpp"
 
 #include <map>
+#include <deque>
 #include <array>
 #include <optional>
 #include <thread>
@@ -52,6 +53,20 @@ struct KvMutation {
 std::string encode_write_batch(const std::vector<KvMutation>& entries);
 // Validates legacy Set/Set batch and ordered Put/Delete batch commands.
 void validate_set(std::string_view command);
+// A watched KV command commits its changes and bounded replay history together.
+// Hidden keys are included in ordinary checkpoints; old command formats remain valid.
+inline constexpr std::string_view watch_root = "\x01" "fstore/watch/";
+struct WatchPolicy {
+    std::vector<std::string> prefixes;
+    std::uint32_t max_batches = 4096;
+    std::uint64_t max_bytes = 64ULL * 1024 * 1024;
+};
+std::string encode_watched(std::string_view command, const WatchPolicy& policy);
+std::vector<KvMutation> decode_mutations(std::string_view command);
+std::string watch_number(std::uint64_t value);
+std::uint64_t watch_number(std::string_view value);
+std::string watch_key(std::uint64_t revision);
+
 
 class KvFsm final : public Fsm {
 public:
@@ -90,7 +105,8 @@ public:
     // A nonzero byte budget admits at least one row to guarantee progress;
     // has_more reports whether another matching row remains without copying it.
     std::vector<SetEntry> scan(std::string_view prefix, std::optional<std::string_view> start_after,
-                               std::size_t limit, std::size_t max_bytes = SIZE_MAX, bool* has_more = nullptr) const;
+                               std::size_t limit, std::size_t max_bytes = SIZE_MAX, bool* has_more = nullptr,
+                               std::optional<std::string_view> start = {}, std::optional<std::string_view> end = {}, bool reverse = false) const;
     std::size_t size() const;
     std::array<std::size_t, bucket_count> bucket_sizes() const;
 
@@ -105,6 +121,10 @@ private:
     std::uint64_t key_bytes_ = 0, value_bytes_ = 0, dedup_keys_ = 0, dedup_bytes_ = 0;
     std::uint64_t last_applied_ = 0;
     std::string last_command_;
+    bool watch_loaded_ = false;
+    std::deque<std::pair<std::uint64_t, std::uint64_t>> watch_index_;
+    std::uint64_t watch_bytes_ = 0;
+    void load_watch_index();
 };
 
 } // namespace chunkstore::fha

@@ -1,6 +1,7 @@
 #include "fserver/chunk_service.hpp"
 #include "fserver/chunk_store.hpp"
 #include "fha/fha_storage_rpc.hpp"
+#include "fmeta/blob_freezer.hpp"
 #include "common/chunk_id.hpp"
 #include "common/metaspace.hpp"
 #include <brpc/server.h>
@@ -184,9 +185,61 @@ void five_replica_freeze_quorum() {
     check(client.freeze_chunk(id, 3) == 3, "3/5 Freeze quorum was rejected");
     unit::expect<chunkstore::ReplicaCommitError>([&] { client.freeze_chunk(id, 4); });
 }
+void recovery_freezer_collects_real_lengths_and_persists() {
+    Fixture f;const auto route=f.catalog.route(0);const auto& id=route.chunk_id();
+    for(unsigned i=0;i<2;++i) {
+        f.nodes[i]->store.create_chunk(id,32);
+        f.nodes[i]->store.append(id,i==0?"abc":"abcdef");
+    }
+    auto freezer=chunkstore::meta::make_blob_freezer();const auto lengths=freezer->Freeze(route).get();
+    check(lengths.size()==3 && lengths[0]==3 && lengths[1]==6 && !lengths[2],
+          "physical Freeze confused a missing replica with an empty file");
+    for(unsigned i=0;i<2;++i)check(f.nodes[i]->store.inspect_chunk(id).state==chunkstore::State::Frozen,
+                                 "Freeze RPC returned before publishing the frozen state");
+    f.nodes[0].reset();f.nodes[0]=std::make_unique<Node>(f.dir.path/"0");
+    check(f.nodes[0]->store.inspect_chunk(id).state==chunkstore::State::Frozen &&
+          f.nodes[0]->store.read_chunk(id,0,3)=="abc","Freeze state/data did not survive store restart");
+}
+void recovery_freezer_distinguishes_empty_missing_and_offline() {
+    Fixture f(5);const auto route=f.catalog.route(0);const auto& id=route.chunk_id();
+    for(unsigned i=0;i<3;++i) {
+        f.nodes[i]->store.create_chunk(id,32);
+        if(i)f.nodes[i]->store.append(id,std::string(i,'x'));
+    }
+    f.nodes[4]->server.Stop(0);f.nodes[4]->server.Join();
+    const auto lengths=chunkstore::meta::make_blob_freezer()->Freeze(route).get();
+    check(lengths.size()==5 && lengths[0].has_value() && *lengths[0]==0 && lengths[1]==1 && lengths[2]==2 &&
+          !lengths[3] && !lengths[4],"empty, missing and disconnected Freeze outcomes were conflated");
+}
+void recovery_freezer_rejects_duplicate_endpoints_before_io() {
+    Fixture f;auto route=f.catalog.route(0);const auto& id=route.chunk_id();
+    for(auto& node:f.nodes){node->store.create_chunk(id,32);node->store.append(id,"abc");}
+    route.mutable_pg()->mutable_replicas(2)->set_endpoint(route.pg().replicas(0).endpoint());
+    unit::expect<std::runtime_error>([&]{chunkstore::meta::make_blob_freezer()->Freeze(route).get();});
+    for(auto& node:f.nodes)check(node->store.inspect_chunk(id).state==chunkstore::State::Open,
+                               "invalid topology froze data before endpoint validation");
+}
+void recovery_freezer_carries_current_pg_epoch() {
+    Fixture f;auto route=f.catalog.route(0);const auto& id=route.chunk_id();
+    for(auto& node:f.nodes) {
+        node->store.create_chunk(id,32);node->store.append(id,"abc");
+        node->store.inventory().fence(route.pg().id(),10,0,chunkstore::PGMode::Source);
+        node->store.inventory().fence(route.pg().id(),10,0,chunkstore::PGMode::Active);
+    }
+    auto freezer=chunkstore::meta::make_blob_freezer();
+    for(const auto& length:freezer->Freeze(route).get())check(!length,"stale PG epoch was counted as a Freeze ACK");
+    for(auto& node:f.nodes)check(node->store.inspect_chunk(id,10).state==chunkstore::State::Open,
+                               "stale epoch physically froze a current replica");
+    route.mutable_pg()->set_epoch(10);
+    for(const auto& length:freezer->Freeze(route).get())check(length==3,"current PG epoch did not reach the data server");
+}
 }
 int main() { return unit::run({
     {"partial writes, quorum Freeze and logical read bounds", partial_write_rolls_and_records_length},
     {"metadata failure and lost acknowledgement", metadata_failure_blocks_replacement},
     {"uncertain allocation and capacity rotation", uncertain_allocation_and_capacity_rotation},
-    {"five-replica Freeze requires three acknowledgements", five_replica_freeze_quorum}}); }
+    {"five-replica Freeze requires three acknowledgements", five_replica_freeze_quorum},
+    {"FMeta freezer RPC collects lengths and survives restart",recovery_freezer_collects_real_lengths_and_persists},
+    {"FMeta freezer RPC distinguishes empty, missing and offline",recovery_freezer_distinguishes_empty_missing_and_offline},
+    {"FMeta freezer rejects duplicate endpoints before I/O",recovery_freezer_rejects_duplicate_endpoints_before_io},
+    {"FMeta freezer RPC enforces current PG epoch",recovery_freezer_carries_current_pg_epoch}}); }

@@ -71,6 +71,11 @@ async::Task<wire::KVWriteResponse> Client::write_kv_async(wire::KVWriteRequest r
     wire::KVWriteResponse response; brpc::Controller call;
     co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.WriteKV(&call, &request, &response, done); }); check(call, response); co_return response;
 }
+wire::ConditionalWriteKVResponse Client::conditional_write_kv(const wire::ConditionalWriteKVRequest& request) const { return conditional_write_kv_async(request).get(); }
+async::Task<wire::ConditionalWriteKVResponse> Client::conditional_write_kv_async(wire::ConditionalWriteKVRequest request) const {
+    wire::ConditionalWriteKVResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.ConditionalWriteKV(&call, &request, &response, done); }); check(call, response); co_return response;
+}
 wire::KVGetResponse Client::get_kv(const wire::KVGetRequest& request) const { return get_kv_async(request).get(); }
 async::Task<wire::KVGetResponse> Client::get_kv_async(wire::KVGetRequest request) const {
     wire::KVGetResponse response; brpc::Controller call;
@@ -86,6 +91,69 @@ data::FinalizeChunkResponse Client::finalize_chunk(const data::FinalizeChunkRequ
 async::Task<data::FinalizeChunkResponse> Client::finalize_chunk_async(data::FinalizeChunkRequest request) const {
     data::FinalizeChunkResponse response; brpc::Controller call;
     co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.FinalizeChunk(&call, &request, &response, done); }); check(call, response); co_return response;
+}
+wire::FreezeBlobChunkResponse Client::freeze_blob_chunk(const wire::FreezeBlobChunkRequest& request) const { return freeze_blob_chunk_async(request).get(); }
+async::Task<wire::FreezeBlobChunkResponse> Client::freeze_blob_chunk_async(wire::FreezeBlobChunkRequest request) const {
+    wire::FreezeBlobChunkResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.FreezeBlobChunk(&call, &request, &response, done); }); check(call, response); co_return response;
+}
+wire::DeleteBlobResponse Client::delete_blob(const wire::DeleteBlobRequest& request) const { return delete_blob_async(request).get(); }
+async::Task<wire::DeleteBlobResponse> Client::delete_blob_async(wire::DeleteBlobRequest request) const {
+    wire::DeleteBlobResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.DeleteBlob(&call, &request, &response, done); }); check(call, response); co_return response;
+}
+wire::FinalizeBlobResponse Client::finalize_blob(const wire::DeleteBlobRequest& request) const { return finalize_blob_async(request).get(); }
+async::Task<wire::FinalizeBlobResponse> Client::finalize_blob_async(wire::DeleteBlobRequest request) const {
+    wire::FinalizeBlobResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.FinalizeBlob(&call, &request, &response, done); }); check(call, response); co_return response;
+}
+wire::DeleteBlobResponse Client::get_blob_deletion(const wire::DeleteBlobRequest& request) const { return get_blob_deletion_async(request).get(); }
+async::Task<wire::DeleteBlobResponse> Client::get_blob_deletion_async(wire::DeleteBlobRequest request) const {
+    wire::DeleteBlobResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.GetBlobDeletion(&call, &request, &response, done); }); check(call, response); co_return response;
+}
+wire::WatchResponse Client::watch(const wire::WatchRequest& request) const { return watch_async(request).get(); }
+async::Task<wire::WatchResponse> Client::watch_async(wire::WatchRequest request) const {
+    wire::WatchResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.Watch(&call, &request, &response, done); });
+    if (!call.Failed() && response.has_status() && response.status().code()==data::COMPACTED) co_return response;
+    check(call,response); co_return response;
+}
+wire::LeaseResponse Client::grant_lease(const wire::GrantLeaseRequest& request) const { return grant_lease_async(request).get(); }
+async::Task<wire::LeaseResponse> Client::grant_lease_async(wire::GrantLeaseRequest request) const {
+    wire::LeaseResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.GrantLease(&call, &request, &response, done); });
+    check(call,response); co_return response;
+}
+wire::LeaseResponse Client::keep_alive(const wire::LeaseRequest& request) const { return keep_alive_async(request).get(); }
+async::Task<wire::LeaseResponse> Client::keep_alive_async(wire::LeaseRequest request) const {
+    wire::LeaseResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.KeepAlive(&call, &request, &response, done); });
+    check(call,response); co_return response;
+}
+wire::LeaseResponse Client::revoke_lease(const wire::LeaseRequest& request) const { return revoke_lease_async(request).get(); }
+async::Task<wire::LeaseResponse> Client::revoke_lease_async(wire::LeaseRequest request) const {
+    wire::LeaseResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.RevokeLease(&call, &request, &response, done); });
+    check(call,response); co_return response;
+}
+wire::NotifyResponse Client::begin_notify(const wire::BeginNotifyRequest& request) const { return begin_notify_async(request).get(); }
+async::Task<wire::NotifyResponse> Client::begin_notify_async(wire::BeginNotifyRequest request) const {
+    wire::NotifyResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.BeginNotify(&call, &request, &response, done); });
+    check(call,response); co_return response;
+}
+wire::NotifyResponse Client::ack_notify(const wire::AckNotifyRequest& request) const { return ack_notify_async(request).get(); }
+async::Task<wire::NotifyResponse> Client::ack_notify_async(wire::AckNotifyRequest request) const {
+    wire::NotifyResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.AckNotify(&call, &request, &response, done); });
+    check(call,response); co_return response;
+}
+wire::NotifyResponse Client::get_notify(const wire::GetNotifyRequest& request) const { return get_notify_async(request).get(); }
+async::Task<wire::NotifyResponse> Client::get_notify_async(wire::GetNotifyRequest request) const {
+    wire::NotifyResponse response; brpc::Controller call;
+    co_await async::rpc(call, [&](google::protobuf::Closure* done) { impl_->stub.GetNotify(&call, &request, &response, done); });
+    check(call,response); co_return response;
 }
 
 }

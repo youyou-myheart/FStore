@@ -18,6 +18,7 @@ namespace chunkstore::meta {
 namespace data = ::fstore::master::v1;
 namespace wire = ::fstore::meta::v1;
 
+class BlobFreezer;
 struct DedupOptions {
     std::uint64_t retention_ms = 24ULL * 3600 * 1000; // 0 = permanent
     std::function<std::uint64_t()> now_ms; // Empty uses the system wall clock.
@@ -34,7 +35,8 @@ public:
           std::vector<std::pair<std::uint32_t, std::uint32_t>> owned_ranges,
           std::string layout_identity, std::uint32_t routing_version = 0,
           std::optional<std::uint32_t> space_id = std::nullopt,
-          std::optional<std::uint64_t> pool_id = std::nullopt, DedupOptions dedup = {});
+          std::optional<std::uint64_t> pool_id = std::nullopt, DedupOptions dedup = {},
+          std::shared_ptr<BlobFreezer> freezer = {});
     ~Shard();
     unsigned collect_expired_requests(unsigned limit = 64);
     void create_blob(const data::CreateBlobRequest&, data::CreateBlobResponse&);
@@ -45,6 +47,8 @@ public:
     void finalize_chunk(const data::FinalizeChunkRequest&, data::FinalizeChunkResponse&);
     void put_kv(const wire::KVPutRequest&, wire::KVWriteResponse&);
     void delete_kv(const wire::KVDeleteRequest&, wire::KVWriteResponse&);
+    void conditional_write_kv(const wire::ConditionalWriteKVRequest&, wire::ConditionalWriteKVResponse&);
+    async::Task<wire::ConditionalWriteKVResponse> conditional_write_kv_async(wire::ConditionalWriteKVRequest);
     void write_kv(const wire::KVWriteRequest&, wire::KVWriteResponse&);
     void get_kv(const wire::KVGetRequest&, wire::KVGetResponse&);
     void scan_kv(const wire::KVScanRequest&, wire::KVScanResponse&);
@@ -61,6 +65,30 @@ public:
     async::Task<wire::KVWriteResponse> write_kv_async(wire::KVWriteRequest request);
     async::Task<wire::KVGetResponse> get_kv_async(wire::KVGetRequest request);
     async::Task<wire::KVScanResponse> scan_kv_async(wire::KVScanRequest request);
+    async::Task<wire::WatchResponse> watch_async(wire::WatchRequest request);
+    void watch(const wire::WatchRequest& request, wire::WatchResponse& response);
+    async::Task<wire::LeaseResponse> grant_lease_async(wire::GrantLeaseRequest request);
+    void grant_lease(const wire::GrantLeaseRequest& request, wire::LeaseResponse& response);
+    async::Task<wire::LeaseResponse> keep_alive_async(wire::LeaseRequest request);
+    void keep_alive(const wire::LeaseRequest& request, wire::LeaseResponse& response);
+    async::Task<wire::LeaseResponse> revoke_lease_async(wire::LeaseRequest request);
+    void revoke_lease(const wire::LeaseRequest& request, wire::LeaseResponse& response);
+    async::Task<wire::NotifyResponse> begin_notify_async(wire::BeginNotifyRequest request);
+    void begin_notify(const wire::BeginNotifyRequest& request, wire::NotifyResponse& response);
+    async::Task<wire::NotifyResponse> ack_notify_async(wire::AckNotifyRequest request);
+    void ack_notify(const wire::AckNotifyRequest& request, wire::NotifyResponse& response);
+    async::Task<wire::NotifyResponse> get_notify_async(wire::GetNotifyRequest request);
+    void get_notify(const wire::GetNotifyRequest& request, wire::NotifyResponse& response);
+    async::Task<wire::FreezeBlobChunkResponse> freeze_blob_chunk_async(wire::FreezeBlobChunkRequest);
+    void freeze_blob_chunk(const wire::FreezeBlobChunkRequest&, wire::FreezeBlobChunkResponse&);
+    void maintain_coordination();
+    void finalize_blob(const wire::DeleteBlobRequest&,wire::FinalizeBlobResponse&);
+    async::Task<wire::FinalizeBlobResponse> finalize_blob_async(wire::DeleteBlobRequest);
+    void delete_blob(const wire::DeleteBlobRequest&,wire::DeleteBlobResponse&);
+    void get_blob_deletion(const wire::DeleteBlobRequest&,wire::DeleteBlobResponse&);
+    async::Task<wire::DeleteBlobResponse> delete_blob_async(wire::DeleteBlobRequest);
+    async::Task<wire::DeleteBlobResponse> get_blob_deletion_async(wire::DeleteBlobRequest);
+    async::Task<void> collect_deleted_blobs_async(unsigned budget = 8);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

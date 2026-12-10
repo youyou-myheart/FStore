@@ -238,15 +238,16 @@ async::Task<ChunkClient::ReadResult> ChunkClient::read_with_state_async(std::str
     co_return {std::move(result), read_state(response), response.has_frozen() ? std::optional(response.frozen()) : std::nullopt};
 }
 
-std::uint64_t ChunkClient::delete_chunk(std::string_view id) const { return delete_chunk_async(std::string(id)).get(); }
-async::Task<std::uint64_t> ChunkClient::delete_chunk_async(std::string id) const {
+std::uint64_t ChunkClient::delete_chunk(std::string_view id, bool permanent) const { return delete_chunk_async(std::string(id),permanent).get(); }
+async::Task<std::uint64_t> ChunkClient::delete_chunk_async(std::string id, bool permanent) const {
     wire::ChunkRequest request;
     wire::DeleteResponse response;
     brpc::Controller controller;
     request.set_chunk_id(std::string(id));
-    request.set_pg_epoch(impl_->pg_epoch);
+    request.set_pg_epoch(impl_->pg_epoch);request.set_permanent(permanent);
     co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.DeleteChunk(&controller, &request, &response, done); });
     check_response(controller, response);
+    if(permanent && !response.permanent())throw RpcError(EPROTO,"FServer did not acknowledge a durable deletion tombstone");
     co_return response.deleted_at_ns();
 }
 

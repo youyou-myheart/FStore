@@ -2,6 +2,7 @@
 #include "common/rpc/chunk_rpc_limits.hpp"
 #include "fserver/chunk_service.hpp"
 #include "fserver/fserver_heartbeat.hpp"
+#include "fserver/volume_manager.hpp"
 #include "fha/fha_storage_rpc.hpp"
 
 #include <brpc/server.h>
@@ -160,7 +161,8 @@ int main(int argc, char** argv) {
             4 * std::clamp(std::thread::hardware_concurrency(), 4u, 16u));
         const auto polling = parse_polling(polling_arguments, workers);
         const auto sync = append_sync.value_or(chunkstore::AppendSync::Always);
-        chunkstore::ChunkStore store(argv[1], rate, sync);
+        auto traffic = std::make_shared<chunkstore::TrafficLimiter>(rate);
+        chunkstore::ChunkStore store(argv[1], rate, sync, traffic);
         std::shared_ptr<chunkstore::DiskCapacity> disk_capacity;
         // Standalone nodes without heartbeat or a configured guard have no
         // consumer for capacity sampling. Registered nodes collect by default.
@@ -177,10 +179,13 @@ int main(int argc, char** argv) {
                   << " idle-poll-us=" << meta_io.idle_poll_us << " max-requests/worker=" << meta_io.max_requests
                   << " max-bytes/worker=" << meta_io.max_bytes << '\n';
         auto service = chunkstore::make_chunk_service(store, workers, static_cast<unsigned>(concurrency), polling, &meta_service.store());
+        std::unique_ptr<chunkstore::VolumeManager> volumes;
         std::unique_ptr<chunkstore::FServerStatusService> heartbeat;
         if (server_id) {
+            volumes = std::make_unique<chunkstore::VolumeManager>(argv[1], advertised_endpoint.value_or(endpoint),
+                store, meta_service.store(), disk_capacity, traffic, disk_options, sync);
             heartbeat = std::make_unique<chunkstore::FServerStatusService>(
-                *server_id, advertised_endpoint.value_or(endpoint), &store, &meta_service.store());
+                *server_id, advertised_endpoint.value_or(endpoint), &store, &meta_service.store(), volumes.get());
         }
         brpc::FLAGS_max_body_size = (server_id ? 16 * 1024 * 1024 : chunkstore::max_rpc_payload) + 64 * 1024;
         brpc::Server server;

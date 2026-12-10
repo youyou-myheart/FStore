@@ -1,8 +1,10 @@
 #include "support/fmaster_fixture.hpp"
 #include "support/lease_clock.hpp"
 #include "fmeta/fmeta_shard.hpp"
+#include "fmeta/blob_freezer.hpp"
 #include "fha/fha_instance.hpp"
 #include "kv/replicated_kv.hpp"
+#include "kv/coordination.hpp"
 #include "common/routing/space_shard.hpp"
 #include "support/unit.hpp"
 #include "support/paused_replica.hpp"
@@ -50,9 +52,9 @@ struct Worker {
     fha::Instance instance;
     kv::DB db;
     meta::Shard shard;
-    Worker(std::vector<std::shared_ptr<fha::Replica>> replicas, const master::Store& store, unsigned id, unsigned space, bool fresh, std::optional<std::uint64_t> pool = std::nullopt, fha::LeaseClock* clock = nullptr, meta::DedupOptions dedup = {})
+    Worker(std::vector<std::shared_ptr<fha::Replica>> replicas, const master::Store& store, unsigned id, unsigned space, bool fresh, std::optional<std::uint64_t> pool = std::nullopt, fha::LeaseClock* clock = nullptr, meta::DedupOptions dedup = {}, std::shared_ptr<meta::BlobFreezer> freezer = {})
         : instance(std::move(replicas), "root-" + std::to_string(id), fresh ? "primary" : "follower", fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), clock),
-          db(instance), shard(db, store, id, 0, {}, "named-" + std::to_string(id), 2, space, pool, std::move(dedup)) {
+          db(instance), shard(db, store, id, 0, {}, "named-" + std::to_string(id), 2, space, pool, std::move(dedup), std::move(freezer)) {
         if (fresh) { instance.bootstrap(); instance.campaign(); } else instance.catch_up();
     }
 };
@@ -101,6 +103,221 @@ struct Fixture {
     }
     Worker& owner(const wire::Pool& pool, std::string_view key) { return worker(pool, meta::name_shard(pool, key)); }
 };
+struct Freezer final : meta::BlobFreezer {
+    std::vector<std::optional<std::uint64_t>> lengths{3,6,6};
+    chunkstore::async::Event gate;
+    bool paused=false;unsigned calls=0;
+    chunkstore::async::Task<std::vector<std::optional<std::uint64_t>>> Freeze(const wire::ChunkRoute&) override {
+        ++calls;if(paused)co_await gate;co_return lengths;
+    }
+};
+struct FreezeFixture {
+    Fixture f;
+    wire::Pool pool=f.create("logs",1);
+    std::shared_ptr<Freezer> freezer=std::make_shared<Freezer>();
+    Worker worker{f.replicas,f.store,pool.shard_ids(0),pool.space_id(),true,pool.id(),&f.clock,{},freezer};
+    mw::FreezeBlobChunkRequest request;
+    FreezeFixture(){wire::CreateBlobRequest r;r.set_pool("logs");r.set_blob_name("freeze");r.set_preallocate_chunks(1);r.set_request_id("create");auto created=worker.shard.create_blob_async(r).get();request.set_pool("logs");request.set_chunk_id(created.chunks(0).chunk_id());}
+    wire::LocateChunkResponse locate(){wire::LocateChunkRequest r;r.set_pool("logs");r.set_chunk_id(request.chunk_id());return worker.shard.locate_chunk_async(r).get();}
+};
+void freeze_recovery_length_and_retry(){
+    FreezeFixture f;f.freezer->lengths={3,6,std::nullopt};
+    const auto recovered=f.worker.shard.freeze_blob_chunk_async(f.request).get();
+    check(recovered.closed().length()==6 && recovered.closed().freeze_pending(),"recovery did not retain longest frozen prefix");
+    check(f.locate().chunk().closed().length()==6,"Freeze ACK preceded Blob metadata commit");
+    f.freezer->lengths={6,6,9};
+    const auto retry=f.worker.shard.freeze_blob_chunk_async(f.request).get();
+    check(retry.closed().length()==6 && !retry.closed().freeze_pending(),"retry expanded immutable length or failed to clear pending");
+    const auto revision=retry.blob().revision();
+    check(f.worker.shard.freeze_blob_chunk_async(f.request).get().blob().revision()==revision,"successful retry rewrote metadata");
+    Worker follower(f.f.replicas,f.f.store,f.pool.shard_ids(0),f.pool.space_id(),false,f.pool.id(),&f.f.clock);
+    follower.instance.campaign();
+    wire::LocateChunkRequest lookup;lookup.set_pool("logs");lookup.set_chunk_id(f.request.chunk_id());
+    check(follower.shard.locate_chunk_async(lookup).get().chunk().closed().length()==6,"new leader lost recovered length");
+}
+void freeze_requires_quorum_and_scope(){
+    FreezeFixture f;f.freezer->lengths={6,std::nullopt,std::nullopt};
+    unit::expect<master::Error>([&]{f.worker.shard.freeze_blob_chunk_async(f.request).get();});
+    check(!f.locate().chunk().has_closed(),"minority Freeze published length");
+    auto wrong=f.request;wrong.set_pool("other");const auto calls=f.freezer->calls;
+    unit::expect<master::Error>([&]{f.worker.shard.freeze_blob_chunk_async(wrong).get();});
+    check(f.freezer->calls==calls,"wrong Pool reached physical data");
+    f.freezer->lengths={0,0,std::nullopt};check(f.worker.shard.freeze_blob_chunk_async(f.request).get().closed().length()==0,"empty frozen Chunk rejected");
+}
+void freeze_row_lock_and_term_change(){
+    FreezeFixture f;f.freezer->paused=true;
+    auto freezing=f.worker.shard.freeze_blob_chunk_async(f.request);
+    wire::FinalizeChunkRequest finalize;finalize.set_pool("logs");finalize.set_chunk_id(f.request.chunk_id());finalize.set_length(3);
+    auto closing=f.worker.shard.finalize_chunk_async(finalize);
+    check(!freezing.ready() && !closing.ready(),"Freeze blocked owner or released Blob row before persistence");
+    f.freezer->gate.notify();freezing.get();
+    unit::expect<master::Error>([&]{closing.get();});
+    FreezeFixture next;next.freezer->paused=true;auto lost=next.worker.shard.freeze_blob_chunk_async(next.request);
+    next.worker.instance.step_down();next.freezer->gate.notify();
+    unit::expect<kv::Conflict>([&]{lost.get();});
+    next.worker.instance.campaign();check(!next.locate().chunk().has_closed(),"former leader published frozen length");
+}
+void freeze_metadata_failure_retry(){
+    FreezeFixture f;for(unsigned i=0;i<3;++i)f.f.voters[i]->online=false;
+    unit::expect<std::exception>([&]{f.worker.shard.freeze_blob_chunk_async(f.request).get();});
+    for(auto& voter:f.f.voters)voter->online=true;
+    f.worker.instance.campaign();
+    const auto result=f.worker.shard.freeze_blob_chunk_async(f.request).get();
+    check(result.closed().length()==6 && f.locate().chunk().closed().length()==6,"retry after Freeze/metadata failure lost boundary");
+}
+void freeze_rejects_invalid_replica_results() {
+    for(unsigned kind=0;kind<3;++kind) {
+        FreezeFixture f; const auto capacity=f.locate().chunk().space().spec().chunk_size();
+        if(kind==0)f.freezer->lengths={3};
+        if(kind==1)f.freezer->lengths={3,3,3,3};
+        if(kind==2)f.freezer->lengths={3,3,capacity+1};
+        const auto applied=f.worker.instance.status().last_applied;
+        unit::expect<kv::Corrupt>([&]{f.worker.shard.freeze_blob_chunk_async(f.request).get();});
+        check(!f.locate().chunk().has_closed() && f.worker.instance.status().last_applied==applied,
+              "invalid physical result changed Blob metadata");
+        f.freezer->lengths={3,3,std::nullopt};
+        check(f.worker.shard.freeze_blob_chunk_async(f.request).get().closed().length()==3,
+              "invalid response retained a lock or poisoned retry");
+    }
+}
+void freeze_never_shrinks_or_expands_committed_extent() {
+    FreezeFixture f;
+    wire::FinalizeChunkRequest close;close.set_pool("logs");close.set_chunk_id(f.request.chunk_id());
+    close.set_length(6);close.set_freeze_pending(true);f.worker.shard.finalize_chunk_async(close).get();
+    const auto applied=f.worker.instance.status().last_applied;
+    f.freezer->lengths={3,5,std::nullopt};
+    const auto error=unit::expect<master::Error>([&]{f.worker.shard.freeze_blob_chunk_async(f.request).get();});
+    check(error.code()==wire::STORAGE_ERROR && f.worker.instance.status().last_applied==applied,
+          "short replicas truncated the committed extent");
+    f.freezer->lengths={9,9,9};
+    const auto longer=f.worker.shard.freeze_blob_chunk_async(f.request).get();
+    check(longer.closed().length()==6 && longer.closed().freeze_pending(),
+          "longer unconfirmed tails expanded the logical length or cleared pending");
+    f.freezer->lengths={6,6,6};
+    const auto aligned=f.worker.shard.freeze_blob_chunk_async(f.request).get();
+    check(aligned.closed().length()==6 && !aligned.closed().freeze_pending(),"aligned replicas did not clear pending");
+    f.freezer->lengths={6,9,9};
+    const auto retry=f.worker.shard.freeze_blob_chunk_async(f.request).get();
+    check(!retry.closed().freeze_pending() && retry.blob().revision()==aligned.blob().revision(),
+          "retry reversed a durable completed Freeze");
+}
+void freeze_serializes_same_blob_but_allows_other_rows() {
+    FreezeFixture f;f.freezer->paused=true;
+    auto freezing=f.worker.shard.freeze_blob_chunk_async(f.request);
+    wire::AllocateChunksRequest allocate;allocate.set_pool("logs");allocate.set_count(1);
+    allocate.set_seq_id(chunkstore::ChunkId::parse(f.request.chunk_id()).seq_id);allocate.set_request_id("while-freezing");
+    auto allocation=f.worker.shard.allocate_chunks_async(allocate);
+    mw::KVPutRequest put;put.set_pool("logs");put.set_key("independent");put.set_value("progress");put.set_request_id("independent-write");
+    auto independent=f.worker.shard.put_kv_async(put);
+    independent.get();
+    check(!freezing.ready() && !allocation.ready(),"same Blob bypassed Freeze row lock");
+    f.freezer->gate.notify();freezing.get();const auto added=allocation.get();
+    check(added.chunks_size()==1 && added.chunks(0).chunk_id()!=f.request.chunk_id(),
+          "queued allocation failed to continue after Freeze");
+}
+void freeze_rechecks_pg_epoch_before_publish() {
+    FreezeFixture f;f.freezer->paused=true;
+    auto operation=f.worker.shard.freeze_blob_chunk_async(f.request);
+    auto snapshot=f.f.store.configuration_snapshot();const auto original=f.locate().chunk();
+    snapshot.set_revision(snapshot.revision()+1);
+    snapshot.mutable_catalog()->set_revision(snapshot.catalog().revision()+1);
+    snapshot.mutable_catalog()->set_recovery_sequence(1);
+    for(auto& state:*snapshot.mutable_catalog()->mutable_spaces())if(state.space().id()==f.pool.space_id()) {
+        auto* pg=state.add_overrides();*pg=original.pg();pg->set_epoch(1);
+    }
+    // Apply an authoritative topology update while Freeze replies are pending.
+    try {f.f.store.apply_configuration(snapshot);}
+    catch(...) {f.freezer->gate.notify();try{operation.get();}catch(...){}throw;}
+    f.freezer->gate.notify();
+    const auto error=unit::expect<master::Error>([&]{operation.get();});
+    check(error.code()==wire::CONFLICT && !f.locate().chunk().has_closed(),
+          "old PG epoch replies published a length");
+    f.freezer->paused=false;
+    check(f.worker.shard.freeze_blob_chunk_async(f.request).get().closed().length()==6,
+          "Freeze could not retry against the new PG epoch");
+}
+void freeze_checkpoint_restores_boundary_and_revision() {
+    FreezeFixture f;
+    const auto result=f.worker.shard.freeze_blob_chunk_async(f.request).get();
+    f.worker.db.Checkpoint();f.worker.instance.heartbeat();
+    Worker replacement(f.f.replicas,f.f.store,f.pool.shard_ids(0),f.pool.space_id(),false,f.pool.id(),&f.f.clock,{},f.freezer);
+    replacement.instance.campaign();const auto applied=replacement.instance.status().last_applied;
+    const auto restored=replacement.shard.freeze_blob_chunk_async(f.request).get();
+    check(restored.closed().SerializeAsString()==result.closed().SerializeAsString() &&
+          restored.blob().revision()==result.blob().revision() && replacement.instance.status().last_applied==applied,
+          "checkpoint/takeover lost extent or rewrote an already completed Freeze");
+}
+void graceful_handoff_atomic_metadata_and_ack(){
+    FreezeFixture f;const auto shard=f.pool.shard_ids(0);
+    mw::GrantLeaseRequest grant;grant.set_pool("logs");grant.set_shard_id(shard);grant.set_session_id("old-sdk");grant.set_request_id("session");grant.set_ttl_ms(60000);
+    const auto lease=f.worker.shard.grant_lease_async(grant).get().lease();
+    mw::BeginNotifyRequest begin;begin.set_pool("logs");begin.set_shard_id(shard);begin.set_topic("blob.handoff");begin.set_payload(f.request.chunk_id());begin.set_request_id("handoff");
+    auto* target=begin.add_targets();target->set_lease_id(lease.id());target->set_generation(lease.generation());
+    const auto round=f.worker.shard.begin_notify_async(begin).get().notification();
+    mw::AckNotifyRequest ack;ack.set_pool("logs");ack.set_shard_id(shard);ack.set_notify_id(round.id());
+    auto* identity=ack.mutable_lease();identity->set_pool("logs");identity->set_shard_id(shard);identity->set_lease_id(lease.id());identity->set_generation(lease.generation());identity->set_session_id(lease.session_id());
+    unit::expect<master::Error>([&]{f.worker.shard.ack_notify_async(ack).get();});
+    check(!f.locate().chunk().has_closed(),"receipt ACK wrote a boundary");
+    auto* result=ack.mutable_blob_handoff();result->set_chunk_id(f.request.chunk_id());result->set_length(3);result->set_writer_stopped(true);
+    auto invalid=ack;invalid.mutable_lease()->set_session_id("impostor");
+    unit::expect<kv::CoordinationError>([&]{f.worker.shard.ack_notify_async(invalid).get();});
+    check(!f.locate().chunk().has_closed(),"wrong session changed metadata");
+    for(unsigned i=0;i<3;++i)f.f.voters[i]->online=false;
+    unit::expect<std::exception>([&]{f.worker.shard.ack_notify_async(ack).get();});
+    for(auto& voter:f.f.voters)voter->online=true;
+    f.worker.instance.campaign();
+    mw::GetNotifyRequest recovered_get;recovered_get.set_pool("logs");recovered_get.set_shard_id(shard);recovered_get.set_notify_id(round.id());
+    const auto recovered_round=f.worker.shard.get_notify_async(recovered_get).get().notification();
+    const bool recovered_ack=recovered_round.state()==mw::Notification::COMPLETE;
+    // A failed/ambiguous write may be adopted by election recovery. Neither
+    // possible outcome may expose just the ACK or just the metadata boundary.
+    check(f.locate().chunk().has_closed()==recovered_ack,"recovered ACK and boundary were not atomic");
+    const auto before=f.worker.instance.status().last_applied;
+    const auto response=f.worker.shard.ack_notify_async(ack).get();
+    check(response.notification().state()==mw::Notification::COMPLETE && response.notification().acknowledgements(0).blob_handoff().length()==3,"typed handoff result was not delivered");
+    check(f.worker.instance.status().last_applied==before+(recovered_ack?0:1) && f.locate().chunk().closed().length()==3,"length and execution ACK were not one atomic apply");
+    check(f.freezer->calls==0,"live handoff queried FServers");
+    check(f.worker.shard.ack_notify_async(ack).get().revision()==response.revision(),"handoff retry wrote again");
+    invalid=ack;invalid.mutable_blob_handoff()->set_length(4);
+    unit::expect<kv::CoordinationError>([&]{f.worker.shard.ack_notify_async(invalid).get();});
+    Worker follower(f.f.replicas,f.f.store,shard,f.pool.space_id(),false,f.pool.id(),&f.f.clock);follower.instance.campaign();
+    mw::GetNotifyRequest get;get.set_pool("logs");get.set_shard_id(shard);get.set_notify_id(round.id());
+    check(follower.shard.get_notify_async(get).get().notification().acknowledgements(0).blob_handoff().length()==3,"handoff length ACK lost after takeover");
+}
+void handoff_rejects_invalid_execution_and_racing_freeze() {
+    for(unsigned kind=0;kind<5;++kind) {
+        FreezeFixture f;const auto shard=f.pool.shard_ids(0);
+        mw::GrantLeaseRequest grant;grant.set_pool("logs");grant.set_shard_id(shard);
+        grant.set_session_id("writer");grant.set_request_id("grant");grant.set_ttl_ms(60000);
+        const auto lease=f.worker.shard.grant_lease_async(grant).get().lease();
+        mw::BeginNotifyRequest begin;begin.set_pool("logs");begin.set_shard_id(shard);
+        begin.set_request_id("handoff");begin.set_topic(kind==2?"unrelated":"blob.handoff");
+        begin.set_payload(kind==3?"another-chunk":f.request.chunk_id());
+        auto* target=begin.add_targets();target->set_lease_id(lease.id());target->set_generation(lease.generation());
+        const auto round=f.worker.shard.begin_notify_async(begin).get().notification();
+        mw::AckNotifyRequest ack;ack.set_pool("logs");ack.set_shard_id(shard);ack.set_notify_id(round.id());
+        auto* identity=ack.mutable_lease();identity->set_pool("logs");identity->set_shard_id(shard);
+        identity->set_lease_id(lease.id());identity->set_generation(lease.generation());identity->set_session_id(lease.session_id());
+        auto* handoff=ack.mutable_blob_handoff();handoff->set_chunk_id(f.request.chunk_id());
+        handoff->set_length(kind==1?f.locate().chunk().space().spec().chunk_size()+1:3);handoff->set_writer_stopped(kind!=0);
+        if(kind==4) {
+            f.freezer->paused=true;auto freeze=f.worker.shard.freeze_blob_chunk_async(f.request);
+            auto acknowledgement=f.worker.shard.ack_notify_async(ack);
+            const bool serialized=!freeze.ready() && !acknowledgement.ready();
+            f.freezer->gate.notify();freeze.get();
+            unit::expect<master::Error>([&]{acknowledgement.get();});
+            check(serialized,"handoff bypassed an in-flight Freeze");
+            check(f.locate().chunk().closed().length()==6,"racing handoff overwrote frozen boundary");
+        } else {
+            unit::expect<master::Error>([&]{f.worker.shard.ack_notify_async(ack).get();});
+            check(!f.locate().chunk().has_closed(),"invalid handoff published a boundary");
+        }
+        mw::GetNotifyRequest get;get.set_pool("logs");get.set_shard_id(shard);get.set_notify_id(round.id());
+        const auto retained=f.worker.shard.get_notify_async(get).get().notification();
+        check(retained.state()==mw::Notification::PENDING && retained.acknowledgements_size()==0,
+              "failed handoff left a successful execution ACK");
+    }
+}
 void queued_blob_creation_extensions_and_finalize() {
     Fixture f; const auto pool = f.create("logs", 1); auto& w = f.owner(pool, "blob");
     wire::CreateBlobRequest create; create.set_pool("logs"); create.set_blob_name("blob"); create.set_request_id("make"); create.set_preallocate_chunks(1);
@@ -455,8 +672,36 @@ void pool_picker_balances_creates_extensions_and_retries() {
     for (const auto& r : more.chunks()) check(all.insert(r.chunk_id()).second, "new leader reused existing index");
 }
 
+void coordination_resnapshot_after_compaction() {
+    Fixture f; const auto pool=f.create("logs",1); const auto id=pool.shard_ids(0); auto& worker=f.worker(pool,id);
+    mw::GrantLeaseRequest grant; grant.set_pool(pool.name()); grant.set_shard_id(id); grant.set_session_id("sdk"); grant.set_request_id("lease");
+    const auto lease=worker.shard.grant_lease_async(grant).get().lease();
+    mw::BeginNotifyRequest begin; begin.set_pool(pool.name()); begin.set_shard_id(id); begin.set_request_id("notify"); begin.set_topic("blob/a");
+    auto* target=begin.add_targets(); target->set_lease_id(lease.id()); target->set_generation(lease.generation());
+    const auto notification=worker.shard.begin_notify_async(begin).get().notification();
+    worker.db.ConfigureWatch({{"fuser/","fcoord/"},1,4096});
+    for(const auto& key:{"a","b"}) { mw::KVPutRequest put; put.set_pool(pool.name()); put.set_key(key); put.set_value("user"); worker.shard.put_kv_async(put).get(); }
+    mw::WatchRequest watch; watch.set_pool(pool.name()); watch.set_shard_id(id); watch.set_domain(mw::WatchRequest::NOTIFICATIONS); watch.set_from_revision(1);
+    check(worker.shard.watch_async(watch).get().status().code()==wire::COMPACTED,"control history did not compact");
+    mw::KVScanRequest scan; scan.set_pool(pool.name()); scan.set_shard_id(id); scan.set_domain(mw::WatchRequest::NOTIFICATIONS);
+    auto page=worker.shard.scan_kv_async(scan).get(); mw::Notification restored;
+    check(page.entries_size()==1 && restored.ParseFromString(page.entries(0).value()) && restored.id()==notification.id() && restored.state()==mw::Notification::PENDING,
+        "compaction made pending notification undiscoverable");
+    scan.set_domain(mw::WatchRequest::LEASES); page=worker.shard.scan_kv_async(scan).get(); mw::Lease restored_lease;
+    check(page.entries_size()==1 && restored_lease.ParseFromString(page.entries(0).value()) && restored_lease.id()==lease.id(),"lease resnapshot lost identity");
+    scan.set_allow_stale(true); unit::expect<master::Error>([&]{worker.shard.scan_kv_async(scan).get();});
+    scan.set_allow_stale(false); scan.set_domain(mw::WatchRequest::KV); page=worker.shard.scan_kv_async(scan).get();
+    check(page.entries_size()==2 && page.entries(0).value()=="user","ordinary Scan leaked internal coordination keys");
 }
-int main() { return unit::run({{"queued Blob create, allocation and finalize", queued_blob_creation_extensions_and_finalize},
+
+}
+int main() { return unit::run({{"live handoff atomically commits length and ACK",graceful_handoff_atomic_metadata_and_ack},{"FMeta freezes and commits recovered length",freeze_recovery_length_and_retry},{"Freeze quorum and Pool isolation",freeze_requires_quorum_and_scope},{"Freeze row lock and leadership loss",freeze_row_lock_and_term_change},{"Freeze succeeded before metadata failure",freeze_metadata_failure_retry},{"control resnapshot after Watch compaction",coordination_resnapshot_after_compaction},{"queued Blob create, allocation and finalize", queued_blob_creation_extensions_and_finalize},
+    {"Freeze rejects malformed replica results",freeze_rejects_invalid_replica_results},
+    {"Freeze preserves committed boundary and monotonic state",freeze_never_shrinks_or_expands_committed_extent},
+    {"Freeze isolates only the affected Blob",freeze_serializes_same_blob_but_allows_other_rows},
+    {"Freeze rejects replies from an old PG epoch",freeze_rechecks_pg_epoch_before_publish},
+    {"Freeze boundary survives checkpoint and takeover",freeze_checkpoint_restores_boundary_and_revision},
+    {"handoff validation and Freeze race remain atomic",handoff_rejects_invalid_execution_and_racing_freeze},
     {"queued KV rows and exact dedup LSN", queued_kv_rows_and_exact_dedup_lsn},{"legacy dedup migration and permanent retention", legacy_dedup_gets_a_full_retention_window}, {"replicated dedup expiration and failed quorum", dedup_expiration_is_replicated_and_atomic}, {"Blob precheck and KV double check without storage IO", blob_precheck_and_kv_double_check}, {"legacy named Space remains readable", legacy_named_space_keeps_its_namespace}, {"atomic Pool/Shard allocation and retries", atomic_space_resources_and_retry},
     {"Pool picker: shared Space, retries and takeover", pool_picker_balances_creates_extensions_and_retries},
     {"named Blob routing and user namespace isolation", named_blobs_and_namespace_isolation},

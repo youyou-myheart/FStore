@@ -33,6 +33,7 @@ message Config {
   optional string local_checkpoint_directory = 16; // Per-node verification snapshots, not shared authority.
   optional uint64 fsm_byte_limit = 17; // Per shard, estimated live KV bytes. Default 0 (unlimited).
   optional uint64 proposal_byte_limit = 18; // Per shard queued + in-flight commands, default 64 MiB.
+  optional uint32 gc_chunks_per_round = 19; // Default 1, 0 pauses background journal GC.
   optional uint32 configuration_shard_id = 12; // Default smallest shard ID; identical on all peers.
 }
 
@@ -100,6 +101,7 @@ message ShardStatus {
   uint64 gc_retries = 57;
   bool gc_ancestry_pending = 58;
   uint64 observed_activation_bytes = 59;
+  uint64 checkpoint_lag_entries = 60;
 }
 message GarbageCollectRequest { uint32 shard_id = 1; uint32 budget = 2; } // 1..1024 candidate chunks.
 message GarbageCollectResponse { fstore.fha.v1.Status status = 1; uint32 retired_chunks = 2; ShardStatus shard = 3; }
@@ -115,6 +117,7 @@ message RecoveryStatusResponse {
   uint64 attempts = 4; uint64 checkpoint_bytes = 5; uint64 checkpoint_processed_bytes = 6;
   uint64 replayed_entries = 7; uint64 applied_lsn = 8; uint64 target_lsn = 9;
   uint64 elapsed_ms = 10; uint64 idle_ms = 11;
+  string last_error = 12;
 }
 message TransferLeaderRequest {
   uint32 shard_id = 1;

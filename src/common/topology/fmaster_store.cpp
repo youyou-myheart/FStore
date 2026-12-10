@@ -2,6 +2,7 @@
 #include "common/topology/fmaster_store.hpp"
 #include "common/metaspace.hpp"
 #include "common/topology/fmaster_placement.hpp"
+#include "common/topology/recovery_policy.hpp"
 #include "common/chunk_id.hpp"
 #include "common/fpicker.hpp"
 
@@ -149,6 +150,11 @@ std::string normalized_path(const std::string& value) {
 
 void normalize(wire::Topology& topology, bool resolve_hostnames = true) {
     if (topology.ByteSizeLong() > max_config_bytes) throw Error(wire::INVALID_ARGUMENT, "configuration exceeds 16 MiB");
+    try { RecoveryPolicy validate(topology.recovery_scheduling()); } catch (const std::invalid_argument& e) { throw Error(wire::INVALID_ARGUMENT, e.what()); }
+    const auto validate_storage = [](const wire::StoragePolicy& p) {
+        if (p.min_free_percent() >= 100 || (p.has_scan_entries_per_second() && p.scan_entries_per_second() > 1000000) ||
+            (p.has_scan_budget_ms() && (!p.scan_budget_ms() || p.scan_budget_ms() > 1000))) throw Error(wire::INVALID_ARGUMENT, "invalid storage policy");
+    };
     std::set<std::string> servers, endpoints;
     for (auto& server : *topology.mutable_servers()) {
         validate_id(server.id());
@@ -157,9 +163,20 @@ void normalize(wire::Topology& topology, bool resolve_hostnames = true) {
         if (!endpoints.insert(endpoint_key(server.endpoint(), resolve_hostnames)).second) {
             throw Error(wire::INVALID_ARGUMENT, "duplicate FServer endpoint: " + server.endpoint());
         }
+        validate_storage(server.storage_policy());
+        if (server.has_traffic_bytes_per_second() && !server.traffic_bytes_per_second()) throw Error(wire::INVALID_ARGUMENT, "traffic rate must be positive");
         std::set<std::string> disks, paths;
+        bool primary_volume = false;
         for (auto& disk : *server.mutable_disks()) {
             validate_id(disk.id());
+            validate_storage(disk.storage_policy());
+            if (!disk.data_endpoint().empty()) {
+                const auto endpoint = endpoint_key(disk.data_endpoint(), resolve_hostnames);
+                if (endpoint == endpoint_key(server.endpoint(), resolve_hostnames)) {
+                    if (primary_volume) throw Error(wire::INVALID_ARGUMENT, "multiple Volumes use primary endpoint");
+                    primary_volume = true;
+                } else if (!endpoints.insert(endpoint).second) throw Error(wire::INVALID_ARGUMENT, "duplicate Volume endpoint");
+            }
             disk.set_path(normalized_path(disk.path()));
             if (!disks.insert(disk.id()).second) throw Error(wire::INVALID_ARGUMENT, "duplicate disk ID: " + disk.id());
             if (!paths.insert(disk.path()).second) throw Error(wire::INVALID_ARGUMENT, "duplicate disk path: " + disk.path());
@@ -182,6 +199,7 @@ void normalize(wire::Topology& topology, bool resolve_hostnames = true) {
     }
     if (topology.has_metadata()) {
         auto* layout = topology.mutable_metadata();
+        if (layout->has_gc_chunks_per_round() && layout->gc_chunks_per_round() > 1024) throw Error(wire::INVALID_ARGUMENT, "GC budget must be 0..1024");
         if (layout->has_proposal_byte_limit() && !layout->proposal_byte_limit())
             throw Error(wire::INVALID_ARGUMENT, "proposal_byte_limit must be positive");
         const bool named = layout->routing_version() == 2;
@@ -539,10 +557,17 @@ struct Store::Impl {
             for (const auto& before : old_layout.shards()) for (const auto& after : next_layout.shards())
                 if (before.id() == after.id() && !before.provisioning() && after.provisioning())
                     throw Error(wire::CONFLICT, "initialized shard cannot return to provisioning");
+            old_layout.clear_gc_chunks_per_round(); old_layout.clear_fsm_byte_limit(); old_layout.clear_proposal_byte_limit(); old_layout.clear_checkpoint_interval_ms();
+            next_layout.clear_gc_chunks_per_round(); next_layout.clear_fsm_byte_limit(); next_layout.clear_proposal_byte_limit(); next_layout.clear_checkpoint_interval_ms();
             for (auto& shard : *old_layout.mutable_shards()) { shard.clear_fmeta_ids(); shard.clear_provisioning(); }
             for (auto& shard : *next_layout.mutable_shards()) { shard.clear_fmeta_ids(); shard.clear_provisioning(); }
             if (old_layout.SerializeAsString() != next_layout.SerializeAsString())
                 throw Error(wire::CONFLICT, "metadata bucket/storage identity requires explicit migration; only FMeta hosts may change");
+        }
+        for (const auto& old : topology.servers()) for (const auto& disk : old.disks()) if (!disk.data_endpoint().empty()) {
+            for (const auto& next : candidate.servers()) if (next.id() == old.id()) for (const auto& d : next.disks()) if (d.id() == disk.id() &&
+                (d.path() != disk.path() || d.data_endpoint() != disk.data_endpoint()))
+                throw Error(wire::CONFLICT, "Volume identity is immutable; drain and register a new Volume ID");
         }
         placement::validate_topology(catalog, candidate);
         candidate.set_revision(topology.revision());
@@ -658,6 +683,41 @@ struct Store::Impl {
         if (!status.has_storage_capacity()) return true;
         const auto& capacity = status.storage_capacity();
         return capacity.healthy() && capacity.write_allowed();
+    }
+
+    std::vector<wire::ReplicaTarget> targets(const wire::FServer& server, bool writable_only = true) const {
+        std::vector<wire::ReplicaTarget> result;
+        const auto live = live_servers.find(server.id());
+        if (server.disabled() || live == live_servers.end() || !live->second.seen ||
+            Clock::now() - *live->second.seen >= heartbeat_timeout || !live->second.status.error().empty()) return result;
+        const bool managed = std::any_of(server.disks().begin(), server.disks().end(), [](const auto& d) { return !d.data_endpoint().empty(); });
+        const auto add = [&](const std::string& volume, const std::string& endpoint) {
+            auto& node = result.emplace_back(); node.set_server_id(server.id()); node.set_endpoint(endpoint);
+            node.set_datacenter(server.datacenter()); node.set_volume_id(volume);
+        };
+        if (!managed) { if (!writable_only ? eligible(server) : writable(server)) add({}, server.endpoint()); return result; }
+        for (const auto& disk : server.disks()) {
+            if (disk.data_endpoint().empty() || (writable_only && disk.disabled())) continue;
+            for (const auto& report : live->second.status.disks()) if (report.id() == disk.id() && report.path() == disk.path() &&
+                report.data_endpoint() == disk.data_endpoint() && report.healthy() && report.volume_ready() &&
+                (!writable_only || !report.has_storage_capacity() || (report.storage_capacity().healthy() && report.storage_capacity().write_allowed()))) {
+                add(disk.id(), disk.data_endpoint()); break;
+            }
+        }
+        return result;
+    }
+    bool target_healthy(const wire::ReplicaTarget& node) const {
+        const auto configured = std::find_if(topology.servers().begin(), topology.servers().end(), [&](const auto& s) { return s.id() == node.server_id(); });
+        if (configured == topology.servers().end()) return false;
+        if (node.volume_id().empty()) {
+            if (!eligible(*configured)) return false;
+            const auto& status = live_servers.at(node.server_id()).status;
+            if (status.has_storage_capacity() && !status.storage_capacity().healthy()) return false;
+            for (const auto& disk : status.disks()) if (disk.data_endpoint() == node.endpoint()) return disk.healthy() && disk.volume_ready();
+            return true;
+        }
+        for (const auto& target : targets(*configured, false)) if (target.endpoint() == node.endpoint() && target.volume_id() == node.volume_id()) return true;
+        return false;
     }
 
     struct BlobReservation {
@@ -809,13 +869,13 @@ struct Store::Impl {
         pool.set_algorithm_version(1);
         const auto& policy = state.space().spec().placement_policy();
         for (const auto& server : topology.servers()) {
-            if (!writable(server) || (policy.mode() != wire::PlacementPolicy::SINGLE_DATACENTER && server.datacenter().empty())) continue;
+            if ((policy.mode() != wire::PlacementPolicy::SINGLE_DATACENTER && server.datacenter().empty())) continue;
             if (!policy.datacenters().empty() &&
                 std::find(policy.datacenters().begin(), policy.datacenters().end(), server.datacenter()) == policy.datacenters().end()) continue;
-            auto* node = pool.add_candidates();
-            node->set_server_id(server.id());
-            node->set_endpoint(server.endpoint());
-            node->set_datacenter(server.datacenter());
+            for (const auto& target : targets(server)) {
+                *pool.add_candidates() = target;
+                if (!target.volume_id().empty()) pool.set_algorithm_version(2);
+            }
         }
         for (const auto& [begin, finish] : gaps) {
             pool.set_begin(begin); pool.set_end(finish);
@@ -875,6 +935,7 @@ struct Store::Impl {
             throw Error(wire::CONFLICT, "FMeta shard cannot reuse FMaster configuration root");
     }
     std::atomic<ConfigurationReplication*> configuration_replication{nullptr};
+    std::unordered_map<std::string, std::size_t> retirement_cursors;
     std::size_t recovery_scan_space = 0;
     std::uint32_t recovery_scan_pg = 0;
 };
@@ -1637,9 +1698,6 @@ void set_override(wire::SpaceState& state, const wire::PlacementGroup& pg) {
     *values->Add() = pg;
     std::sort(values->begin(), values->end(), [](const auto& a, const auto& b) { return a.id() < b.id(); });
 }
-bool contains_replica(const wire::PlacementGroup& pg, const std::string& id) {
-    return std::any_of(pg.replicas().begin(), pg.replicas().end(), [&](const auto& node) { return node.server_id() == id; });
-}
 }
 
 void Store::list_recoveries(const wire::ListRecoveriesRequest& request, wire::ListRecoveriesResponse& response) const {
@@ -1648,6 +1706,7 @@ void Store::list_recoveries(const wire::ListRecoveriesRequest& request, wire::Li
     if (limit > 1000) throw Error(wire::INVALID_ARGUMENT, "recovery page exceeds 1000");
     response.Clear(); response.mutable_status(); response.set_revision(impl_->catalog.revision());
     *response.mutable_failures() = impl_->catalog.failures();
+    *response.mutable_volume_failures() = impl_->catalog.volume_failures();
     for (const auto& job : impl_->chunk_repairs) {
         if (request.space_name().empty() || job.space_name() == request.space_name()) *response.add_chunk_repairs() = job;
     }
@@ -1715,11 +1774,24 @@ void Store::finish_chunk_repair(std::uint64_t id, const std::optional<std::strin
 
 void Store::retirement_directives(const std::string& server, wire::ServerHeartbeatRequest& request) const {
     auto guard = impl_->lock(); impl_->ensure_available();
-    std::map<std::uint32_t, std::uint64_t> retired;
-    for (const auto& job : impl_->catalog.recoveries()) {
-        if (job.phase() == wire::RECOVERED && contains_replica(job.old_pg(), server) && !contains_replica(job.new_pg(), server)) retired[job.pg_id()] = job.id();
+    std::map<std::pair<std::uint32_t, std::string>, std::uint64_t> retired;
+    for (const auto& job : impl_->catalog.recoveries()) if (job.phase() == wire::RECOVERED) {
+        for (const auto& old : job.old_pg().replicas()) if (old.server_id() == server &&
+            std::none_of(job.new_pg().replicas().begin(), job.new_pg().replicas().end(), [&](const auto& n) { return n.endpoint() == old.endpoint(); }))
+            retired[{job.pg_id(), old.volume_id()}] = job.id();
     }
-    for (const auto& [pg, epoch] : retired) { auto* item = request.add_retired_pgs(); item->set_pg_id(pg); item->set_epoch(epoch); }
+    if (retired.empty()) return;
+    auto& cursor = impl_->retirement_cursors[server]; cursor %= retired.size();
+    auto it = retired.begin(); std::advance(it, cursor);
+    for (unsigned i = 0; i < std::min<std::size_t>(16, retired.size()); ++i) {
+        auto* item = request.add_retired_pgs(); item->set_pg_id(it->first.first); item->set_volume_id(it->first.second); item->set_epoch(it->second);
+        if (++it == retired.end()) it = retired.begin();
+        cursor = (cursor + 1) % retired.size();
+    }
+}
+
+wire::RecoveryScheduling Store::recovery_scheduling() const {
+    auto guard = impl_->lock(); return impl_->topology.recovery_scheduling();
 }
 
 void Store::plan_recoveries(std::uint64_t now, std::uint64_t grace, std::uint32_t scan_limit) {
@@ -1744,7 +1816,40 @@ void Store::plan_recoveries(std::uint64_t now, std::uint64_t grace, std::uint32_
             impl_->persist_catalog(candidate); impl_->catalog.Swap(&candidate);
         }
     }
-    if (impl_->catalog.spaces().empty() || impl_->catalog.failures().empty()) return;
+    const RecoveryPolicy policy(impl_->topology.recovery_scheduling());
+    if (policy.paused || impl_->catalog.spaces().empty()) return;
+    scan_limit = std::min(scan_limit, policy.scan);
+    using VolumeKey = std::pair<std::string, std::string>;
+    std::map<VolumeKey, std::uint64_t> volume_failures;
+    for (const auto& f : impl_->catalog.volume_failures()) volume_failures[{f.server_id(), f.endpoint()}] = f.since_unix_ms();
+    const auto previous_failures = volume_failures;
+    for (const auto& server : impl_->topology.servers()) {
+        const auto live = impl_->live_servers.find(server.id());
+        // A restart/unknown observation never proves recovery or permanent loss.
+        if (live == impl_->live_servers.end() || !live->second.seen || !live->second.status.error().empty() ||
+            Clock::now() - *live->second.seen >= impl_->heartbeat_timeout) continue;
+        std::map<std::string, bool> observations;
+        const auto observe = [&](const std::string& endpoint, bool healthy) {
+            const auto [it, inserted] = observations.emplace(endpoint, healthy);
+            if (!inserted) it->second = it->second && healthy;
+        };
+        if (live->second.status.has_storage_capacity()) observe(server.endpoint(), live->second.status.storage_capacity().healthy());
+        for (const auto& disk : server.disks()) if (!disk.data_endpoint().empty()) {
+            wire::ReplicaTarget node; node.set_server_id(server.id()); node.set_volume_id(disk.id()); node.set_endpoint(disk.data_endpoint());
+            observe(node.endpoint(), impl_->target_healthy(node));
+        }
+        for (const auto& [endpoint, healthy] : observations) {
+            const auto key = std::make_pair(server.id(), endpoint);
+            if (healthy) volume_failures.erase(key); else volume_failures.try_emplace(key, now);
+        }
+    }
+    if (previous_failures != volume_failures) {
+        auto candidate = impl_->catalog; candidate.clear_volume_failures();
+        for (const auto& [key, since] : volume_failures) {
+            auto* f = candidate.add_volume_failures(); f->set_server_id(key.first); f->set_endpoint(key.second); f->set_since_unix_ms(since);
+        }
+        impl_->persist_catalog(candidate); impl_->catalog.Swap(&candidate);
+    }
     std::set<std::string> failed;
     for (const auto& failure : impl_->catalog.failures()) {
         const auto configured = find_server(impl_->topology, failure.server_id());
@@ -1753,11 +1858,21 @@ void Store::plan_recoveries(std::uint64_t now, std::uint64_t grace, std::uint32_
             live != impl_->live_servers.end() && !live->second.status.error().empty() &&
             now >= failure.since_unix_ms() && now - failure.since_unix_ms() >= grace) failed.insert(failure.server_id());
     }
-    if (failed.empty()) return;
+    const bool volume_due = std::any_of(volume_failures.begin(), volume_failures.end(), [&](const auto& entry) {
+        return now >= entry.second && now - entry.second >= grace;
+    });
+    const bool drain_requested = std::any_of(impl_->topology.servers().begin(), impl_->topology.servers().end(), [](const auto& server) {
+        return !server.disabled() && std::any_of(server.disks().begin(), server.disks().end(), [](const auto& disk) {
+            return disk.disabled() && !disk.data_endpoint().empty();
+        });
+    });
+    // Healthy default operation must retain the old O(servers) no-work path;
+    // do not enumerate 256 PGs under the topology lock every second.
+    if (failed.empty() && !volume_due && !drain_requested && !policy.balance) return;
     unsigned active = 0;
     for (const auto& job : impl_->catalog.recoveries()) if (job.phase() != wire::RECOVERED) ++active;
     unsigned empty_spaces = 0;
-    for (unsigned inspected = 0; inspected < scan_limit && active < 16;) {
+    for (unsigned inspected = 0; inspected < scan_limit && active < policy.active;) {
         impl_->recovery_scan_space %= impl_->catalog.spaces_size();
         const auto space_index = impl_->recovery_scan_space;
         const auto& state = impl_->catalog.spaces(static_cast<int>(space_index));
@@ -1772,45 +1887,76 @@ void Store::plan_recoveries(std::uint64_t now, std::uint64_t grace, std::uint32_
         const auto old = placement::group(state, pg_id);
         if (old.recovering()) continue;
         std::vector<unsigned> missing;
-        bool survivors_healthy = true;
+        bool survivors_healthy = true, planned = false;
+        std::optional<wire::ReplicaTarget> desired;
         for (int i = 0; i < old.replicas_size(); ++i) {
             const auto& node = old.replicas(i);
-            if (failed.contains(node.server_id())) { missing.push_back(i); continue; }
-            const auto configured = find_server(impl_->topology, node.server_id());
+            bool bad = failed.contains(node.server_id());
+            const auto vf = volume_failures.find({node.server_id(), node.endpoint()});
+            if (vf != volume_failures.end() && now >= vf->second && now - vf->second >= grace) {
+                const auto report = impl_->live_servers.find(node.server_id());
+                if (report != impl_->live_servers.end() && report->second.seen && report->second.status.error().empty() &&
+                    Clock::now() - *report->second.seen < impl_->heartbeat_timeout && !impl_->target_healthy(node)) bad = true;
+            }
+            if (bad) { missing.push_back(i); continue; }
             const auto live = impl_->live_servers.find(node.server_id());
-            if (configured == impl_->topology.mutable_servers()->end() || !impl_->eligible(*configured) ||
-                live == impl_->live_servers.end() || !live->second.status.pg_recovery_capable()) survivors_healthy = false;
+            if (!impl_->target_healthy(node) || live == impl_->live_servers.end() || !live->second.status.pg_recovery_capable()) survivors_healthy = false;
         }
-        if (missing.empty() || missing.size() == static_cast<std::size_t>(old.replicas_size()) || !survivors_healthy) continue;
+        if (!survivors_healthy) continue;
+        // A drain/balance moves one healthy Volume at a time. Failed replica
+        // repair always takes priority. Existing PG ranges are never remapped.
+        if (missing.empty() && !state.space().system()) {
+            for (int slot = 0; slot < old.replicas_size() && missing.empty(); ++slot) {
+                const auto& node = old.replicas(slot);
+                const auto server = find_server(impl_->topology, node.server_id());
+                if (server == impl_->topology.mutable_servers()->end()) continue;
+                const auto disk = find_disk(*server, node.volume_id());
+                const bool draining = disk != server->mutable_disks()->end() && disk->disabled();
+                if (!draining && !policy.balance) continue;
+                wire::SpaceState choice; *choice.mutable_space() = state.space(); choice.mutable_space()->mutable_spec()->set_replicas(1);
+                choice.mutable_space()->mutable_spec()->mutable_placement_policy()->set_mode(wire::PlacementPolicy::SINGLE_DATACENTER);
+                auto* range = choice.add_ranges(); range->set_begin(pg_id); range->set_end(pg_id + 1); range->set_algorithm_version(2);
+                for (const auto& target : impl_->targets(*server)) *range->add_candidates() = target;
+                if (!range->candidates().empty()) {
+                    const auto selected = placement::group(choice, pg_id).replicas(0);
+                    if (selected.endpoint() != node.endpoint()) { missing.push_back(slot); desired = selected; planned = true; }
+                } else if (draining) { missing.push_back(slot); planned = true; }
+            }
+        }
+        if (missing.empty() || (!planned && missing.size() == static_cast<std::size_t>(old.replicas_size()))) continue;
         if (state.space().system() && old.replicas_size() - missing.size() < 3) continue;
         wire::PlacementGroup replacement = old;
         bool found_all = true;
         for (const auto slot : missing) {
-            const wire::FServer* best = nullptr;
+            std::optional<wire::ReplicaTarget> best;
             std::uint64_t best_load = UINT64_MAX;
-            for (const auto& target : impl_->topology.servers()) {
-                if (contains_replica(old, target.id()) || contains_replica(replacement, target.id()) || !impl_->writable(target)) continue;
-                const auto& live = impl_->live_servers.at(target.id()).status;
-                if (!live.pg_recovery_capable()) continue;
-                const auto& allowed = state.space().spec().placement_policy().datacenters();
-                if (!allowed.empty() && std::find(allowed.begin(), allowed.end(), target.datacenter()) == allowed.end()) continue;
-                bool capacity = false;
-                for (const auto& disk : target.disks()) if (!disk.disabled()) for (const auto& report : live.disks()) {
-                    if (report.id() == disk.id() && report.healthy() && report.available_bytes() >= state.space().spec().chunk_size()) capacity = true;
+            for (const auto& server : impl_->topology.servers()) {
+                if (!impl_->live_servers.contains(server.id()) || !impl_->live_servers.at(server.id()).status.pg_recovery_capable()) continue;
+                for (const auto& target : impl_->targets(server)) {
+                    if (desired && target.endpoint() != desired->endpoint()) continue;
+                    if (target.endpoint() == old.replicas(slot).endpoint()) continue;
+                    bool duplicate = false;
+                    for (int i = 0; i < replacement.replicas_size(); ++i) if (i != static_cast<int>(slot) && replacement.replicas(i).server_id() == target.server_id()) duplicate = true;
+                    if (duplicate) continue;
+                    const auto& allowed = state.space().spec().placement_policy().datacenters();
+                    if (!allowed.empty() && std::find(allowed.begin(), allowed.end(), target.datacenter()) == allowed.end()) continue;
+                    bool capacity = false;
+                    for (const auto& report : impl_->live_servers.at(server.id()).status.disks()) {
+                        if ((target.volume_id().empty() || report.id() == target.volume_id()) && report.healthy() && report.available_bytes() >= state.space().spec().chunk_size()) capacity = true;
+                    }
+                    if (!capacity) continue;
+                    auto proposed = replacement; *proposed.mutable_replicas(slot) = target;
+                    wire::SpaceState check; *check.mutable_space() = state.space();
+                    auto* range = check.add_ranges(); range->set_begin(pg_id); range->set_end(pg_id + 1); range->set_algorithm_version(1);
+                    *range->mutable_candidates() = proposed.replicas();
+                    try { placement::group(check, pg_id); } catch (const Error&) { continue; }
+                    std::uint64_t load = 0;
+                    for (const auto& job : impl_->catalog.recoveries()) if (job.phase() != wire::RECOVERED) for (const auto& n : job.new_pg().replicas()) if (n.endpoint() == target.endpoint()) ++load;
+                    if (!best || load < best_load || (load == best_load && target.endpoint() < best->endpoint())) { best = target; best_load = load; }
                 }
-                if (!capacity) continue;
-                auto proposed = replacement;
-                auto* node = proposed.mutable_replicas(slot); node->set_server_id(target.id()); node->set_endpoint(target.endpoint()); node->set_datacenter(target.datacenter());
-                wire::SpaceState check; *check.mutable_space() = state.space();
-                auto* range = check.add_ranges(); range->set_begin(pg_id); range->set_end(pg_id + 1); range->set_algorithm_version(1);
-                *range->mutable_candidates() = proposed.replicas();
-                try { placement::group(check, pg_id); } catch (const Error&) { continue; }
-                std::uint64_t load = 0;
-                for (const auto& job : impl_->catalog.recoveries()) if (contains_replica(job.new_pg(), target.id()) && !contains_replica(job.old_pg(), target.id())) ++load;
-                if (!best || load < best_load || (load == best_load && target.id() < best->id())) { best = &target; best_load = load; }
             }
             if (!best) { found_all = false; break; }
-            auto* node = replacement.mutable_replicas(slot); node->set_server_id(best->id()); node->set_endpoint(best->endpoint()); node->set_datacenter(best->datacenter());
+            *replacement.mutable_replicas(slot) = *best;
         }
         if (!found_all) continue;
         if (impl_->catalog.recovery_sequence() == UINT64_MAX) throw Error(wire::CONFLICT, "recovery epochs exhausted");
@@ -1819,10 +1965,11 @@ void Store::plan_recoveries(std::uint64_t now, std::uint64_t grace, std::uint32_
         auto* job = candidate.add_recoveries(); job->set_id(id); job->set_space_name(state.space().name()); job->set_pg_id(pg_id);
         *job->mutable_old_pg() = old; replacement.set_epoch(id); replacement.set_recovering(false); *job->mutable_new_pg() = replacement;
         for (const auto slot : missing) job->add_failed_servers(old.replicas(slot).server_id());
-        job->set_updated_unix_ms(now);
+        job->set_updated_unix_ms(now); job->set_started_unix_ms(now); job->set_planned_move(planned);
         auto blocked = old; blocked.set_recovering(true);
         set_override(*candidate.mutable_spaces(static_cast<int>(space_index)), blocked);
         impl_->publish_catalog(candidate); ++active;
+        if (planned) break;
     }
 }
 
@@ -1841,7 +1988,7 @@ void Store::advance_recovery(std::uint64_t id, wire::RecoveryPhase expected, wir
         cursor.size() == 30 && valid_storage_chunk_id(cursor) && ChunkId::parse(cursor).pg() == found->pg_id();
     if (!cursor.empty() && (!valid_cursor || (next == expected && cursor <= found->cursor()))) throw Error(wire::INVALID_ARGUMENT, "invalid recovery progress cursor");
     if (chunks > UINT64_MAX - found->copied_chunks() || bytes > UINT64_MAX - found->copied_bytes()) throw Error(wire::INVALID_ARGUMENT, "recovery counters overflow");
-    found->set_phase(next); found->set_cursor(cursor); found->clear_error(); found->set_updated_unix_ms(wall_milliseconds());
+    found->set_phase(next); found->set_cursor(cursor); found->clear_error(); found->set_retry_after_unix_ms(0); found->set_updated_unix_ms(wall_milliseconds());
     found->set_copied_chunks(found->copied_chunks() + chunks); found->set_copied_bytes(found->copied_bytes() + bytes);
     if (next == wire::RECOVERED) {
         for (auto& state : *candidate.mutable_spaces()) if (state.space().name() == found->space_name()) set_override(state, found->new_pg());
@@ -1855,8 +2002,12 @@ void Store::recovery_error(std::uint64_t id, const std::string& error) {
     for (auto& job : *candidate.mutable_recoveries()) {
         if (job.id() != id || job.phase() == wire::RECOVERED) continue;
         const auto message = error.substr(0, 4096);
-        if (job.error() == message) return;
+        const RecoveryPolicy policy(impl_->topology.recovery_scheduling());
+        job.set_attempts(job.attempts() + 1);
+        const auto shift = std::min<std::uint64_t>(job.attempts() - 1, 16);
+        const auto delay = std::min<std::uint64_t>(policy.retry_max, static_cast<std::uint64_t>(policy.retry_min) << shift);
         job.set_error(message); job.set_updated_unix_ms(wall_milliseconds());
+        job.set_retry_after_unix_ms(job.updated_unix_ms() + delay);
         impl_->persist_catalog(candidate); impl_->catalog.Swap(&candidate); return;
     }
 }
@@ -1874,7 +2025,8 @@ void Store::record_heartbeat(const wire::HeartbeatReport& request) {
     for (const auto& report : request.disks()) {
         const auto disk = find_disk(server, report.id());
         if (disk == server.mutable_disks()->end() || report.path() != disk->path() ||
-            !reported.insert(report.id()).second || report.error().size() > 4096 ||
+            !reported.insert(report.id()).second || (!report.data_endpoint().empty() && report.data_endpoint() != disk->data_endpoint()) ||
+            (report.volume_ready() && (disk->data_endpoint().empty() || report.data_endpoint() != disk->data_endpoint())) || report.error().size() > 4096 ||
             report.available_bytes() > report.free_bytes() || report.free_bytes() > report.total_bytes()) {
             throw Error(wire::INVALID_ARGUMENT, "disk report does not match configured disk or capacity bounds");
         }
@@ -1899,6 +2051,8 @@ void Store::record_heartbeat(const wire::HeartbeatReport& request) {
     }
     next.status.set_pg_recovery_capable(request.pg_recovery_capable());
     next.status.set_chunk_count(request.chunk_count());
+    next.status.set_traffic_bytes_per_second(request.traffic_bytes_per_second());
+    next.status.set_applied_config_revision(request.config_revision());
     next.seen = Clock::now();
     next.status.set_server_id(server.id());
     next.status.set_online(true);

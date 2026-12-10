@@ -172,8 +172,16 @@ def verify(root):
         sdk_phase('verify')
         call('fkv_cli', addresses[5+active], 'other', 'put', 'sdk/0', 'other-space', 'other-write')
         assert raw('fkv_cli', addresses[5+active], 'other', 'get', 'sdk/0').stdout == b'other-space'
-        # Kill an actual leader, then use the same SDK object and pooled channels.
-        victim = next(m['node_id'] for m in added['fmetas'] if any(r['leader'] and r['shard_id'] in space['shard_ids'] for r in m['shards']))
+        # Kill the leader which committed the typed Blob handoff, rather than
+        # an arbitrary host that might not own that Shard. The same SDK object
+        # must recover its ACK, immutable extent and data through cached routes.
+        handoff_blob = call('fkv_cli', addresses[5+active], 'logs', 'blob-get', 'handoff/blob')['blob']
+        handoff_shard = handoff_blob['shard_id']
+        victim = next(m['node_id'] for m in added['fmetas']
+                      if any(r['leader'] and r['shard_id'] == handoff_shard for r in m['shards']))
+        assert primary(addresses[7 + int(victim[1:])], handoff_shard), 'handoff leader changed before fault injection'
+        (root / 'handoff-failure-target.json').write_text(json.dumps(
+            {'victim': victim, 'shard_id': handoff_shard, 'blob': handoff_blob}, indent=2))
         index = int(victim[1:]); metas[index].stop(kill=True)
         eventually(lambda: serving(6, (victim,)), 'FMeta failure takeover')
         sdk_phase('verify')  # Strong reads fall through a dead cached endpoint.

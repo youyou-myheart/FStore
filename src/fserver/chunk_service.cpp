@@ -69,6 +69,8 @@ void complete(google::protobuf::Closure* done, rpc::Status& status, Operation op
         fail(status, rpc::RESTORE_CONFLICT, e.what());
     } catch (const chunkstore::RepairConflict& e) {
         fail(status, rpc::REPAIR_CONFLICT, e.what());
+    } catch (const chunkstore::ChunkDeleted& e) {
+        fail(status, rpc::DELETED, e.what());
     } catch (const chunkstore::ChunkSealed&) {
         fail(status, rpc::SEALED, "chunk was sealed for PG repair");
     } catch (const chunkstore::ChunkFrozen&) {
@@ -182,6 +184,9 @@ public:
                     if (chunkstore::ChunkId::parse(id).pg() != request->pg_id()) throw std::invalid_argument("wrong Chunk PG");
                     const auto pg = store_.inventory().page(request->pg_id(), "", 1);
                     response->set_pg_epoch(pg.epoch); response->set_mode(static_cast<rpc::PGFenceMode>(pg.mode));
+                    if(store_.inventory().deleted(id)) {
+                        auto* item=response->add_chunks();item->set_chunk_id(id);item->set_deleted(true);return;
+                    }
                     try { info = store_.inspect_chunk(id, pg.epoch); }
                     catch (const std::system_error& e) { if (e.code().value() != ENOENT) throw; }
                 }
@@ -426,9 +431,10 @@ public:
     void DeleteChunk(google::protobuf::RpcController* controller, const rpc::ChunkRequest* request,
                      rpc::DeleteResponse* response, google::protobuf::Closure* done) override {
         submit(controller, done, *response->mutable_status(), [this, request, response] {
-            response->set_deleted_at_ns(store_.delete_chunk(request->chunk_id(), request->pg_epoch()));
+            response->set_deleted_at_ns(store_.delete_chunk(request->chunk_id(), request->pg_epoch(), request->permanent()));
+            response->set_permanent(request->permanent());
             repairs_.discard(request->chunk_id());
-        }, &request->chunk_id());
+        }, &request->chunk_id(), request->permanent()?TrafficLane::Trash:TrafficLane::Online);
     }
 
     void RestoreChunk(google::protobuf::RpcController* controller, const rpc::RestoreRequest* request,

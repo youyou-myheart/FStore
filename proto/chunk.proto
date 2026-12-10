@@ -22,6 +22,7 @@ enum Code {
   LENGTH_MISMATCH = 15;
   SEALED = 16;
   RESOURCE_EXHAUSTED = 17;
+  DELETED = 18; // Durable catalog deletion, cannot be restored or repaired.
 }
 
 enum CloseReason { NOT_CLOSED = 0; USER_FREEZE = 1; PG_REPAIR = 2; }
@@ -33,6 +34,7 @@ message Status {
 
 message ChunkRequest {
   string chunk_id = 1;
+  bool permanent = 2; // DeleteChunk only: persist a tombstone even when absent.
   uint64 pg_epoch = 15;
 }
 
@@ -81,6 +83,7 @@ message ReadResponse {
 message DeleteResponse {
   Status status = 1;
   uint64 deleted_at_ns = 2;
+  bool permanent = 3;
 }
 
 message RestoreRequest {
@@ -208,6 +211,7 @@ message PGChunkEntry {
   optional CloseReason close_reason = 6;
   bool has_lengths = 7;
   bool retired = 8; // FHA checkpoint GC tombstone, never an ordinary user Chunk.
+  bool deleted = 9; // Permanent user Blob deletion; propagate instead of repairing.
 }
 // Internal repair operation: requires a matching SOURCE PG fence and nonzero token.
 message SealChunkRequest {

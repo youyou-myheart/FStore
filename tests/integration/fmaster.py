@@ -11,14 +11,28 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 
 BUILD = Path(sys.argv[1]).resolve()
 
 
+_issued_endpoints = set()
+_endpoint_lock = threading.Lock()
+
+
 def endpoint():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return f"127.0.0.1:{listener.getsockname()[1]}"
+    # Closing a port-0 socket allows the kernel to return that same port to
+    # the next call, before either service has started. Never assign two roles
+    # in one onebox process the same endpoint (observed FServer/FMeta collision).
+    with _endpoint_lock:
+        for _ in range(1024):
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                address = f"127.0.0.1:{listener.getsockname()[1]}"
+            if address not in _issued_endpoints:
+                _issued_endpoints.add(address)
+                return address
+    raise RuntimeError("unable to allocate a distinct onebox endpoint")
 
 
 class Process:

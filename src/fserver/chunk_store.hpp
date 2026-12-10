@@ -49,6 +49,8 @@ struct AppendGroupItem {
     std::optional<AppendResult> result;
 };
 
+class ChunkDeleted : public std::logic_error { public: using std::logic_error::logic_error; };
+
 class ChunkFrozen : public std::logic_error {
 public:
     using std::logic_error::logic_error;
@@ -84,7 +86,8 @@ public:
 class ChunkStore : public OwnerBound {
 public:
     explicit ChunkStore(const std::filesystem::path& directory, std::uint64_t rate = TrafficLimiter::default_rate,
-                        AppendSync append_sync = AppendSync::Always);
+                        AppendSync append_sync = AppendSync::Always,
+                        std::shared_ptr<TrafficLimiter> shared_traffic = {});
     // Binding changes require quiesced foreground callers; joins the collector.
     void bind_owner(ChunkOwner* owner);
     void stop_background();
@@ -121,7 +124,8 @@ public:
     // Reads exactly output.size() bytes into the caller's buffer.
     State read_chunk(std::string_view id, std::uint64_t offset, std::span<char> output, std::uint64_t epoch = 0);
     std::string read_chunk(std::string_view id, std::uint64_t offset, std::size_t length, std::uint64_t epoch = 0);
-    std::uint64_t delete_chunk(std::string_view id, std::uint64_t epoch = 0);
+    void retire_pg_chunks(std::uint32_t pg, std::uint64_t token, unsigned limit = 16);
+    std::uint64_t delete_chunk(std::string_view id, std::uint64_t epoch = 0, bool permanent = false);
     State restore_chunk(std::string_view id, std::uint64_t deleted_at_ns, std::uint64_t epoch = 0);
     std::uint64_t freeze_chunk(std::string_view id);
     std::uint64_t freeze_chunk(std::string_view id, std::optional<std::uint64_t> expected_length, std::uint64_t epoch = 0);
@@ -130,6 +134,7 @@ public:
     std::uint64_t seal_for_repair(std::string_view id, std::uint64_t epoch);
 
 private:
+    std::uint64_t trash_chunk(std::string_view id, std::uint64_t epoch, bool retired, bool permanent = false);
     std::uint64_t close_chunk(std::string_view id, std::optional<std::uint64_t> expected_length,
                               std::uint64_t epoch, std::uint64_t recovery_token, State state, bool online_repair = false);
     std::shared_ptr<DiskCapacity> capacity_;

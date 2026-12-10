@@ -61,11 +61,23 @@ public:
     void Method(google::protobuf::RpcController*, const meta::wire::Request* request, meta::wire::Response* response, google::protobuf::Closure* done) override { \
         dispatch(runtime_, done, response, [&](auto& service, auto completion) { service.method##_async(*request, *response, completion); }); \
     }
+    KV_RPC(FinalizeBlob, finalize_blob, DeleteBlobRequest, FinalizeBlobResponse)
+    KV_RPC(DeleteBlob, delete_blob, DeleteBlobRequest, DeleteBlobResponse)
+    KV_RPC(GetBlobDeletion, get_blob_deletion, DeleteBlobRequest, DeleteBlobResponse)
+    KV_RPC(FreezeBlobChunk, freeze_blob_chunk, FreezeBlobChunkRequest, FreezeBlobChunkResponse)
     KV_RPC(PutKV, put_kv, KVPutRequest, KVWriteResponse)
     KV_RPC(DeleteKV, delete_kv, KVDeleteRequest, KVWriteResponse)
     KV_RPC(WriteKV, write_kv, KVWriteRequest, KVWriteResponse)
+    KV_RPC(ConditionalWriteKV, conditional_write_kv, ConditionalWriteKVRequest, ConditionalWriteKVResponse)
     KV_RPC(GetKV, get_kv, KVGetRequest, KVGetResponse)
     KV_RPC(ScanKV, scan_kv, KVScanRequest, KVScanResponse)
+    KV_RPC(Watch, watch, WatchRequest, WatchResponse)
+    KV_RPC(GrantLease, grant_lease, GrantLeaseRequest, LeaseResponse)
+    KV_RPC(KeepAlive, keep_alive, LeaseRequest, LeaseResponse)
+    KV_RPC(RevokeLease, revoke_lease, LeaseRequest, LeaseResponse)
+    KV_RPC(BeginNotify, begin_notify, BeginNotifyRequest, NotifyResponse)
+    KV_RPC(AckNotify, ack_notify, AckNotifyRequest, NotifyResponse)
+    KV_RPC(GetNotify, get_notify, GetNotifyRequest, NotifyResponse)
 #undef KV_RPC
 #undef DATA_RPC
 };

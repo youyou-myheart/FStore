@@ -393,6 +393,17 @@ def verify(root):
         assert len(issued_ids) == sum(int(record["blob"]["chunk_count"]) for record in records.values())
         print(json.dumps(report, sort_keys=True), flush=True)
     except BaseException as error:
+        # Capture both live roles before finally stops them; a later retry
+        # cannot diagnose an intermittent election from an earlier run.
+        report["failure_states"] = {}
+        for peer, process in enumerate(masters):
+            if process.process is not None and process.process.poll() is None and process.process.pid not in paused:
+                try: report["failure_states"][peer] = state(peer)
+                except Exception as diagnostic: report["failure_states"][peer] = {"diagnostic_error": repr(diagnostic)}
+        report["failure_log_tails"] = {}
+        for log in sorted(root.glob("*.log")):
+            report["failure_log_tails"][log.name] = log.read_text(errors="replace").splitlines()[-40:]
+        print(json.dumps({"failure_states": report["failure_states"], "failure_log_tails": report["failure_log_tails"], "artifact_directory": str(root)}, sort_keys=True), flush=True)
         report.update(status="failed", error=repr(error), observed_states=observed,
                       duration_ms=round((time.monotonic() - started) * 1000, 3))
         raise

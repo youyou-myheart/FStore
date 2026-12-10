@@ -5,6 +5,7 @@
 #include <exception>
 #include <limits>
 #include <span>
+#include <charconv>
 
 namespace chunkstore::fha {
 namespace {
@@ -72,6 +73,7 @@ bool dedup_key(std::string_view key) {
 struct Set { std::string_view key, value; bool deleted = false; };
 struct DecodedCommand {
     Set single{};
+    std::optional<WatchPolicy> watch;
     std::vector<Set> batch;
     bool is_batch = false;
     std::span<const Set> entries() const {
@@ -85,6 +87,22 @@ Set take_set(std::string_view& bytes) {
     return {key, value};
 }
 DecodedCommand decode_command(std::string_view command) {
+    if (command.starts_with("FKW1")) {
+        auto frame = checked_payload(command, "FKW1", 32);
+        WatchPolicy policy; policy.max_batches = take32(frame); policy.max_bytes = take64(frame);
+        const auto count = take32(frame);
+        if (!count || count > 8 || !policy.max_batches || policy.max_batches > 65536 ||
+            policy.max_bytes < 1024 || policy.max_bytes > (1ULL << 30)) throw Corrupt("invalid watch retention policy");
+        for (unsigned i = 0; i < count; ++i) {
+            const auto length = take32(frame);
+            if (!length || length > 4096) throw Corrupt("invalid watch prefix");
+            policy.prefixes.emplace_back(take_bytes(frame, length));
+        }
+        if (!frame.starts_with(command_magic)) throw Corrupt("invalid nested watch command");
+        auto decoded = decode_command(frame);
+        for (const auto& entry : decoded.entries()) if (entry.key.starts_with(watch_root)) throw Corrupt("reserved watch history key");
+        decoded.watch = std::move(policy); return decoded;
+    }
     auto bytes = checked_payload(command, command_magic, 13);
     const auto operation = static_cast<unsigned char>(bytes.front());
     bytes.remove_prefix(1);
@@ -131,6 +149,33 @@ DecodedCommand decode_command(std::string_view command) {
     return decoded;
 }
 
+}
+
+std::string watch_number(std::uint64_t value) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string result(16, '0');
+    for (unsigned i = 0; i < 16; ++i) { result[15-i] = digits[value & 15]; value >>= 4; }
+    return result;
+}
+std::uint64_t watch_number(std::string_view value) {
+    std::uint64_t result = 0;
+    auto [end, ec] = std::from_chars(value.data(), value.data()+value.size(), result, 16);
+    if (value.size()!=16 || ec!=std::errc{} || end!=value.data()+value.size()) throw Corrupt("invalid watch revision");
+    return result;
+}
+std::string watch_key(std::uint64_t revision) { return std::string(watch_root) + "events/" + watch_number(revision); }
+std::string encode_watched(std::string_view command, const WatchPolicy& policy) {
+    if (!command.starts_with(command_magic)) throw std::invalid_argument("watch requires an ordinary KV command");
+    std::string result("FKW1"); put32(result, policy.max_batches); put64(result, policy.max_bytes);
+    put32(result, policy.prefixes.size());
+    for (const auto& prefix : policy.prefixes) { put32(result, prefix.size()); result += prefix; }
+    result += command; put32(result, crc32(result));
+    (void)decode_command(result); return result;
+}
+std::vector<KvMutation> decode_mutations(std::string_view command) {
+    const auto decoded = decode_command(command); std::vector<KvMutation> result;
+    for (const auto& op : decoded.entries()) result.push_back({op.deleted ? KvOperation::Delete : KvOperation::Put, std::string(op.key), std::string(op.value)});
+    return result;
 }
 
 std::string encode_set(std::string_view key, std::string_view value) {
@@ -229,45 +274,55 @@ std::size_t KvFsm::bucket_index(std::string_view key) noexcept {
 // Merge one iterator per bucket without constructing a second, global map or
 // copying keys. Both Scan and legacy FKV1 snapshots retain global byte order.
 struct KvFsm::OrderedCursor {
-    struct Entry {
-        Values::const_iterator current, end;
-        std::string_view key;
-    };
-    static constexpr std::size_t none = bucket_count;
-    static_assert((bucket_count & (bucket_count - 1)) == 0);
-    std::array<Entry, bucket_count> entries{};
-    std::array<std::size_t, bucket_count * 2> winners{};
-    std::string_view prefix;
-    std::size_t choose(std::size_t left, std::size_t right) const {
-        if (left == none) return right;
-        if (right == none) return left;
-        return entries[left].key < entries[right].key ? left : right;
+    struct Entry { Values::const_iterator current, begin, end; std::string_view key; };
+    static constexpr std::size_t none=bucket_count;
+    std::array<Entry,bucket_count> entries{};
+    std::array<std::size_t,bucket_count*2> winners{};
+    std::string_view prefix, lower;
+    std::string prefix_end;
+    std::optional<std::string_view> upper;
+    bool reverse;
+    std::size_t choose(std::size_t left,std::size_t right) const {
+        if(left==none)return right;
+        if(right==none)return left;
+        return (reverse ? entries[left].key>entries[right].key : entries[left].key<entries[right].key) ? left : right;
     }
-    explicit OrderedCursor(const Buckets& buckets, std::string_view wanted = {},
-                           std::optional<std::string_view> after = std::nullopt) : prefix(wanted) {
-        for (std::size_t i = 0; i < bucket_count; ++i) {
-            const auto& bucket = buckets[i];
-            const auto current = after && *after >= prefix ? bucket.upper_bound(*after) :
-                (prefix.empty() ? bucket.begin() : bucket.lower_bound(prefix));
-            winners[bucket_count + i] = none;
-            if (current != bucket.end() && std::string_view(current->first).starts_with(prefix)) {
-                entries[i] = {current, bucket.end(), current->first}; winners[bucket_count + i] = i;
-            }
+    bool valid(const Values& bucket,Values::const_iterator it) const {
+        return it!=bucket.end() && it->first>=lower && (!upper || it->first<*upper) && std::string_view(it->first).starts_with(prefix);
+    }
+    explicit OrderedCursor(const Buckets& buckets,std::string_view wanted={},
+        std::optional<std::string_view> after=std::nullopt,std::optional<std::string_view> start=std::nullopt,
+        std::optional<std::string_view> end=std::nullopt,bool backwards=false)
+        :prefix(wanted),lower(start && *start>wanted ? *start : wanted),upper(end),reverse(backwards) {
+        // Exclusive prefix end, including arbitrary binary prefixes and 0xff.
+        prefix_end=prefix;
+        while(!prefix_end.empty() && static_cast<unsigned char>(prefix_end.back())==255)prefix_end.pop_back();
+        if(!prefix_end.empty()) {
+            prefix_end.back()=static_cast<char>(static_cast<unsigned char>(prefix_end.back())+1);
+            if(!upper || prefix_end<*upper)upper=prefix_end;
         }
-        for (std::size_t i = bucket_count - 1; i; --i) winners[i] = choose(winners[i * 2], winners[i * 2 + 1]);
+        for(std::size_t i=0;i<bucket_count;++i) {
+            const auto& bucket=buckets[i];auto it=bucket.end();
+            if(reverse) {
+                it=upper ? bucket.lower_bound(*upper) : bucket.end();
+                if(after && (!upper || *after<*upper))it=bucket.lower_bound(*after);
+                if(it!=bucket.begin())--it;else it=bucket.end();
+            } else it=after && *after>=lower ? bucket.upper_bound(*after) : bucket.lower_bound(lower);
+            winners[bucket_count+i]=none;
+            if(valid(bucket,it)){entries[i]={it,bucket.begin(),bucket.end(),it->first};winners[bucket_count+i]=i;}
+        }
+        for(std::size_t i=bucket_count-1;i;--i)winners[i]=choose(winners[i*2],winners[i*2+1]);
     }
-    bool empty() const { return winners[1] == none; }
-    const Values::value_type& front() const { return *entries[winners[1]].current; }
+    bool empty() const {return winners[1]==none;}
+    const Values::value_type& front() const {return *entries[winners[1]].current;}
     void advance() {
-        const auto bucket = winners[1];
-        auto& entry = entries[bucket]; ++entry.current;
-        if (entry.current == entry.end || !std::string_view(entry.current->first).starts_with(prefix))
-            winners[bucket_count + bucket] = none;
-        else entry.key = entry.current->first;
-        // A fixed tournament needs at most log2(64) key comparisons per row,
-        // rather than comparing both children at each level of a binary heap.
-        for (std::size_t i = (bucket_count + bucket) / 2; i; i /= 2)
-            winners[i] = choose(winners[i * 2], winners[i * 2 + 1]);
+        const auto bucket=winners[1];auto& entry=entries[bucket];
+        if(reverse){if(entry.current==entry.begin)entry.current=entry.end;else --entry.current;}
+        else ++entry.current;
+        if(entry.current==entry.end || entry.current->first<lower || (upper && entry.current->first>=*upper) ||
+           !std::string_view(entry.current->first).starts_with(prefix))winners[bucket_count+bucket]=none;
+        else entry.key=entry.current->first;
+        for(std::size_t i=(bucket_count+bucket)/2;i;i/=2)winners[i]=choose(winners[i*2],winners[i*2+1]);
     }
 };
 
@@ -298,21 +353,42 @@ std::uint64_t KvFsm::reservation(std::string_view command, bool pending) const {
                 removed += estimated_entry_overhead + found->first.size() + found->second.size();
         }
     }
+    if (decoded.watch) {
+        std::uint64_t bytes = 13;
+        for (const auto& op : decoded.entries()) if (std::any_of(decoded.watch->prefixes.begin(), decoded.watch->prefixes.end(),
+            [&](const auto& p) { return op.key.starts_with(p); })) bytes += 9 + op.key.size() + op.value.size();
+        added += (bytes <= decoded.watch->max_bytes ? bytes : 0) + 512;
+    }
     // An atomic Delete+receipt batch can reclaim its own keys. Never borrow
     // credits from another proposal, which may change/delete those keys first.
     return added > removed ? added - removed : 0;
 }
 
+void KvFsm::load_watch_index() {
+    if (watch_loaded_) return;
+    std::deque<std::pair<std::uint64_t, std::uint64_t>> rebuilt; std::uint64_t bytes = 0;
+    const std::string prefix = std::string(watch_root) + "events/";
+    OrderedCursor cursor(buckets_, prefix);
+    while (!cursor.empty()) {
+        const auto& entry = cursor.front(); const auto revision = watch_number(std::string_view(entry.first).substr(prefix.size()));
+        rebuilt.emplace_back(revision, entry.first.size()+entry.second.size()); bytes += rebuilt.back().second;
+        if (rebuilt.size() > 65536) throw Corrupt("watch history exceeds hard retention bound");
+        cursor.advance();
+    }
+    watch_index_.swap(rebuilt); watch_bytes_ = bytes; watch_loaded_ = true;
+}
+
 void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
     check_owner();
-    const auto decoded = decode_command(command);
+    auto decoded = decode_command(command);
     if (lsn == last_applied_ && lsn != 0 && command == last_command_) return;
     if (last_applied_ == std::numeric_limits<std::uint64_t>::max() || lsn != last_applied_ + 1) {
         throw Conflict("FSM apply requires the next contiguous LSN or an identical last-command retry");
     }
-    // Allocate every replacement before mutating any bucket or applied position.
-    std::string retry(command);
-    if (!decoded.is_batch) {
+    // Ordinary single Put keeps the original allocation path. History staging
+    // and its rollback bookkeeping are only needed by watched/batch commands.
+    if (!decoded.watch && !decoded.is_batch) {
+        std::string retry(command);
         auto& bucket = buckets_[bucket_index(decoded.single.key)];
         const auto existing = bucket.find(decoded.single.key);
         std::string value(decoded.single.value);
@@ -326,7 +402,53 @@ void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
             if (dedup_key(existing->first)) dedup_bytes_ = dedup_bytes_ - existing->second.size() + value.size();
             existing->second.swap(value);
         }
-    } else {
+        last_command_.swap(retry); last_applied_ = lsn; return;
+    }
+    std::vector<SetEntry> generated;
+    std::size_t prune = 0;
+    std::uint64_t history_bytes = watch_bytes_;
+    bool indexed = false, published = false;
+    struct Rollback {
+        std::deque<std::pair<std::uint64_t, std::uint64_t>>& index; bool& indexed; bool& published;
+        ~Rollback() { if (indexed && !published) index.pop_back(); }
+    } rollback{watch_index_, indexed, published};
+    if (decoded.watch) {
+        load_watch_index(); history_bytes = watch_bytes_;
+        std::vector<KvMutation> observed;
+        for (const auto& op : decoded.entries()) if (std::any_of(decoded.watch->prefixes.begin(), decoded.watch->prefixes.end(),
+            [&](const auto& p) { return op.key.starts_with(p); }))
+            observed.push_back({op.deleted ? KvOperation::Delete : KvOperation::Put, std::string(op.key), std::string(op.value)});
+        const auto floor_key = std::string(watch_root)+"floor";
+        const auto saved = get(floor_key);
+        std::uint64_t floor = saved ? watch_number(*saved) : lsn-1;
+        std::string event = observed.empty() ? std::string{} : encode_write_batch(observed);
+        const auto event_key = watch_key(lsn);
+        const auto charge = event.empty() ? 0 : event.size()+event_key.size();
+        const bool oversized = charge > decoded.watch->max_bytes;
+        while (prune < watch_index_.size() && (oversized ||
+            history_bytes+charge > decoded.watch->max_bytes || watch_index_.size()-prune+(charge ? 1 : 0) > decoded.watch->max_batches)) {
+            const auto& old = watch_index_[prune++]; history_bytes -= old.second; floor = std::max(floor, old.first);
+        }
+        if (oversized) floor = lsn;
+        generated.reserve(prune+2); // Stable views; ordinary commands allocate no history staging.
+        if (!decoded.is_batch) { decoded.batch.push_back(decoded.single); decoded.is_batch = true; }
+        for (std::size_t i=0; i<prune; ++i) {
+            generated.push_back({watch_key(watch_index_[i].first), {}});
+            decoded.batch.push_back({generated.back().key, {}, true});
+        }
+        if (charge && !oversized) {
+            generated.push_back({event_key, std::move(event)});
+            decoded.batch.push_back({generated.back().key, generated.back().value});
+            watch_index_.emplace_back(lsn, charge); indexed = true; history_bytes += charge;
+        }
+        if (!saved || floor != watch_number(*saved)) {
+            generated.push_back({floor_key, watch_number(floor)});
+            decoded.batch.push_back({generated.back().key, generated.back().value});
+        }
+    }
+    // Allocate every replacement before mutating any bucket or applied position.
+    std::string retry(command);
+    {
         // Allocate nodes, key/value strings and retry identity before touching
         // live state. All maps use the same allocator and nonthrowing byte
         // comparator: node transfer and string swap below cannot allocate.
@@ -369,6 +491,8 @@ void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
     }
     last_command_.swap(retry);
     last_applied_ = lsn;
+    if (decoded.watch) { while (prune--) watch_index_.pop_front(); watch_bytes_ = history_bytes; }
+    published = true;
 }
 
 std::string KvFsm::snapshot() const {
@@ -416,7 +540,7 @@ void KvFsm::restore_from(std::uint64_t lsn, std::uint64_t bytes, const SnapshotS
         source([](std::string_view part) { if (!part.empty()) throw Corrupt("nonempty initial checkpoint"); });
         for (auto& bucket : buckets_) bucket.clear();
         size_ = 0; key_bytes_ = value_bytes_ = dedup_keys_ = dedup_bytes_ = 0;
-        last_command_.clear(); last_applied_ = 0;
+        last_command_.clear(); last_applied_ = 0; watch_index_.clear(); watch_loaded_ = false; watch_bytes_ = 0;
         return;
     }
     if (bytes < 28) throw Corrupt("short FSM snapshot");
@@ -493,6 +617,7 @@ void KvFsm::restore_from(std::uint64_t lsn, std::uint64_t bytes, const SnapshotS
                 throw Corrupt("FSM snapshot disagrees with its last command");
         }
     }
+    watch_index_.clear(); watch_loaded_ = false; watch_bytes_ = 0;
     buckets_.swap(restored);
     size_ = count; key_bytes_ = keys_bytes; value_bytes_ = values_bytes; dedup_keys_ = dedup_keys; dedup_bytes_ = dedup_bytes;
     last_command_.swap(retry); last_applied_ = lsn;
@@ -507,14 +632,15 @@ std::optional<std::string> KvFsm::get(std::string_view key) const {
     return found->second;
 }
 std::vector<SetEntry> KvFsm::scan(std::string_view prefix, std::optional<std::string_view> start_after,
-                                 std::size_t limit, std::size_t max_bytes, bool* has_more) const {
+                                 std::size_t limit, std::size_t max_bytes, bool* has_more,
+                                 std::optional<std::string_view> start, std::optional<std::string_view> end, bool reverse) const {
     check_owner();
     if (limit > max_set_batch_entries) throw std::invalid_argument("FSM scan limit exceeds 4096");
     std::vector<SetEntry> result;
     if (has_more) *has_more = false;
     if (!limit || !max_bytes) return result;
     result.reserve(std::min(limit, size_));
-    OrderedCursor cursor(buckets_, prefix, start_after);
+    OrderedCursor cursor(buckets_, prefix, start_after, start, end, reverse);
     std::size_t used = 0;
     while (!cursor.empty() && result.size() < limit) {
         const auto& current = cursor.front();

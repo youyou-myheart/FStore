@@ -2,6 +2,7 @@
 #include "common/metaspace.hpp"
 #include "fserver/fserver_heartbeat.hpp"
 #include "fserver/chunk_store.hpp"
+#include "fserver/volume_manager.hpp"
 
 #include <brpc/closure_guard.h>
 #include <butil/endpoint.h>
@@ -90,8 +91,8 @@ void probe_disk(const wire::Disk& disk, wire::DiskReport& report) {
 }
 }
 
-FServerStatusService::FServerStatusService(const std::string& server_id, const std::string& endpoint, ChunkStore* store, fha::FileReplica* metadata)
-    : store_(store), metadata_(metadata), server_id_(server_id), endpoint_(advertised_endpoint(endpoint)) {
+FServerStatusService::FServerStatusService(const std::string& server_id, const std::string& endpoint, ChunkStore* store, fha::FileReplica* metadata, VolumeManager* volumes)
+    : volumes_(volumes), store_(store), metadata_(metadata), server_id_(server_id), endpoint_(advertised_endpoint(endpoint)) {
     validate_id(server_id_);
 }
 
@@ -113,7 +114,7 @@ void FServerStatusService::Heartbeat(google::protobuf::RpcController*,
             return;
         }
         validate_disks(request->server());
-        if (store_) {
+        if (store_ && !volumes_ && !request->probe_only()) {
             for (const auto& pg : request->retired_pgs()) {
                 if (metaspace::contains(pg.pg_id()) && metadata_) {
                     const auto state = metadata_->pg_state(pg.pg_id());
@@ -151,6 +152,7 @@ void FServerStatusService::Heartbeat(google::protobuf::RpcController*,
         report.set_endpoint(endpoint_);
         report.set_config_revision(request->config_revision());
         for (const auto& disk : request->server().disks()) probe_disk(disk, *report.add_disks());
+        if (volumes_ && !request->probe_only()) volumes_->heartbeat(*request, report);
         response->mutable_report()->Swap(&report);
         status->set_code(wire::OK);
     } catch (const std::invalid_argument& error) {

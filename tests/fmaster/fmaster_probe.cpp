@@ -35,6 +35,7 @@ void verify(const std::string& endpoint, const std::string& server_id,
 
     wire::ServerHeartbeatRequest request;
     request.set_config_revision(99);
+    request.set_probe_only(true); // Diagnostics must not install a fictitious topology revision.
     request.mutable_server()->set_id(server_id);
     request.mutable_server()->set_endpoint(endpoint);
     for (const auto& path : {directory, file, missing}) {
@@ -62,6 +63,8 @@ void verify(const std::string& endpoint, const std::string& server_id,
                   "failed disk probe retained capacity");
         }
     }
+    auto stale = request; stale.set_probe_only(false); stale.set_config_revision(0);
+    call(stale, wire::INVALID_ARGUMENT); // Installing stale configuration is rejected, unlike read-only probing.
     auto invalid = request;
     invalid.mutable_server()->set_id("wrong-server");
     call(invalid, wire::CONFLICT);

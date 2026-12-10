@@ -152,3 +152,65 @@ python3 -B benchmarks/pg_distribution_onebox.py --build-dir build \
 `fmeta_configuration` 同时运行四套 Runtime，反复分配、撤销 Shard，覆盖工作线程启动和路由状态的生命周期；工作线程必须在所有成员完成初始化后才启动。
 
 FHA 的尾部缓存、并行 quorum、增量追尾、心跳合并与分段快照/回收测试见 [fha-performance.md](fha-performance.md)。新增 `fha_checkpoint_gc`，去重默认 24 小时；`metadata_pg_recovery` 同时验证回收标记不会在 PG 迁移后丢失。
+
+## Volume 与在线容量回归
+
+新增 `volume_placement` 与 `volume_recovery`，并扩展 capacity、traffic_limiter、pg_inventory、
+fha_checkpoint_gc、fmeta_configuration、fmaster_probe 和 pg_recovery。故障注入通过真实 RPC、
+容量 admission 与进程退出，覆盖目标不可写及连续两次恢复中崩溃。说明见 [Volume 运维](volume-operations.md)。
+
+`kv_coordination`：Watch 历史、Lease、NotifyBarrier 的持久化、故障恢复、过期与幂等单测；`named_space_onebox` 增加真实 SDK 续读及通知跨 FMeta 故障校验。
+
+## Lease/Watch/Notify 与 Blob 长度交接回归
+
+```sh
+ctest --test-dir build -V -R '^(coordination_session|kv_coordination|named_space_kv|blob_writer)$'
+# 保留真实进程、磁盘数据和日志，目录须不存在：
+FSTORE_NAMED_ARTIFACT_DIR=/tmp/fstore-coordination-onebox \
+  ctest --test-dir build -V -R '^named_space_onebox$'
+```
+
+四个专项测试程序包含 70 个具名场景。下表列出与协调、恢复及交接相关的断言；
+`named_space_kv` 和 `blob_writer` 同时保留原有路由、分配与写失败回归。
+
+| 测试 | 校验内容 |
+|---|---|
+| `coordination_session`（21 场景） | 自动续租、超时后使用同一身份恢复、迟到回复不延长本地有效期、终止状态不复活；Close 等待在途 Renew，错误 Revoke 身份/TTL/状态不确认成功且允许重试；析构与访问的 OS 线程约束；Watch 压缩后重建、扫描游标前插入、Scan/Get 间删除、连续压缩有界退出；过期会话不交付通知；ACK 必须包含持久化执行结果，类型化交接回复必须保持原长度 |
+| `kv_coordination`（18 场景） | 有序批次与 Watch 游标、历史容量和压缩边界、Checkpoint 与切主保留历史；Lease 幂等、过期、撤销；通知固定目标、部分 ACK、超时、会话伪造拒绝；quorum 失败不返回成功，丢回复恢复后数据与事件原子可见；ACK/Revoke 与 Grant/Notify 的异步锁顺序、保留期 GC |
+| `named_space_kv`（23 场景） | Freeze quorum 与最长前缀持久化、空 Chunk、非法回复数量/超容量长度、已提交长度不可缩短或扩大、完成状态不倒退；同 Blob 的分配/Finalize/交接排队，不阻塞其他 KV 行；在途换主与 PG epoch 变化拒绝旧结果；Freeze 后元数据写失败可重试，Checkpoint/接管不改变边界或 revision；交接长度与 ACK 单批提交，非法请求及并发 Freeze 不产生半成功状态 |
+| `blob_writer`（8 场景，真实 bRPC） | 部分副本写失败切 Chunk、Freeze quorum、元数据失败和丢回复、分配重试、容量边界；生产 BlobFreezer 逐副本收集长度，区分空文件、缺文件与断连，拒绝重复地址，携带并校验 PG epoch；真实 ChunkStore 重启保留 Frozen 状态与数据 |
+
+`named_space_onebox` 启动 5 个 FServer、4 个 FMeta、2 个 FMaster。SDK 先执行
+异常接管 Freeze 和存活 SDK 间的类型化交接，然后在交接所属 Shard 的 Leader FMeta
+被 SIGKILL、空目录重建、FMaster 故障接管和 FServer 重启后，反复检查已提交长度、Blob revision、交接 ACK
+中的 Chunk/长度/停止写标记及实际字节。还验证在途追加完成后才 ACK，旧 BlobWriter
+交接后拒绝新追加，Freeze 后 FServer 拒绝旧 SDK 的写入。
+
+UT 使用可控时钟和异步 Event 触发边界；网络测试通过真实服务退出、缺文件、PG fence
+制造故障。进程重启测试不等同于整机断电测试。这些测试验证显式交接接口，尚不代表
+自动 Blob 排他锁协商已经接入，vecdb C ABI、用户 CAS、route_key
+和 DeleteBlob 由下面新增的专项测试覆盖。功能回归通过不能替代性能基准或证明偶发 RPC 超时的根因已消除。
+
+
+## vecdb 接入能力回归
+
+```sh
+cmake -S . -B build -DFSTORE_GO_EXECUTABLE="$(command -v go)"
+cmake --build build -j4
+ctest --test-dir build --output-on-failure -R '^(vecdb_metadata|permanent_delete|fha_fsm|chunk_scrub|c_abi|c_header|go_sdk|vecdb_onebox)$'
+FSTORE_VECDB_ARTIFACTS=/tmp/fstore-vecdb-test ctest --test-dir build -V -R '^vecdb_onebox$'
+```
+
+| 用例 | 断言 |
+|---|---|
+| vecdb_metadata（15 场景） | 二进制/空 route 与旧命名空间隔离；CAS 竞争、比较集行锁、普通写排队；空值与不存在；失败回执和重复 ID 参数冲突；Lease 撤销与持久回执；Checkpoint/切主及 quorum 失败恢复；范围、反向、多页和 phantom 校验；组 Watch；DeleteBlob 防复活；GC 离线重试与重启；FinalizeBlob 关闭/恢复与删除竞争 |
+| fha_fsm | 64 桶范围/前缀/正反向/排他游标/字节预算与 std::map 参考模型逐项对比，包括空字节和 0xff 边界 |
+| permanent_delete（3 场景） | 活跃文件进回收站、墓碑先落盘后崩溃、缺文件永久删除、metaspace 拒绝、24 小时回收后 Create/Restore/Repair 仍被拒绝 |
+| chunk_scrub | 一个副本有墓碑、另两个仍持有旧数据时，RecoveryMonitor 传播删除而不补回数据 |
+| c_abi / c_header | 纯 C 编译；ABI/空指针校验、异步结果一次交付、pending 限额、错误域、owner 线程限制、wake、关闭与重复 release |
+| Go SDK | 参数校验、32 goroutine 并发、取消、重复 Close、输入所有权；独立 go test -race |
+| vecdb_onebox | 五 FServer、三 FMeta、一 FMaster；真实 CGO/bRPC 的并发 CAS、批次原子性、Lease fencing、组扫描与 Watch、两个 40,000 字节 Chunk 的丢失写者恢复/新段写入；SIGKILL 后保持回执与长度；FServer 离线删除、GC owner 再次故障、重启完成并检查所有节点墓碑和拒绝复活 |
+
+Go compiler 为可选构建依赖；缺失时不注册 Go/onebox 测试，不能把未注册的用例算作通过。
+独立 go test 跳过依赖集群的 TestCluster，CTest vecdb_onebox 会显式执行它。
+这套 onebox 验证的是 FStore 侧接入能力，并非运行 vecdb 向量查询或替换其 TiKV 事务层的验收。

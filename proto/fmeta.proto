@@ -53,20 +53,117 @@ service FConfigSyncService {
   rpc PushConfiguration(PushConfigurationRequest) returns (MetaStatus);
 }
 message KVMutation { enum Operation { PUT = 0; DELETE = 1; } Operation operation = 1; bytes key = 2; bytes value = 3; }
-message KVPutRequest { string space = 1; bytes key = 2; bytes value = 3; string request_id = 4; string pool = 5; }
-message KVDeleteRequest { string space = 1; bytes key = 2; string request_id = 3; string pool = 4; }
-message KVWriteRequest { string space = 1; repeated KVMutation mutations = 2; string request_id = 3; string pool = 4; }
+message KVPutRequest { string space = 1; bytes key = 2; bytes value = 3; string request_id = 4; string pool = 5; optional bytes route_key = 6; }
+message KVDeleteRequest { string space = 1; bytes key = 2; string request_id = 3; string pool = 4; optional bytes route_key = 5; }
+message KVWriteRequest { string space = 1; repeated KVMutation mutations = 2; string request_id = 3; string pool = 4; optional bytes route_key = 5; }
 message KVWriteResponse { fstore.master.v1.Status status = 1; uint32 shard_id = 2; uint64 lsn = 3; }
-message KVGetRequest { string space = 1; bytes key = 2; bool allow_stale = 3; string pool = 4; }
+// All comparisons and mutations share one Shard; a present route_key is part
+// of the key identity (including an empty route_key). Failures are also deduped.
+message KVCompare {
+  bytes key = 1;
+  optional bool expected_exists = 2;
+  optional bytes expected_value = 3;
+}
+message ConditionalWriteKVRequest {
+  string pool = 1; string space = 2; optional bytes route_key = 3;
+  string request_id = 4; repeated KVCompare compares = 5;
+  repeated KVMutation mutations = 6; LeaseRequest lease_guard = 7;
+}
+message ConditionalWriteKVResponse {
+  fstore.master.v1.Status status = 1; uint32 shard_id = 2; uint64 lsn = 3;
+  bool matched = 4; optional uint32 failed_compare = 5;
+}
+message ConditionalReceipt { bytes signature = 1; ConditionalWriteKVResponse result = 2; }
+message KVGetRequest { string space = 1; bytes key = 2; bool allow_stale = 3; string pool = 4; optional bytes route_key = 5; }
 message KVGetResponse { fstore.master.v1.Status status = 1; bool found = 2; bytes value = 3; uint32 shard_id = 4; uint64 applied_lsn = 5; bool leader = 6; }
 message KVEntry { bytes key = 1; bytes value = 2; }
 // Scan is ordered within one shard, not a cross-shard transaction/snapshot.
-message KVScanRequest { string space = 1; uint32 shard_id = 2; bytes prefix = 3; optional bytes start_after = 4; uint32 limit = 5; bool allow_stale = 6; string pool = 7; }
-message KVScanResponse { fstore.master.v1.Status status = 1; repeated KVEntry entries = 2; optional bytes next_after = 3; uint32 shard_id = 4; uint64 applied_lsn = 5; bool leader = 6; }
+message KVScanRequest { string space = 1; uint32 shard_id = 2; bytes prefix = 3; optional bytes start_after = 4; uint32 limit = 5; bool allow_stale = 6; string pool = 7; WatchRequest.Domain domain = 8; optional bytes route_key = 9; optional bytes start_key = 10; optional bytes end_key = 11;
+  bool reverse = 12; optional uint64 expected_group_revision = 13; bytes cursor = 14; }
+message KVScanResponse { fstore.master.v1.Status status = 1; repeated KVEntry entries = 2; optional bytes next_after = 3; uint32 shard_id = 4; uint64 applied_lsn = 5; bool leader = 6; uint64 group_revision = 7; bytes next_cursor = 8; }
+// One ordered, replayable stream per Shard. from_revision is inclusive;
+// zero starts after the current applied revision. Never split a KV batch.
+message WatchRequest {
+  string pool = 1; uint32 shard_id = 2; bytes prefix = 3; uint64 from_revision = 4;
+  uint32 limit = 5; uint32 wait_ms = 6;
+  enum Domain { KV = 0; NOTIFICATIONS = 1; LEASES = 2; }
+  Domain domain = 7;
+  optional bytes route_key = 8;
+}
+message WatchEvent { KVMutation.Operation operation = 1; bytes key = 2; bytes value = 3; uint32 index = 4; }
+message WatchBatch { uint64 revision = 1; repeated WatchEvent events = 2; }
+message WatchResponse {
+  fstore.master.v1.Status status = 1; uint32 shard_id = 2; uint64 revision = 3;
+  uint64 compacted_revision = 4; uint64 next_revision = 5; bool more = 6; repeated WatchBatch batches = 7;
+}
+message Lease {
+  uint64 id = 1; uint64 generation = 2; string session_id = 3; uint32 ttl_ms = 4;
+  enum State { LIVE = 0; REVOKED = 1; EXPIRED = 2; }
+  State state = 5;
+  string request_id = 6; uint64 gc_after_ms = 7;
+}
+message GrantLeaseRequest { string pool = 1; uint32 shard_id = 2; string session_id = 3; string request_id = 4; uint32 ttl_ms = 5; }
+message LeaseRequest { string pool = 1; uint32 shard_id = 2; uint64 lease_id = 3; uint64 generation = 4; string session_id = 5; }
+message LeaseResponse { fstore.master.v1.Status status = 1; uint32 shard_id = 2; Lease lease = 3; uint64 revision = 4; uint32 remaining_ms = 5; }
+message NotifyTarget { uint64 lease_id = 1; uint64 generation = 2; }
+// Application execution result: the former writer has stopped accepting work
+// and drained all prior appends. FMeta commits this boundary with its ACK.
+message BlobHandoff { string chunk_id = 1; uint64 length = 2; bool writer_stopped = 3; }
+message NotifyAck { NotifyTarget target = 1; bytes result = 2; string session_id = 3; BlobHandoff blob_handoff = 4; }
+message Notification {
+  string id = 1; bytes topic = 2; bytes payload = 3; repeated NotifyTarget targets = 4;
+  repeated NotifyAck acknowledgements = 5; uint32 timeout_ms = 6;
+  enum State { PENDING = 0; COMPLETE = 1; TARGET_EXPIRED = 2; TIMED_OUT = 3; }
+  State state = 7;
+  string request_id = 8; uint64 gc_after_ms = 9;
+}
+message BeginNotifyRequest {
+  string pool = 1; uint32 shard_id = 2; string request_id = 3; bytes topic = 4; bytes payload = 5;
+  repeated NotifyTarget targets = 6; uint32 timeout_ms = 7;
+}
+message AckNotifyRequest { string pool = 1; uint32 shard_id = 2; string notify_id = 3; LeaseRequest lease = 4; bytes result = 5; BlobHandoff blob_handoff = 6; }
+message GetNotifyRequest { string pool = 1; uint32 shard_id = 2; string notify_id = 3; }
+message NotifyResponse { fstore.master.v1.Status status = 1; uint32 shard_id = 2; Notification notification = 3; uint64 revision = 4; }
+// Internal replicated receipts. Never expose their keys through user KV.
+message NotifyReceipt { bytes signature = 1; Notification notification = 2; }
+message LeaseReceipt { bytes signature = 1; Lease lease = 2; }
+// Recovery boundary owned by FMeta, never supplied by the replacing SDK.
+message FreezeBlobChunkRequest { string pool = 1; string chunk_id = 2; }
+message FreezeBlobChunkResponse {
+  fstore.master.v1.Status status = 1;
+  fstore.master.v1.ChunkExtent closed = 2;
+  fstore.master.v1.Blob blob = 3;
+  uint64 applied_lsn = 4;
+}
+message BlobLocations { repeated string endpoints = 1; }
+message BlobDeleteTarget {
+  string endpoint = 1; optional uint64 after_cursor = 2; bool complete = 3;
+}
+message BlobDeletion {
+  fstore.master.v1.Blob blob = 1; uint64 deleted_unix_ms = 2;
+  repeated BlobDeleteTarget targets = 3; uint32 next_target = 4;
+  string last_error = 5;
+}
+message DeleteBlobRequest { string pool = 1; uint64 seq_id = 2; }
+message DeleteBlobResponse { fstore.master.v1.Status status = 1; BlobDeletion deletion = 2; bool cleanup_complete = 3; }
+message FinalizeBlobResponse { fstore.master.v1.Status status = 1; fstore.master.v1.Blob blob = 2; }
 service FMetaService {
+  rpc FinalizeBlob(DeleteBlobRequest) returns (FinalizeBlobResponse);
+  rpc DeleteBlob(DeleteBlobRequest) returns (DeleteBlobResponse);
+  rpc GetBlobDeletion(DeleteBlobRequest) returns (DeleteBlobResponse);
+  rpc FreezeBlobChunk(FreezeBlobChunkRequest) returns (FreezeBlobChunkResponse);
+  rpc Watch(WatchRequest) returns (WatchResponse);
+  rpc GrantLease(GrantLeaseRequest) returns (LeaseResponse);
+  rpc KeepAlive(LeaseRequest) returns (LeaseResponse);
+  rpc RevokeLease(LeaseRequest) returns (LeaseResponse);
+  rpc BeginNotify(BeginNotifyRequest) returns (NotifyResponse);
+  rpc AckNotify(AckNotifyRequest) returns (NotifyResponse);
+  rpc GetNotify(GetNotifyRequest) returns (NotifyResponse);
+
   rpc PutKV(KVPutRequest) returns (KVWriteResponse);
   rpc DeleteKV(KVDeleteRequest) returns (KVWriteResponse);
   rpc WriteKV(KVWriteRequest) returns (KVWriteResponse);
+  rpc ConditionalWriteKV(ConditionalWriteKVRequest) returns (ConditionalWriteKVResponse);
   rpc GetKV(KVGetRequest) returns (KVGetResponse);
   rpc ScanKV(KVScanRequest) returns (KVScanResponse);
   rpc Status(Empty) returns (MetaStatus);

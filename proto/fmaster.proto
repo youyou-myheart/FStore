@@ -12,6 +12,8 @@ enum Code {
   NOT_LEADER = 5; // Rejected before a business mutation.
   WRONG_SHARD = 6; // Route/configuration mismatch; no mutation applied.
   RESOURCE_EXHAUSTED = 7;
+  COMPACTED = 8;
+  LEASE_EXPIRED = 9;
 }
 
 message Status {
@@ -23,6 +25,29 @@ message Disk {
   string id = 1;
   string path = 2;
   bool disabled = 3;
+  // Empty: legacy capacity-only monitor. Explicit endpoint: managed Volume.
+  // A Volume at the existing DATA_DIR uses the FServer's primary endpoint.
+  string data_endpoint = 4;
+  StoragePolicy storage_policy = 5;
+}
+
+message StoragePolicy {
+  uint64 min_free_bytes = 1;
+  uint32 min_free_percent = 2;
+  uint64 resume_bytes = 3;
+  optional uint32 scan_entries_per_second = 4; // Default 2048; 0 pauses inventory.
+  optional uint32 scan_budget_ms = 5; // Default 10, maximum 1000 per second.
+}
+message RecoveryScheduling {
+  bool paused = 1;
+  optional uint32 max_active = 2; // Default 16; 1..256.
+  optional uint32 scan_pgs = 3; // Default 256; 1..4096 per round.
+  optional uint32 page_chunks = 4; // Default 16; 1..128 per RPC.
+  optional uint32 round_budget_ms = 5; // Default 1000; stop submitting new work after budget.
+  optional uint32 retry_min_ms = 6; // Default 1000.
+  optional uint32 retry_max_ms = 7; // Default 60000.
+  optional uint32 scrub_pages = 9; // Default: startup scrub-pages, 0 pauses inventory scrub.
+  bool balance_volumes = 8; // Opt-in; at most one additional PG move per planning round.
 }
 
 message FServer {
@@ -31,6 +56,8 @@ message FServer {
   bool disabled = 3;
   repeated Disk disks = 4;
   string datacenter = 5;
+  StoragePolicy storage_policy = 6;
+  optional uint64 traffic_bytes_per_second = 7; // Shared by all Volumes; 8:1:1 unchanged.
 }
 
 message Topology {
@@ -41,6 +68,7 @@ message Topology {
   MetadataLayout metadata = 5;
   ShardScheduling scheduling = 6;
   ShardScheduleState schedule_state = 7;
+  RecoveryScheduling recovery_scheduling = 8;
 }
 
 message FMeta { string id = 1; string endpoint = 2; bool disabled = 3; bool draining = 4; }
@@ -107,6 +135,7 @@ message MetadataLayout {
   uint32 routing_version = 5; // 0: legacy global buckets; 2: Pool/name hashing (legacy named Spaces remain readable).
   optional uint32 checkpoint_interval_ms = 6; // Default 60000; zero disables automatic checkpoint.
   optional uint64 fsm_byte_limit = 8; // Per hosted shard; default 0 (unlimited).
+  optional uint32 gc_chunks_per_round = 10; // Default 1, 0 pauses journal GC; max 1024.
   optional uint64 proposal_byte_limit = 9; // Default 64 MiB; positive when specified.
   optional uint64 dedup_retention_ms = 7; // Default 86400000 (24 hours); zero = permanent.
 }
@@ -132,6 +161,10 @@ message DiskReport {
   string error = 7;
   DiskHealth health = 8;
   uint64 observed_unix_ms = 9;
+  string data_endpoint = 10;
+  bool volume_ready = 11;
+  StorageCapacity storage_capacity = 12;
+  uint64 chunk_count = 13;
 }
 
 // Actual FServer data filesystem. Unlike configured Disk paths, this controls
@@ -156,6 +189,8 @@ message StorageCapacity {
   uint64 repair_bytes = 16;
   uint64 scan_unix_ms = 17;
   uint64 scan_errors = 18;
+  uint32 scan_entries_per_second = 19;
+  uint32 scan_budget_ms = 20;
 }
 message ServerStatus {
   string server_id = 1;
@@ -168,6 +203,8 @@ message ServerStatus {
   bool pg_recovery_capable = 8;
   uint64 chunk_count = 9;
   StorageCapacity storage_capacity = 10;
+  uint64 traffic_bytes_per_second = 11;
+  uint64 applied_config_revision = 12;
 }
 
 message MetaObservation {
@@ -276,13 +313,15 @@ message HeartbeatReport {
   bool pg_recovery_capable = 5;
   uint64 chunk_count = 6;
   StorageCapacity storage_capacity = 7;
+  uint64 traffic_bytes_per_second = 8;
 }
 
-message RetiredPG { uint32 pg_id = 1; uint64 epoch = 2; }
+message RetiredPG { uint32 pg_id = 1; uint64 epoch = 2; string volume_id = 3; }
 message ServerHeartbeatRequest {
   FServer server = 1;
   uint64 config_revision = 2;
   repeated RetiredPG retired_pgs = 3;
+  bool probe_only = 4; // Read filesystem status without installing policy/Volumes or retirement fences.
 }
 
 message ServerHeartbeatResponse {
@@ -360,6 +399,7 @@ message ReplicaTarget {
   string server_id = 1;
   string endpoint = 2;
   string datacenter = 3;
+  string volume_id = 4;
 }
 message PlacementGroup {
   uint32 id = 1;
@@ -482,6 +522,11 @@ message Blob {
   string blob_name = 11;
   optional uint64 pool_id = 12;
   string pool_name = 13;
+  bool deleted = 14; // Permanent FMeta catalog tombstone; seq_id/name are not reused.
+  bool closing = 15; // Reject new Chunk allocation while recovery freezes the directory.
+  bool finalized = 16;
+  uint64 logical_length = 17;
+  bool freeze_pending = 18;
 }
 message AllocateBlobsRequest {
   string name = 1;
@@ -572,6 +617,7 @@ message SpaceCatalog {
   bool fha_configuration = 9; // Local files cannot independently mutate this catalog.
   repeated Pool pools = 10;
   uint64 next_pool_id = 11;
+  repeated VolumeFailure volume_failures = 12;
 }
 
 // One atomic KV value covers topology, placement and durable recovery progress.
@@ -583,6 +629,7 @@ message ConfigurationSnapshot {
   string layout_identity = 4;
 }
 
+message VolumeFailure { string server_id = 1; string endpoint = 2; uint64 since_unix_ms = 3; }
 message ServerFailure { string server_id = 1; uint64 since_unix_ms = 2; }
 enum RecoveryPhase { PREPARING = 0; SEALING = 1; COPYING = 2; VERIFYING = 3; ACTIVATING = 4; RECOVERED = 5; }
 message PGRecovery {
@@ -592,12 +639,17 @@ message PGRecovery {
   RecoveryPhase phase = 7; string cursor = 8; string error = 9;
   uint64 copied_chunks = 10; uint64 copied_bytes = 11;
   uint64 updated_unix_ms = 12;
+  uint64 attempts = 13;
+  uint64 retry_after_unix_ms = 14;
+  uint64 started_unix_ms = 15;
+  bool planned_move = 16;
 }
 message ListRecoveriesRequest { string space_name = 1; uint64 after_id = 2; uint32 limit = 3; bool active_only = 4; }
 message ListRecoveriesResponse {
   Status status = 1; uint64 revision = 2; repeated PGRecovery recoveries = 3;
   repeated ServerFailure failures = 4; optional uint64 next_id = 5;
   repeated ChunkRepair chunk_repairs = 6;
+  repeated VolumeFailure volume_failures = 7;
 }
 
 // Volatile observation, exposed for diagnostics only. Rebuilt by scanning after

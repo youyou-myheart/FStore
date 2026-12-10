@@ -36,6 +36,17 @@ struct Cluster {
     Cluster() { for (int i = 0; i < 5; ++i) nodes.push_back(std::make_shared<Peer>(directory.path / std::to_string(i))); }
     Peer& peer(unsigned n) { return static_cast<Peer&>(*nodes.at(n)); }
 };
+void recovery_failure_diagnostics() {
+    Cluster c; Instance node(c.nodes, "root", "node", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    node.bootstrap(); RecoveryProgress observed;
+    node.configure_recovery_observer([&](const auto& value) { observed = value; });
+    for (unsigned i = 0; i < 5; ++i) c.peer(i).online = false;
+    unit::expect<Unavailable>([&] { node.campaign(); });
+    check(observed.phase == RecoveryPhase::Failed && observed.attempts == 1 && observed.last_error[0], "failed recovery lacks an independent diagnostic");
+    for (unsigned i = 0; i < 5; ++i) c.peer(i).online = true;
+    node.campaign();
+    check(observed.phase == RecoveryPhase::Complete && observed.attempts == 2 && !observed.last_error[0], "successful retry retained stale failure");
+}
 void large_checkpoint_cold_tail_takeover_and_gc() {
     Cluster c; Instance leader(c.nodes, "root", "a", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign();
@@ -181,7 +192,7 @@ void empty_checkpoint_and_retirement_restart() {
     FileReplica file(d.path); unit::expect<Conflict>([&] { file.create(id, 1024); });
 }
 }
-int main() { return unit::run({{"takeover progress and replay heartbeats", takeover_progress_and_replay_heartbeats},
+int main() { return unit::run({{"recovery failure and retry diagnostics", recovery_failure_diagnostics}, {"takeover progress and replay heartbeats", takeover_progress_and_replay_heartbeats},
     {"recovery progress coalesces replay updates", recovery_progress_coalesces_replay_updates},
     {"GC partial retirement and retry counters", gc_counts_incomplete_retirement_and_retry},
     {"large checkpoint cold tail takeover GC", large_checkpoint_cold_tail_takeover_and_gc},

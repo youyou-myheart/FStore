@@ -37,7 +37,8 @@ public:
         std::uint64_t bytes_per_second{};
     };
     Stats stats() const;
-    std::uint64_t rate() const { return rate_; }
+    std::uint64_t rate() const { return rate_.load(std::memory_order_relaxed); }
+    void set_rate(std::uint64_t bytes_per_second);
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -60,8 +61,7 @@ private:
     Clock::time_point charge(std::uint64_t bytes, Clock::time_point now);
     bool try_immediate(unsigned lane, std::uint64_t bytes, Clock::time_point now);
     unsigned select() const;
-    const std::uint64_t rate_;
-    const std::int64_t burst_ns_;
+    std::atomic<std::uint64_t> rate_;
     std::atomic<std::int64_t> finish_ns_;
     MpscInbox<Request> incoming_;
     std::atomic<unsigned> backlog_{0};

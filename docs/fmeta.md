@@ -249,3 +249,5 @@ FSTORE_SPLIT_ARTIFACT_DIR=/tmp/fstore-split-run \
 所有 FHA（包含拓扑 FHA）的存储节点必须与系统 metaspace PG 的五副本一致，初始化与升级约束见 [metaspace](metaspace.md)。
 
 容量统计、提交前预算和 CLI 字段见 [容量观测与写入保护](capacity.md)。
+
+通用 Watch、会话 Lease 和 NotifyBarrier 的接口、恢复语义及 SDK 示例见 [KV 协调模块](kv-coordination.md)。

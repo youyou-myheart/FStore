@@ -3,6 +3,7 @@
 #include "sdk/chunk_client.hpp"
 #include "sdk/fmeta_distributed_client.hpp"
 
+namespace chunkstore::meta { class LeaseSession; }
 namespace chunkstore {
 // A single-owner, sequential Pool/Blob writer. Each append fits one Chunk and
 // one RPC (at most 8 MiB). Failed replica writes abandon the current Chunk;
@@ -18,6 +19,9 @@ public:
     async::Task<AppendResult> append_async(std::string data, std::uint32_t wait_ms = 0);
     async::Task<AppendResult> append_async(butil::IOBuf data, std::uint32_t wait_ms = 0);
     async::Task<void> close_async();
+    // Stop new writes, drain any in-flight append, then atomically publish the
+    // final length and execution ACK through FMeta. No physical Freeze needed.
+    async::Task<meta::wire::NotifyResponse> handoff_async(meta::LeaseSession&, std::string notification_id);
     BlobWriter(const BlobWriter&) = delete;
     BlobWriter& operator=(const BlobWriter&) = delete;
     AppendResult append(std::string_view data, std::uint32_t wait_ms = 0);

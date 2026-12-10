@@ -17,12 +17,16 @@ src/
   cli/       命令行程序
 proto/       共享 protobuf 协议
 tests/       按模块划分的 C++ 测试、integration 脚本和 support 夹具
+bindings/go/ Go/CGO SDK（底层 libfstore_c.so + bRPC）
 benchmarks/  性能基准
 tools/       测试入口、onebox 运维工具
 docs/        设计和使用文档
 ```
 
 各模块有独立 `CMakeLists.txt`，顶层只组织构建。可执行文件继续输出到 `build/`，现有启动和 onebox 命令保持不变。公共边界、头文件用法与构建目标见 [代码结构](docs/code_structure.md)。
+
+vecdb 接入：支持 C ABI/Go SDK、route_key 同分片条件批写、范围/反向扫描、Blob 分段恢复和持久删除。使用方法见 [Go SDK](bindings/go/README.md)，一致性与迁移边界见 [vecdb 接入说明](docs/vecdb-integration.md)。
+
 
 ## 编译与启动
 

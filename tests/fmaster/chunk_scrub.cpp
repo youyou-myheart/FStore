@@ -71,6 +71,21 @@ struct Fixture {
         try { return nodes[node]->store.inspect_chunk(id).length == n; } catch (...) { return false; }
     }
 };
+void permanent_deletion_wins_over_repair() {
+    Fixture f;const auto id=f.id(106);
+    f.write(0,id,"stale-replica");f.write(1,id,"stale-replica");
+    // The missing destination knows the Blob was logically deleted. The
+    // monitor must propagate that fact rather than treating it as a repair hole.
+    f.nodes[2]->store.delete_chunk(id,0,true);
+    f.store->enqueue_chunk_repair(*f.store->next_scrub_pg(0),id);
+    master::ChunkScrubber scrubber(*f.store,std::chrono::milliseconds(10),std::chrono::milliseconds(2000));
+    until([&]{return f.store->chunk_repairs().empty() && std::all_of(f.nodes.begin(),f.nodes.end(),[&](const auto& n){return n->store.inventory().deleted(id);});});
+    for(const auto& n:f.nodes){
+        unit::expect<chunkstore::ChunkDeleted>([&]{n->store.read_chunk(id,0,1);});
+        unit::expect<chunkstore::ChunkDeleted>([&]{n->store.create_chunk(id,131072);});
+        check(n->store.inventory().chunk_count()==0,"deleted Chunk re-entered PG inventory");
+    }
+}
 void online_missing_and_pagination() {
     Fixture f; const std::string data(65553, 'q');
     for (unsigned n = 1; n <= 40; ++n) for (int replica = 0; replica != 3; ++replica) {
@@ -250,7 +265,7 @@ void active_metadata_waits_for_writer_rollover() {
     f.store->attach_configuration(nullptr);
 }
 }
-int main() { return unit::run({{"online replicas, length reconciliation and pagination", online_missing_and_pagination},
+int main() { return unit::run({{"permanent deletion wins over stale replica repair",permanent_deletion_wins_over_repair},{"online replicas, length reconciliation and pagination", online_missing_and_pagination},
     {"volatile task rebuild and online Seal", volatile_restart_and_online_seal},
     {"quorum required before Seal", quorum_before_seal},
     {"unavailable replica rejoins a sealed quorum", unavailable_replica_returns_after_seal},

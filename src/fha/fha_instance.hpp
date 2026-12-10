@@ -18,6 +18,7 @@ struct RecoveryProgress {
     RecoveryPhase phase = RecoveryPhase::Idle;
     std::uint64_t attempts = 0, checkpoint_bytes = 0, checkpoint_processed = 0;
     std::uint64_t replayed_entries = 0, applied_lsn = 0, target_lsn = 0;
+    std::array<char, 1024> last_error{}; // Fixed storage; observer never transfers heap ownership.
     std::uint64_t started_ms = 0, updated_ms = 0; // Monotonic process clock; durations only.
 };
 struct InstanceStatus {
@@ -118,7 +119,8 @@ public:
     async::Task<std::optional<std::string>> get_async(std::string key) const;
     struct ScanResult { std::vector<SetEntry> entries; bool has_more; };
     async::Task<ScanResult> scan_async(std::string prefix, std::optional<std::string> start_after,
-                                      std::size_t limit, std::size_t max_bytes = SIZE_MAX) const;
+                                      std::size_t limit, std::size_t max_bytes = SIZE_MAX,
+                                      std::optional<std::string> start = {}, std::optional<std::string> end = {}, bool reverse = false) const;
     std::vector<SetEntry> scan(std::string_view prefix, std::optional<std::string_view> start_after,
                                std::size_t limit, std::size_t max_bytes = SIZE_MAX, bool* has_more = nullptr) const;
     // Persists the current FSM snapshot and its exact applied LSN.

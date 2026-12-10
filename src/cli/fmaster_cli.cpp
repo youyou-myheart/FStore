@@ -49,6 +49,11 @@ constexpr std::string_view usage =
     "  server-set ID ADDRESS:PORT [enabled|disabled] [--datacenter=NAME]\n"
     "  server-enable ID | server-disable ID | server-remove ID\n"
     "  disk-set SERVER_ID DISK_ID ABS_PATH [enabled|disabled]\n"
+    "  volume-set SERVER_ID VOLUME_ID ABS_PATH DATA_ENDPOINT  Register/activate a Volume\n"
+    "  storage-set SERVER_ID FILE        Online StoragePolicy protobuf text\n"
+    "  volume-policy SERVER_ID VOLUME_ID FILE  Override Volume StoragePolicy\n"
+    "  traffic-set SERVER_ID BYTES_PER_SECOND  Online shared 8:1:1 rate\n"
+    "  recovery-set FILE                Online RecoveryScheduling protobuf text\n"
     "  disk-enable SERVER_ID DISK_ID | disk-disable SERVER_ID DISK_ID\n"
     "  disk-remove SERVER_ID DISK_ID\n"
     "  apply CONFIG_FILE\n"
@@ -78,7 +83,7 @@ enum class Command {
     Metas, Meta, Shards, ShardInfo, MetaSet, MetaRemove, ShardHosts, MetadataSet, Schedulers, SchedulerSet,
     List, Status, Servers, Server, Disks, Disk, Capacity, Storage, Errors, Config, Validate,
     Probe, Watch, ServerSet, ServerEnable, ServerDisable, ServerRemove,
-    DiskSet, DiskEnable, DiskDisable, DiskRemove, Apply,
+    VolumeSet, StorageSet, VolumePolicy, TrafficSet, RecoverySet, DiskSet, DiskEnable, DiskDisable, DiskRemove, Apply,
     Recoveries, Pools, Pool, PoolCreate, Spaces, Space, SpaceCreate, PGBind, PGUnbind, PGPool, PGs, PG, BlobCreate, BlobAllocate,
     BlobGet, BlobChunks, Allocate, Locate
 };
@@ -120,6 +125,11 @@ constexpr std::array specifications{
     Specification{"server-enable", Command::ServerEnable, 1, 1, Revision},
     Specification{"server-disable", Command::ServerDisable, 1, 1, Revision},
     Specification{"server-remove", Command::ServerRemove, 1, 1, Revision},
+    Specification{"volume-set", Command::VolumeSet, 4, 4, Revision},
+    Specification{"storage-set", Command::StorageSet, 2, 2, Revision},
+    Specification{"volume-policy", Command::VolumePolicy, 3, 3, Revision},
+    Specification{"traffic-set", Command::TrafficSet, 2, 2, Revision},
+    Specification{"recovery-set", Command::RecoverySet, 1, 1, Revision},
     Specification{"disk-set", Command::DiskSet, 3, 4, Revision},
     Specification{"disk-enable", Command::DiskEnable, 2, 2, Revision},
     Specification{"disk-disable", Command::DiskDisable, 2, 2, Revision},
@@ -609,6 +619,41 @@ std::uint64_t mutate(const master::Client& client, const Arguments& args) {
         set_revision(request, args);
         return client.remove_server(request);
     }
+    case Command::VolumeSet:
+    case Command::StorageSet:
+    case Command::VolumePolicy:
+    case Command::TrafficSet:
+    case Command::RecoverySet: {
+        const auto snapshot = client.list();
+        wire::ApplyConfigRequest request; *request.mutable_topology() = snapshot.topology();
+        request.set_expected_revision(snapshot.topology().revision());
+        set_revision(request, args);
+        auto& topology = *request.mutable_topology();
+        const auto load = [](const std::string& path, google::protobuf::Message* output) {
+            std::ifstream file(path);
+            if (!file || !google::protobuf::TextFormat::ParseFromString(std::string{std::istreambuf_iterator<char>(file), {}}, output))
+                throw std::invalid_argument("invalid policy protobuf text file: " + path);
+        };
+        const auto command = args.specification.command;
+        if (command == Command::RecoverySet) load(parameters[0], topology.mutable_recovery_scheduling());
+        else {
+            auto server = std::find_if(topology.mutable_servers()->begin(), topology.mutable_servers()->end(), [&](const auto& s) { return s.id() == parameters[0]; });
+            if (server == topology.mutable_servers()->end()) throw std::invalid_argument("unknown FServer");
+            if (command == Command::TrafficSet) server->set_traffic_bytes_per_second(number(parameters[1], "traffic rate"));
+            else if (command == Command::StorageSet) load(parameters[1], server->mutable_storage_policy());
+            else {
+                auto found = std::find_if(server->mutable_disks()->begin(), server->mutable_disks()->end(), [&](const auto& d) { return d.id() == parameters[1]; });
+                if (command == Command::VolumePolicy) {
+                    if (found == server->mutable_disks()->end()) throw std::invalid_argument("unknown Volume");
+                    load(parameters[2], found->mutable_storage_policy());
+                } else {
+                    auto* disk = found == server->mutable_disks()->end() ? server->add_disks() : &*found;
+                    disk->set_id(parameters[1]); disk->set_path(parameters[2]); disk->set_data_endpoint(parameters[3]);
+                }
+            }
+        }
+        return client.apply_config(request);
+    }
     case Command::DiskSet: {
         wire::SetDiskRequest request;
         request.set_server_id(parameters[0]);
@@ -853,6 +898,9 @@ void execute(const master::Client& client, const Arguments& args) {
             auto* entry = result.add_servers();
             entry->set_server_id(status.server_id()); entry->set_online(status.online());
             entry->set_last_heartbeat_unix_ms(status.last_heartbeat_unix_ms());
+            entry->set_traffic_bytes_per_second(status.traffic_bytes_per_second());
+            entry->set_applied_config_revision(status.applied_config_revision());
+            *entry->mutable_disks() = status.disks();
             if (status.has_storage_capacity()) *entry->mutable_storage_capacity() = status.storage_capacity();
         }
         json(result);

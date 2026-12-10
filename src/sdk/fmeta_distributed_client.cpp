@@ -58,16 +58,37 @@ struct DistributedClient::Impl {
         if (!current || current->revision <= next->revision) cached.store(std::move(next));
     }
     async::Task<std::shared_ptr<const Routes>> routes_async() const { auto result = cached.load(); if (!result) { co_await refresh_async(); result = cached.load(); } co_return result; }
+    void remember_leader(const std::shared_ptr<const Routes>& view, std::uint32_t id,
+                         const std::shared_ptr<Client>& host) const noexcept {
+        const auto found=view->hosts.find(id);
+        if(found==view->hosts.end() || found->second.empty() || found->second.front()==host)return;
+        try {
+            auto next=std::make_shared<Routes>(*view);auto& hosts=next->hosts.at(id);
+            const auto it=std::find(hosts.begin(),hosts.end(),host);std::rotate(hosts.begin(),it,std::next(it));
+            auto expected=view;cached.compare_exchange_strong(expected,std::shared_ptr<const Routes>(std::move(next)));
+        } catch(...) { /* A cache optimization cannot turn a committed write into an error. */ }
+    }
     template<class Route, class Call> auto invoke_async(Route route, bool mutation, Call call) const -> decltype(call(std::declval<Client&>())) {
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
             const auto view = co_await routes_async(); const auto id = route(view->pool);
             const auto found = view->hosts.find(id);
             if (found == view->hosts.end()) throw std::invalid_argument("Shard does not belong to this Pool");
             for (const auto& host : found->second) {
-                try { co_return co_await call(*host); }
+                try {
+                    auto result=co_await call(*host);
+                    if constexpr(requires {result.leader();}) {if(result.leader())remember_leader(view,id,host);}
+                    else remember_leader(view,id,host);
+                    co_return result;
+                }
                 catch (const master::RemoteError& error) {
                     if (error.code() != data::NOT_LEADER && error.code() != data::WRONG_SHARD) throw;
-                } catch (const master::RpcError&) { if (mutation) throw; }
+                } catch (const master::RpcError&) {
+                    if(mutation) {
+                        // Never resend an ambiguous write. Its explicit retry
+                        // must rediscover topology instead of pinning a dead host.
+                        auto expected=view;cached.compare_exchange_strong(expected,{});throw;
+                    }
+                }
             }
             if (!attempt) co_await refresh_async();
         }
@@ -148,10 +169,144 @@ async::Task<data::LocateChunkResponse> DistributedClient::locate_chunk_async(std
     const auto id = ChunkId::parse(chunk); data::LocateChunkRequest r; r.set_pool(impl_->pool); r.set_chunk_id(std::string(chunk));
     co_return co_await impl_->invoke_async([&](const auto&) { return sequence_shard(id.seq_id); }, false, [&](const auto& c) { return c.locate_chunk_async(r); });
 }
+wire::DeleteBlobResponse DistributedClient::delete_blob(std::uint64_t seq) const {return delete_blob_async(seq).get();}
+async::Task<wire::DeleteBlobResponse> DistributedClient::delete_blob_async(std::uint64_t seq) const {
+    wire::DeleteBlobRequest request;request.set_pool(impl_->pool);request.set_seq_id(seq);
+    co_return co_await impl_->invoke_async([&](const auto&){return sequence_shard(seq);},true,[&](const auto& c){return c.delete_blob_async(request);});
+}
+wire::FinalizeBlobResponse DistributedClient::finalize_blob(std::uint64_t seq) const {return finalize_blob_async(seq).get();}
+async::Task<wire::FinalizeBlobResponse> DistributedClient::finalize_blob_async(std::uint64_t seq) const {
+    wire::DeleteBlobRequest request;request.set_pool(impl_->pool);request.set_seq_id(seq);
+    co_return co_await impl_->invoke_async([&](const auto&){return sequence_shard(seq);},true,[&](const auto& c){return c.finalize_blob_async(request);});
+}
+wire::DeleteBlobResponse DistributedClient::get_blob_deletion(std::uint64_t seq) const {return get_blob_deletion_async(seq).get();}
+async::Task<wire::DeleteBlobResponse> DistributedClient::get_blob_deletion_async(std::uint64_t seq) const {
+    wire::DeleteBlobRequest request;request.set_pool(impl_->pool);request.set_seq_id(seq);
+    co_return co_await impl_->invoke_async([&](const auto&){return sequence_shard(seq);},false,[&](const auto& c){return c.get_blob_deletion_async(request);});
+}
+wire::FreezeBlobChunkResponse DistributedClient::freeze_blob_chunk(std::string_view chunk) const {return freeze_blob_chunk_async(std::string(chunk)).get();}
+async::Task<wire::FreezeBlobChunkResponse> DistributedClient::freeze_blob_chunk_async(std::string chunk) const {
+    const auto id=ChunkId::parse(chunk);wire::FreezeBlobChunkRequest r;r.set_pool(impl_->pool);r.set_chunk_id(std::move(chunk));
+    co_return co_await impl_->invoke_async([&](const auto&){return sequence_shard(id.seq_id);},true,[&](const auto& c){return c.freeze_blob_chunk_async(r);});
+}
 data::FinalizeChunkResponse DistributedClient::finalize_chunk(std::string_view chunk, std::uint64_t length, bool pending) const { return finalize_chunk_async(std::string(chunk), length, pending).get(); }
 async::Task<data::FinalizeChunkResponse> DistributedClient::finalize_chunk_async(std::string chunk, std::uint64_t length, bool pending) const {
     const auto id = ChunkId::parse(chunk); data::FinalizeChunkRequest r;
     r.set_pool(impl_->pool); r.set_chunk_id(std::string(chunk)); r.set_length(length); r.set_freeze_pending(pending);
     co_return co_await impl_->invoke_async([&](const auto&) { return sequence_shard(id.seq_id); }, true, [&](const auto& c) { return c.finalize_chunk_async(r); });
 }
+wire::KVWriteResponse DistributedClient::WriteKV(wire::KVWriteRequest request) const {return WriteKVAsync(std::move(request)).get();}
+async::Task<wire::KVWriteResponse> DistributedClient::WriteKVAsync(wire::KVWriteRequest request) const {
+    if(!request.pool().empty() && request.pool()!=impl_->pool)throw std::invalid_argument("KV request belongs to another Pool");
+    if(!request.mutations_size())throw std::invalid_argument("KV batch is empty");
+    request.set_pool(impl_->pool);
+    auto route=[&](const auto& pool){
+        if(request.has_route_key())return name_shard(pool,request.route_key());
+        const auto shard=name_shard(pool,request.mutations(0).key());
+        for(const auto& item:request.mutations())if(name_shard(pool,item.key())!=shard)throw std::invalid_argument("atomic batch cannot cross shards");
+        return shard;
+    };
+    co_return co_await impl_->invoke_async(route,true,[&](const auto& c){return c.write_kv_async(request);});
+}
+wire::ConditionalWriteKVResponse DistributedClient::ConditionalWrite(wire::ConditionalWriteKVRequest request) const {return ConditionalWriteAsync(std::move(request)).get();}
+async::Task<wire::ConditionalWriteKVResponse> DistributedClient::ConditionalWriteAsync(wire::ConditionalWriteKVRequest request) const {
+    if(!request.pool().empty() && request.pool()!=impl_->pool)throw std::invalid_argument("conditional request belongs to another Pool");
+    if(!request.compares_size())throw std::invalid_argument("conditional batch has no compare");
+    request.set_pool(impl_->pool);
+    auto route=[&](const auto& pool){
+        const auto shard=name_shard(pool,request.has_route_key()?request.route_key():request.compares(0).key());
+        if(!request.has_route_key()) {
+            for(const auto& c:request.compares())if(name_shard(pool,c.key())!=shard)throw std::invalid_argument("compare crosses shards");
+            for(const auto& m:request.mutations())if(name_shard(pool,m.key())!=shard)throw std::invalid_argument("mutation crosses shards");
+        }
+        if(request.has_lease_guard()) {
+            if(!request.lease_guard().pool().empty() && request.lease_guard().pool()!=impl_->pool)throw std::invalid_argument("guard belongs to another Pool");
+            if(request.lease_guard().shard_id() && request.lease_guard().shard_id()!=shard)throw std::invalid_argument("guard belongs to another Shard");
+            request.mutable_lease_guard()->set_pool(impl_->pool);request.mutable_lease_guard()->set_shard_id(shard);
+        }
+        return shard;
+    };
+    co_return co_await impl_->invoke_async(route,true,[&](const auto& c){return c.conditional_write_kv_async(request);});
+}
+wire::KVGetResponse DistributedClient::GetKV(wire::KVGetRequest request) const {return GetKVAsync(std::move(request)).get();}
+async::Task<wire::KVGetResponse> DistributedClient::GetKVAsync(wire::KVGetRequest request) const {
+    if(!request.pool().empty() && request.pool()!=impl_->pool)throw std::invalid_argument("KV request belongs to another Pool");
+    request.set_pool(impl_->pool);
+    co_return co_await impl_->invoke_async([&](const auto& pool){return name_shard(pool,request.has_route_key()?request.route_key():request.key());},false,[&](const auto& c){return c.get_kv_async(request);});
+}
+wire::KVScanResponse DistributedClient::ScanKV(wire::KVScanRequest request) const {return ScanKVAsync(std::move(request)).get();}
+async::Task<wire::KVScanResponse> DistributedClient::ScanKVAsync(wire::KVScanRequest request) const {
+    if(!request.pool().empty() && request.pool()!=impl_->pool)throw std::invalid_argument("KV scan belongs to another Pool");
+    request.set_pool(impl_->pool);
+    auto route=[&](const auto& pool){
+        if(request.has_route_key()) {
+            const auto shard=name_shard(pool,request.route_key());
+            if(request.shard_id() && request.shard_id()!=shard)throw std::invalid_argument("group scan targets another Shard");
+            request.set_shard_id(shard);
+        }
+        return request.shard_id();
+    };
+    co_return co_await impl_->invoke_async(route,false,[&](const auto& c){return c.scan_kv_async(request);});
+}
+wire::WatchResponse DistributedClient::Watch(wire::WatchRequest request) const { return WatchAsync(std::move(request)).get(); }
+async::Task<wire::WatchResponse> DistributedClient::WatchAsync(wire::WatchRequest request) const {
+    if (!request.pool().empty() && request.pool()!=impl_->pool) throw std::invalid_argument("coordination request belongs to another Pool");
+    request.set_pool(impl_->pool);
+    if(request.has_route_key()) {
+        const auto shard=co_await ShardForAsync(request.route_key());
+        if(request.shard_id() && request.shard_id()!=shard)throw std::invalid_argument("group Watch targets another Shard");
+        request.set_shard_id(shard);
+    }
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::milliseconds(request.wait_ms());
+    for (;;) {
+        auto result = co_await impl_->invoke_async([&](const auto&) { return request.shard_id(); }, false, [&](const auto& c) { return c.watch_async(request); });
+        if (result.status().code()!=data::OK || result.batches_size() || result.more() || !request.wait_ms() || std::chrono::steady_clock::now()>=deadline) co_return result;
+        request.set_from_revision(result.next_revision());
+    }
+}
+wire::LeaseResponse DistributedClient::GrantLease(wire::GrantLeaseRequest request) const { return GrantLeaseAsync(std::move(request)).get(); }
+async::Task<wire::LeaseResponse> DistributedClient::GrantLeaseAsync(wire::GrantLeaseRequest request) const {
+    if (!request.pool().empty() && request.pool()!=impl_->pool) throw std::invalid_argument("coordination request belongs to another Pool");
+    request.set_pool(impl_->pool);
+    co_return co_await impl_->invoke_async([&](const auto&) { return request.shard_id(); }, true, [&](const auto& c) { return c.grant_lease_async(request); });
+}
+wire::LeaseResponse DistributedClient::KeepAlive(wire::LeaseRequest request) const { return KeepAliveAsync(std::move(request)).get(); }
+async::Task<wire::LeaseResponse> DistributedClient::KeepAliveAsync(wire::LeaseRequest request) const {
+    if (!request.pool().empty() && request.pool()!=impl_->pool) throw std::invalid_argument("coordination request belongs to another Pool");
+    request.set_pool(impl_->pool);
+    co_return co_await impl_->invoke_async([&](const auto&) { return request.shard_id(); }, false, [&](const auto& c) { return c.keep_alive_async(request); });
+}
+wire::LeaseResponse DistributedClient::RevokeLease(wire::LeaseRequest request) const { return RevokeLeaseAsync(std::move(request)).get(); }
+async::Task<wire::LeaseResponse> DistributedClient::RevokeLeaseAsync(wire::LeaseRequest request) const {
+    if (!request.pool().empty() && request.pool()!=impl_->pool) throw std::invalid_argument("coordination request belongs to another Pool");
+    request.set_pool(impl_->pool);
+    co_return co_await impl_->invoke_async([&](const auto&) { return request.shard_id(); }, true, [&](const auto& c) { return c.revoke_lease_async(request); });
+}
+wire::NotifyResponse DistributedClient::BeginNotify(wire::BeginNotifyRequest request) const { return BeginNotifyAsync(std::move(request)).get(); }
+async::Task<wire::NotifyResponse> DistributedClient::BeginNotifyAsync(wire::BeginNotifyRequest request) const {
+    if (!request.pool().empty() && request.pool()!=impl_->pool) throw std::invalid_argument("coordination request belongs to another Pool");
+    request.set_pool(impl_->pool);
+    co_return co_await impl_->invoke_async([&](const auto&) { return request.shard_id(); }, true, [&](const auto& c) { return c.begin_notify_async(request); });
+}
+wire::NotifyResponse DistributedClient::AckNotify(wire::AckNotifyRequest request) const { return AckNotifyAsync(std::move(request)).get(); }
+async::Task<wire::NotifyResponse> DistributedClient::AckNotifyAsync(wire::AckNotifyRequest request) const {
+    if (!request.pool().empty() && request.pool()!=impl_->pool) throw std::invalid_argument("coordination request belongs to another Pool");
+    request.set_pool(impl_->pool);
+    if (!request.lease().pool().empty() && request.lease().pool()!=impl_->pool) throw std::invalid_argument("ACK lease belongs to another Pool");
+    request.mutable_lease()->set_pool(impl_->pool);
+    co_return co_await impl_->invoke_async([&](const auto&) { return request.shard_id(); }, true, [&](const auto& c) { return c.ack_notify_async(request); });
+}
+wire::NotifyResponse DistributedClient::GetNotify(wire::GetNotifyRequest request) const { return GetNotifyAsync(std::move(request)).get(); }
+async::Task<wire::NotifyResponse> DistributedClient::GetNotifyAsync(wire::GetNotifyRequest request) const {
+    if (!request.pool().empty() && request.pool()!=impl_->pool) throw std::invalid_argument("coordination request belongs to another Pool");
+    request.set_pool(impl_->pool);
+    co_return co_await impl_->invoke_async([&](const auto&) { return request.shard_id(); }, false, [&](const auto& c) { return c.get_notify_async(request); });
+}
+wire::KVScanResponse DistributedClient::ScanCoordination(wire::KVScanRequest request) const { return ScanCoordinationAsync(std::move(request)).get(); }
+async::Task<wire::KVScanResponse> DistributedClient::ScanCoordinationAsync(wire::KVScanRequest request) const {
+    if (!request.pool().empty() && request.pool()!=impl_->pool) throw std::invalid_argument("coordination Scan belongs to another Pool");
+    request.set_pool(impl_->pool);
+    co_return co_await impl_->invoke_async([&](const auto&) { return request.shard_id(); }, false, [&](const auto& c) { return c.scan_kv_async(request); });
+}
+
 }

@@ -13,6 +13,8 @@ master=127.0.0.1:8090
 
 `schedulers` 查看 Shard 调度策略、当前/最近任务及完成计数；`scheduler-set FILE` 提交 `ShardScheduling` protobuf 文本，支持 `--expected-revision=N`。三个独立开关为 `check_replicas`、`balance_shards`、`balance_leaders`，默认开启各策略但总开关 `enabled` 默认关闭。`replicas` 指 FMeta 实例数，默认 2。完整参数、迁移确认流程和第一版限制见 [Shard 自动调度](fmeta.md#shard-自动调度)。
 
+在线容量/带宽、Volume 注册/排空和恢复预算命令见 [Volume 与容量运维](volume-operations.md)。
+
 ## 状态与列表
 
 | 命令 | 输出内容 |

@@ -72,7 +72,8 @@ public:
     async::Task<std::optional<std::string>> GetAsync(std::string key, ReadOptions options = {});
     struct ScanResult { std::vector<Entry> entries; bool has_more; };
     async::Task<ScanResult> ScanAsync(std::string prefix, std::optional<std::string> start_after,
-                                    std::size_t limit, ReadOptions options = {});
+                                    std::size_t limit, ReadOptions options = {}, std::optional<std::string> start = {},
+                                    std::optional<std::string> end = {}, bool reverse = false);
     std::optional<std::string> Get(std::string_view key, ReadOptions options = {});
     std::vector<Entry> Scan(std::string_view prefix, std::optional<std::string_view> start_after,
                             std::size_t limit, ReadOptions options = {}, bool* has_more = nullptr);
@@ -84,6 +85,11 @@ public:
     void ReadBarrier();
     void Checkpoint();
     State GetState() const;
+    void ConfigureWatch(fha::WatchPolicy policy);
+    struct WatchBatch { std::uint64_t revision; std::vector<fha::KvMutation> mutations; std::vector<std::uint32_t> indexes; };
+    struct WatchPage { std::uint64_t revision = 0, compacted = 0, next_revision = 0; bool more = false; std::vector<WatchBatch> batches; };
+    WatchPage Watch(std::string_view prefix, std::uint64_t from_revision, std::size_t limit = 64, std::size_t max_bytes = 4*1024*1024);
+
 private:
     void CheckOwner() const;
     std::optional<fha::ReadTerm> PrepareRead(ReadOptions options);
@@ -92,5 +98,6 @@ private:
     fha::Instance& instance_;
     const std::thread::id owner_ = std::this_thread::get_id();
     async::RowLocks rows_;
+    std::optional<fha::WatchPolicy> watch_;
 };
 } // namespace chunkstore::kv

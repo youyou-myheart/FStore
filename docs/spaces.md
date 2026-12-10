@@ -91,7 +91,7 @@ Space 规格创建后固定，包含 `replicas`（1..16）、`chunk_size`（1..I
 
 被候选集合引用的节点不能直接删除或修改地址、机房。节点仍可禁用，相关 PG 的新 Chunk 分配会报告不可用。离线节点的旧映射保留，用于读取和后续修复。
 
-当前映射粒度是 FServer。Chunk 实际使用 FServer 启动参数指定的数据目录；盘信息用于健康选择，这一版尚未增加按 PG 选择盘的数据通路。
+未配置 Volume 时保留原来的 FServer/启动目录映射。显式登记 `Disk.data_endpoint` 后，新 PG 的副本位置包含 `volume_id` 和该盘的数据端口，先在节点内选盘再按节点/机房策略放置。旧映射保持不变，通过恢复流程迁移；见 [Volume 级调度](volume-operations.md)。
 
 ## Blob 序号与高效索引分配
 

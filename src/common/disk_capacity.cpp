@@ -1,11 +1,13 @@
 #include "common/disk_capacity.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <utility>
+#include <vector>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 
@@ -18,8 +20,9 @@ std::uint64_t saturated_add(std::uint64_t a, std::uint64_t b) { return b > UINT6
 }
 struct DiskCapacity::Impl {
     const std::filesystem::path root;
-    const Options options;
-    const bool enabled;
+    std::vector<std::filesystem::path> roots;
+    Options options;
+    std::atomic<bool> enabled;
     Probe probe;
     mutable std::mutex mutex;
     std::mutex probe_mutex;
@@ -29,8 +32,8 @@ struct DiskCapacity::Impl {
     std::condition_variable_any wake;
     std::jthread worker;
     Impl(std::filesystem::path path, Options config, Probe source)
-        : root(std::move(path)), options(config), enabled(config.min_free_bytes || config.min_free_percent), probe(std::move(source)) {
-        if (options.min_free_percent >= 100) throw std::invalid_argument("disk minimum free percentage must be 0..99");
+        : root(std::move(path)), roots{root}, options(config), enabled(config.min_free_bytes || config.min_free_percent), probe(std::move(source)) {
+        validate(options);
         state.enabled = enabled;
         if (!probe) probe = [this] {
             struct statvfs value{};
@@ -40,33 +43,55 @@ struct DiskCapacity::Impl {
             return Sample{value.f_blocks * unit, std::min(value.f_bavail, value.f_blocks) * unit, true};
         };
     }
+    static void validate(const Options& options) {
+        if (options.min_free_percent >= 100 || options.scan_entries_per_second > 1000000 ||
+            !options.scan_budget_ms || options.scan_budget_ms > 1000)
+            throw std::invalid_argument("invalid disk capacity/scan policy");
+    }
+    void floor() {
+        state.enabled = enabled.load(std::memory_order_relaxed);
+        const auto total = state.total_bytes;
+        const auto percent = total / 100 * options.min_free_percent + total % 100 * options.min_free_percent / 100;
+        state.floor_bytes = std::max(options.min_free_bytes, percent);
+        state.scan_entries_per_second = options.scan_entries_per_second;
+        state.scan_budget_ms = options.scan_budget_ms;
+        update_allowed();
+    }
     void scan(std::stop_token stop) {
         // Iterator, paths and temporary strings belong to this thread. Publish
         // only scalar counters. A scan is bounded to 2048 entries per second.
         std::optional<std::filesystem::recursive_directory_iterator> cursor;
         Status scanning;
+        std::vector<std::filesystem::path> scan_roots;
+        std::size_t scan_root = 0;
         while (!stop.stop_requested()) {
             bool due;
+            Options config;
             {
                 std::lock_guard lock(mutex);
-                due = cursor || !state.scan_unix_ms || now_ms() - state.scan_unix_ms >= 60000;
+                config = options;
+                due = config.scan_entries_per_second && (!scan_roots.empty() || cursor || !state.scan_unix_ms || now_ms() - state.scan_unix_ms >= 60000);
             }
             if (due) try {
                 std::error_code error;
+                if (scan_roots.empty()) {
+                    std::lock_guard lock(mutex); scan_roots = roots; scan_root = 0; scanning = {};
+                }
+                const auto& directory = scan_roots.at(scan_root);
                 if (!cursor) {
-                    scanning = {};
-                    cursor.emplace(root, std::filesystem::directory_options::none, error);
+                    cursor.emplace(directory, std::filesystem::directory_options::none, error);
                     if (error) { ++scanning.scan_errors; cursor.reset(); }
                 }
-                unsigned budget = 2048;
-                while (cursor && *cursor != std::filesystem::recursive_directory_iterator{} && budget-- && !stop.stop_requested()) {
+                unsigned budget = config.scan_entries_per_second;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(config.scan_budget_ms);
+                while (cursor && *cursor != std::filesystem::recursive_directory_iterator{} && budget-- && !stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {
                     const auto path = (**cursor).path();
                     struct stat st{};
                     if (::lstat(path.c_str(), &st) != 0) ++scanning.scan_errors;
                     else if (S_ISREG(st.st_mode)) {
                         ++scanning.files; scanning.file_bytes += st.st_size;
                         scanning.allocated_bytes += static_cast<std::uint64_t>(st.st_blocks) * 512;
-                        const auto text = path.lexically_relative(root).generic_string();
+                        const auto text = path.lexically_relative(directory).generic_string();
                         if (text.starts_with(".trash/") || text.find("/.trash/") != text.npos || text.ends_with(".trash"))
                             scanning.trash_bytes += st.st_size;
                         if (text.starts_with(".meta_space/")) scanning.meta_bytes += st.st_size;
@@ -76,15 +101,18 @@ struct DiskCapacity::Impl {
                     if (error) { ++scanning.scan_errors; cursor.reset(); }
                 }
                 if (!cursor || *cursor == std::filesystem::recursive_directory_iterator{}) {
-                    cursor.reset(); std::lock_guard lock(mutex);
+                    cursor.reset();
+                    if (++scan_root == scan_roots.size()) {
+                    scan_roots.clear(); std::lock_guard lock(mutex);
                     state.files = scanning.files; state.file_bytes = scanning.file_bytes; state.allocated_bytes = scanning.allocated_bytes;
                     state.trash_bytes = scanning.trash_bytes; state.meta_bytes = scanning.meta_bytes; state.repair_bytes = scanning.repair_bytes;
                     state.scan_errors = scanning.scan_errors; state.scan_unix_ms = now_ms();
+                    }
                 }
             } catch (...) {
                 // Observability failures must not terminate the storage server.
                 // Retain the preceding counters and mark them incomplete.
-                cursor.reset(); std::lock_guard lock(mutex);
+                cursor.reset(); scan_roots.clear(); std::lock_guard lock(mutex);
                 ++state.scan_errors; state.scan_unix_ms = now_ms();
             }
             std::unique_lock lock(mutex);
@@ -111,9 +139,7 @@ struct DiskCapacity::Impl {
         // The sample may precede any completion since 'before'. Charge those
         // bytes plus all still-pending IO; never refund an in-flight write.
         state.spent_bytes = completed - before;
-        const auto percent = sample.total / 100 * options.min_free_percent + sample.total % 100 * options.min_free_percent / 100;
-        state.floor_bytes = std::max(options.min_free_bytes, percent);
-        update_allowed();
+        floor();
     }
 };
 DiskCapacity::DiskCapacity(std::filesystem::path root, Options options, Probe probe, bool background)
@@ -128,8 +154,9 @@ DiskCapacity::Reservation::Reservation(Reservation&& other) noexcept : owner_(st
 DiskCapacity::Reservation::~Reservation() { if (owner_) owner_->finish(bytes_); }
 DiskCapacity::Reservation DiskCapacity::reserve(std::uint64_t bytes) {
     auto& s = *impl_;
-    if (!s.enabled || !bytes) return {};
+    if (!s.enabled.load(std::memory_order_relaxed) || !bytes) return {};
     std::lock_guard lock(s.mutex);
+    if (!s.enabled.load(std::memory_order_relaxed)) return {};
     const auto rounded = bytes > UINT64_MAX - 4095 ? UINT64_MAX : (bytes + 4095) / 4096 * 4096;
     const auto charged = saturated_add(s.state.pending_bytes, s.state.spent_bytes);
     const auto headroom = s.state.available_bytes > charged ? s.state.available_bytes - charged : 0;
@@ -153,4 +180,17 @@ DiskCapacity::Status DiskCapacity::status() const {
     return status;
 }
 void DiskCapacity::refresh() { impl_->refresh(); }
+void DiskCapacity::add_root(const std::filesystem::path& directory) {
+    std::lock_guard lock(impl_->mutex);
+    if (std::find(impl_->roots.begin(), impl_->roots.end(), directory) == impl_->roots.end()) {
+        impl_->roots.push_back(directory); impl_->state.scan_unix_ms = 0;
+    }
+}
+void DiskCapacity::configure(Options options) {
+    Impl::validate(options);
+    auto& s = *impl_; std::lock_guard lock(s.mutex);
+    s.options = options;
+    s.enabled.store(options.min_free_bytes || options.min_free_percent, std::memory_order_relaxed);
+    s.floor();
+}
 }

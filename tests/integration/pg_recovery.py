@@ -145,7 +145,10 @@ def verify(root):
         wait_for(lambda: healthy(4))
         wait_for(lambda: local(0, 0)["mode"] == "PG_RETIRED")
         run("chunk_cli", addresses[1], "read", ids[0], 0, 1, success=False)
-        assert int(local(0, 0)["chunk_count"]) == count, "retirement unexpectedly removed data"
+        wait_for(lambda: int(local(0, 0)["chunk_count"]) == 0)
+        retired = list(disks[0].glob("*/.trash/*"))
+        assert len(retired) == count, "retirement lost files instead of retaining them in trash"
+        assert all(file.read_bytes() == b"x" * length for file in retired), "retirement changed retained bytes"
     finally:
         master.stop()
         for node in nodes:

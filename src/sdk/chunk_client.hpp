@@ -62,7 +62,7 @@ public:
     butil::IOBuf read_chunk(std::string_view id, std::uint64_t offset, std::size_t length) const;
     // Explicit durable barrier; does not close the Chunk or wait for missing appends.
     std::uint64_t sync_chunk(std::string_view id, std::optional<std::uint64_t> expected_length = std::nullopt) const;
-    std::uint64_t delete_chunk(std::string_view id) const;
+    std::uint64_t delete_chunk(std::string_view id, bool permanent = false) const;
     State restore_chunk(std::string_view id, std::uint64_t deleted_at_ns) const;
     std::uint64_t freeze_chunk(std::string_view id) const;
     std::uint64_t freeze_chunk(std::string_view id, std::uint64_t expected_length) const;
@@ -84,7 +84,7 @@ public:
     async::Task<std::uint64_t> sync_chunk_async(std::string id, std::optional<std::uint64_t> expected_length = std::nullopt) const;
     async::Task<butil::IOBuf> read_chunk_async(std::string id, std::uint64_t offset, std::size_t length) const;
     async::Task<ReadResult> read_with_state_async(std::string id, std::uint64_t offset, std::size_t length, async::Cancellation* cancellation = nullptr) const;
-    async::Task<std::uint64_t> delete_chunk_async(std::string id) const;
+    async::Task<std::uint64_t> delete_chunk_async(std::string id, bool permanent = false) const;
     async::Task<State> restore_chunk_async(std::string id, std::uint64_t deleted_at_ns) const;
     async::Task<std::uint64_t> freeze_chunk_async(std::string id) const;
     async::Task<std::uint64_t> freeze_chunk_async(std::string id, std::uint64_t expected_length) const;

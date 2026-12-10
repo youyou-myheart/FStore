@@ -1,4 +1,5 @@
 #include "fha/fha_instance.hpp"
+#include <cstdio>
 #include "fha/fha_local_checkpoint.hpp"
 #include <map>
 #include <deque>
@@ -229,6 +230,11 @@ struct Instance::Impl {
             recovery_observer(recovery_progress);
         } catch (...) { /* Diagnostics never alter a consensus result. */ }
     }
+    void recovery_error(const char* error) noexcept {
+        auto& text = recovery_progress.last_error;
+        std::snprintf(text.data(), text.size(), "%s", error);
+        recovery_progress.updated_ms = 0; report(RecoveryPhase::Failed);
+    }
     void begin_recovery(RecoveryPhase phase) {
         const auto attempt = recovery_progress.attempts + 1;
         recovery_progress = {}; recovery_progress.attempts = attempt;
@@ -284,7 +290,8 @@ struct Instance::Impl {
             if (fsm->last_applied() != recovery.last_lsn) throw Corrupt("FHA replay did not reach committed LSN");
             fsm_ready = true; fsm_failed = false;
             if (reporting && !rebuild) report(RecoveryPhase::Complete);
-        } catch (...) { fsm_failed = true; demote(); if (reporting) report(RecoveryPhase::Failed); throw; }
+        } catch (const std::exception& e) { fsm_failed = true; demote(); if (reporting) recovery_error(e.what()); throw; }
+          catch (...) { fsm_failed = true; demote(); if (reporting) recovery_error("unknown FSM restore error"); throw; }
     }
 };
 
@@ -432,6 +439,7 @@ CampaignResult Instance::campaign() {
         Impl& state; bool complete = false;
         ~Outcome() { if (!complete) state.report(RecoveryPhase::Failed); }
     } outcome{state};
+    try {
     for (unsigned hop = 0; hop < 64; ++hop) {
         // Recheck voters that were unavailable at the previous transfer. This
         // is election/helper work, never a side effect of read-only observe().
@@ -489,6 +497,8 @@ CampaignResult Instance::campaign() {
         return {chosen, std::move(recovery)};
     }
     throw Conflict("membership redirect chain exceeds 64 roots");
+    } catch (const std::exception& e) { state.recovery_error(e.what()); throw; }
+      catch (...) { state.recovery_error("unknown election/recovery error"); throw; }
 }
 
 Progress Instance::heartbeat() {
@@ -670,14 +680,17 @@ std::vector<SetEntry> Instance::scan(std::string_view prefix, std::optional<std:
     return std::move(result.entries);
 }
 async::Task<Instance::ScanResult> Instance::scan_async(std::string prefix, std::optional<std::string> start_after,
-                                                   std::size_t limit, std::size_t max_bytes) const {
+                                                   std::size_t limit, std::size_t max_bytes,
+                                                   std::optional<std::string> start, std::optional<std::string> end, bool reverse) const {
     const auto& state = *impl_;
     state.check_owner(); state.require_fsm();
     if (!state.fsm_ready || state.fsm_failed) throw Unavailable("FHA state machine has not completed recovery");
     const auto* kv = dynamic_cast<const KvFsm*>(state.fsm.get());
     if (!kv) throw Conflict("FHA state machine is not a KV state machine");
     bool more = false;
-    auto result = kv->scan(prefix, start_after ? std::optional<std::string_view>(*start_after) : std::nullopt, limit, max_bytes, &more);
+    auto result = kv->scan(prefix, start_after ? std::optional<std::string_view>(*start_after) : std::nullopt, limit, max_bytes, &more,
+        start ? std::optional<std::string_view>(*start) : std::nullopt,
+        end ? std::optional<std::string_view>(*end) : std::nullopt, reverse);
     co_return ScanResult{std::move(result), more};
 }
 

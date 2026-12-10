@@ -417,6 +417,9 @@ void startup_routing_and_error_contract() {
     master->call(&control::FhaService_Stub::Append, opaque, wire::CONFLICT);
     master->call(&control::FhaService_Stub::Checkpoint, opaque, wire::CONFLICT);
     master->set("fmaster/blob/1", "reserved", 1, wire::INVALID_ARGUMENT);
+    master->set("fuser/pool/1/data/key", "reserved", 1, wire::INVALID_ARGUMENT);
+    master->set("fgroup/pool/1/group/revision", "reserved", 1, wire::INVALID_ARGUMENT);
+    master->set("fcoord/pool/1/lease", "reserved", 1, wire::INVALID_ARGUMENT);
     master->set("key", std::string(16384, 'x'), 1, wire::INVALID_ARGUMENT);
     const std::string too_large(fha::max_chunk_bytes + 1, 'x');
     master->set(too_large, "", 1, wire::INVALID_ARGUMENT);
