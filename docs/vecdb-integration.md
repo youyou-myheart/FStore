@@ -2,7 +2,9 @@
 
 FStore 端已经实现薄 C ABI、Go/CGO SDK、同 Shard 条件批写与路由组、范围/反向扫描、Blob 定长恢复与持久删除。协议仍为 bRPC `baidu_std`，没有增加 HTTP/gRPC 网关。使用 Linux C++20、bRPC 动态库与 CGO；构建方法见 [Go SDK](../bindings/go/README.md)。
 
-本仓库提供接入能力和真实集群验收，**尚未修改 vecdb 仓库的 repository.go，也不提供 TiKV TxnKV 的完整兼容层**。核对过的 vecdb 版本为 `c3bcc9b1d6aef44a91e7a9acc902783bc6e80f24`；其中任意多 key 快照事务、PD TSO/StartTS、跨 Collection 事务仍须按下面的范围重构，不能直接替换构造函数。
+本仓库提供存储接入能力；[vecdb 的适配提交 500ed9c](https://github.com/youyou-myheart/vecdb/commit/500ed9c1f2d5d6f6f5de180bbab41ead6362ada4) 已合入其 main。实现采用同一 namespace/Collection 的 route group 条件事务，KV/WAL 走 FStore KV，Checkpoint/`.vseg` 走不可变 Blob，Catalog 与对象清理使用可恢复流程。运行方式、真实 vecdb 集群验证和当前限制见 [vecdb 后端说明](https://github.com/youyou-myheart/vecdb/blob/main/docs/fstore.md) 与本仓库的 [联调 Skill](../.agents/skills/fstore-vecdb/SKILL.md)。
+
+这不是 TiKV TxnKV 的完整兼容层：没有跨 Shard 事务、PD TSO 或历史 MVCC；不能直接替换构造函数而保留所有旧语义。下面描述 FStore 侧接口及可选的上层协议；其中 Blob 分段 WAL 是一种接入方案，不代表当前 vecdb 已采用它。
 
 ## 1. 同分片条件批写
 

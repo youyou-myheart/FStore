@@ -27,6 +27,8 @@ docs/        设计和使用文档
 
 vecdb 接入：支持 C ABI/Go SDK、route_key 同分片条件批写、范围/反向扫描、Blob 分段恢复和持久删除。使用方法见 [Go SDK](bindings/go/README.md)，一致性与迁移边界见 [vecdb 接入说明](docs/vecdb-integration.md)。
 
+开发与本地运维流程已整理为 [仓库 Skills](docs/skills.md)，从 [AGENTS.md](AGENTS.md) 按任务选择：本地 onebox、开发设计、故障测试、异步内存、性能定位、vecdb 联调和提交合并。
+
 
 ## 编译与启动
 
