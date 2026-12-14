@@ -13,7 +13,7 @@ template<class F> void rejected(F&& operation) {
     check(unit::expect<chunkstore::master::RpcError>(operation).code() == EPROTO, "malformed response returned wrong error code");
 }
 wire::ChunkRoute route(std::uint64_t cursor = 10, std::uint64_t sequence = 7, unsigned space = 3) {
-    const ChunkId id{sequence, static_cast<std::uint8_t>(space), chunkstore::unhash_chunk_index(cursor)};
+    const auto id = ChunkId(sequence, static_cast<std::uint8_t>(space), chunkstore::unhash_index56(cursor));
     wire::ChunkRoute result;
     result.set_chunk_id(id.str());
     auto* spec = result.mutable_space();
@@ -47,7 +47,7 @@ void route_validation() {
         [](auto& r) { r.mutable_pg()->set_id(chunkstore::global_pg_count); },
         [](auto& r) { r.set_chunk_id(std::string(24, '0')); },
         [](auto& r) { r.set_chunk_id(std::string(30, 'A')); },
-        [](auto& r) { r.set_chunk_id(ChunkId{0, 3, chunkstore::unhash_chunk_index(10)}.str()); },
+        [](auto& r) { r.set_chunk_id(ChunkId(0, 3, chunkstore::unhash_index56(10)).str()); },
         [](auto& r) { r.mutable_pg()->mutable_replicas(0)->clear_server_id(); },
         [](auto& r) { r.mutable_pg()->mutable_replicas(0)->clear_endpoint(); },
         [](auto& r) { r.mutable_pg()->mutable_replicas(1)->set_server_id("s0"); },
@@ -61,18 +61,22 @@ void route_validation() {
 wire::AllocateBlobsResponse blobs() {
     wire::AllocateBlobsResponse response;
     for (unsigned seq = 1; seq <= 2; ++seq) {
-        auto* blob = response.add_blobs(); blob->set_seq_id(seq); blob->set_space_id(255); blob->set_start_cursor(9999999);
+        auto* blob = response.add_blobs(); blob->set_seq_id(seq); blob->set_space_id(254); blob->set_start_cursor(9999999);
     }
     return response;
 }
 void blob_boundaries() {
     auto good = blobs(); detail::validate_blobs(good, 2);
-    good.mutable_blobs(1)->set_seq_id(ChunkId::max_sequence); detail::validate_blobs(good, 2);
+    good.mutable_blobs(1)->set_seq_id(ChunkId::max_local_sequence); detail::validate_blobs(good, 2);
     rejected([&] { detail::validate_blobs(good, 1); });
+    auto high = good;
+    high.mutable_blobs(1)->set_seq_id(UINT64_MAX);
+    high.mutable_blobs(1)->set_shard_id(ChunkId::max_shard);
+    detail::validate_blobs(high, 2);
     using Mutation = std::function<void(wire::Blob&)>;
     for (const auto& mutate : std::vector<Mutation>{
-             [](auto& b) { b.set_seq_id(0); }, [](auto& b) { b.set_seq_id(ChunkId::max_sequence + 1); },
-             [](auto& b) { b.set_space_id(256); }, [](auto& b) { b.set_start_cursor(10000000); }}) {
+             [](auto& b) { b.set_shard_id(1); }, [](auto& b) { b.set_seq_id(0); }, [](auto& b) { b.set_seq_id(ChunkId::max_local_sequence + 1); },
+             [](auto& b) { b.set_space_id(255); }, [](auto& b) { b.set_start_cursor(10000000); }}) {
         auto broken = good; mutate(*broken.mutable_blobs(1)); rejected([&] { detail::validate_blobs(broken, 2); });
     }
     auto duplicate = good; duplicate.mutable_blobs(1)->set_seq_id(duplicate.blobs(0).seq_id());
@@ -107,14 +111,14 @@ void batch_progression() {
 }
 void cursor_exhaustion() {
     wire::AllocateChunksResponse response;
-    *response.add_chunks() = route(UINT64_MAX);
-    check(detail::validate_chunk_batch(response, "logs", 7, UINT64_MAX, 1).size() == 1, "last valid cursor rejected");
+    *response.add_chunks() = route(chunkstore::ChunkId::max_index);
+    check(detail::validate_chunk_batch(response, "logs", 7, chunkstore::ChunkId::max_index, 1).size() == 1, "last valid cursor rejected");
     response.set_next_cursor(0);
     rejected([&] { detail::validate_chunk_batch(response, "logs", 7, 0, 1); });
     response.clear_next_cursor(); *response.add_chunks() = route(0);
     rejected([&] { detail::validate_chunk_batch(response, "logs", 7, 0, 2); });
     auto sparse = batch(); sparse.clear_next_cursor();
-    detail::validate_chunk_batch(sparse, "logs", 7, 0, 2); // Exhaustion can also follow the last bound PG before UINT64_MAX.
+    detail::validate_chunk_batch(sparse, "logs", 7, 0, 2); // Exhaustion can also follow the last bound PG before chunkstore::ChunkId::max_index.
 }
 void mixed_chunk_spaces() {
     auto mixed = batch(); *mixed.mutable_chunks(1) = route(10000010, 7, 4);
@@ -142,9 +146,9 @@ void created_blob_validation() {
     using Mutation = std::function<void(wire::CreateBlobResponse&)>;
     for (const auto& mutate : std::vector<Mutation>{
              [](auto& r) { r.clear_blob(); }, [](auto& r) { r.mutable_blob()->set_seq_id(0); },
-             [](auto& r) { r.mutable_blob()->set_seq_id(ChunkId::max_sequence + 1); },
+             [](auto& r) { r.mutable_blob()->set_seq_id(ChunkId::max_local_sequence + 1); },
              [](auto& r) { r.mutable_blob()->set_seq_id(8); },
-             [](auto& r) { r.mutable_blob()->set_space_id(256); },
+             [](auto& r) { r.mutable_blob()->set_space_id(255); },
              [](auto& r) { r.mutable_blob()->set_space_id(4); },
              [](auto& r) { r.mutable_blob()->set_start_cursor(9); },
              [](auto& r) { r.mutable_blob()->set_start_cursor(10000000); },
@@ -160,7 +164,7 @@ wire::Blob persisted_blob() {
     wire::Blob result;
     result.set_seq_id(7); result.set_space_id(3); result.set_space_name("logs");
     result.set_start_cursor(10); result.set_chunk_count(3); result.set_next_cursor(20000011);
-    result.set_revision(2); result.set_shard_id(4); result.set_created_unix_ms(1234);
+    result.set_revision(2); result.set_shard_id(0); result.set_created_unix_ms(1234);
     *result.mutable_spec() = route().space().spec();
     return result;
 }
@@ -177,7 +181,7 @@ void persisted_blob_response_validation() {
     using Mutation = std::function<void(wire::GetBlobResponse&)>;
     for (const auto& mutate : std::vector<Mutation>{
              [](auto& r) { r.clear_blob(); }, [](auto& r) { r.set_applied_lsn(0); },
-             [](auto& r) { r.mutable_blob()->set_space_id(256); },
+             [](auto& r) { r.mutable_blob()->set_space_id(255); },
              [](auto& r) { r.mutable_blob()->set_seq_id(0); },
              [](auto& r) { r.mutable_blob()->set_start_cursor(chunkstore::global_pg_count); },
              [](auto& r) { r.mutable_blob()->set_revision(0); },
@@ -212,7 +216,7 @@ void persisted_chunk_pagination_validation() {
     next.add_chunk_ids(route(20000010).chunk_id());
     detail::validate_blob_chunks_response(next, "logs", 7, 10000010, 2, false);
     auto empty = next; empty.clear_chunk_ids();
-    detail::validate_blob_chunks_response(empty, "logs", 7, UINT64_MAX, 2, false);
+    detail::validate_blob_chunks_response(empty, "logs", 7, chunkstore::ChunkId::max_index, 2, false);
     rejected([&] { detail::validate_blob_chunks_response(empty, "logs", 7, std::nullopt, 2, false); });
     rejected([&] { detail::validate_blob_chunks_response(good, "logs", 7, std::nullopt, 0, false); });
     rejected([&] { detail::validate_blob_chunks_response(good, "logs", 7, std::nullopt, 1025, false); });
@@ -232,7 +236,7 @@ void persisted_chunk_pagination_validation() {
              [](auto& r) { r.add_chunk_ids(route(20000010).chunk_id()); },
              [](auto& r) { r.clear_next_after_cursor(); },
              [](auto& r) { r.set_next_after_cursor(10); },
-             [](auto& r) { r.set_next_after_cursor(UINT64_MAX); }}) {
+             [](auto& r) { r.set_next_after_cursor(chunkstore::ChunkId::max_index); }}) {
         auto broken = good; mutate(broken);
         rejected([&] { detail::validate_blob_chunks_response(broken, "logs", 7, std::nullopt, 2, false); });
     }
@@ -250,9 +254,9 @@ void persisted_chunk_empty_and_exhausted_pages() {
     rejected([&] { detail::validate_blob_chunks_response(empty, "logs", 7, std::nullopt, 1024, false); });
     auto exhausted = persisted_page(); exhausted.clear_chunk_ids(); exhausted.clear_next_after_cursor();
     exhausted.mutable_blob()->set_chunk_count(2); exhausted.mutable_blob()->clear_next_cursor();
-    exhausted.add_chunk_ids(route(UINT64_MAX).chunk_id());
+    exhausted.add_chunk_ids(route(chunkstore::ChunkId::max_index).chunk_id());
     detail::validate_blob_chunks_response(exhausted, "logs", 7, 10, 2, false);
-    exhausted.set_next_after_cursor(UINT64_MAX);
+    exhausted.set_next_after_cursor(chunkstore::ChunkId::max_index);
     rejected([&] { detail::validate_blob_chunks_response(exhausted, "logs", 7, 10, 2, false); });
 }
 

@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "support/lease_clock.hpp"
 #include "support/paused_replica.hpp"
 #include "kv/replicated_kv.hpp"
@@ -36,7 +37,7 @@ public:
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) override {
         available(); file.write(id, offset, data, seal); ++writes;
         if (after_write) after_write();
-        if (lose_reply && !seal && id.find("-l") != id.npos) throw fha::Unavailable("lost durable reply");
+        if (lose_reply && !seal && test::journal_data(id)) throw fha::Unavailable("lost durable reply");
     }
 private:
     fha::FileReplica& file;
@@ -58,7 +59,7 @@ struct Fixture {
         db = std::make_unique<kv::DB>(*shard);
     }
     std::unique_ptr<fha::Instance> peer(const std::string& name) {
-        return std::make_unique<fha::Instance>(replicas, "kv-root", name, fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), &clock);
+        return std::make_unique<fha::Instance>(replicas, chunkstore::metaspace::root(1), name, fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), &clock);
     }
     unsigned reads() const { unsigned count = 0; for (const auto& voter : voters) count += voter->reads; return count; }
     unsigned writes() const { unsigned count = 0; for (const auto& voter : voters) count += voter->writes; return count; }

@@ -10,23 +10,17 @@ from fmaster import BUILD, Process, endpoint
 
 
 def pg(name):
-    mask = (1 << 64) - 1
-    h = 14695981039346656037
-    for b in name.encode():
-        h = ((h ^ b) * 1099511628211) & mask
+    mask = (1 << 56) - 1
+    h = int(name[18:], 16)
     h = ((h ^ (h >> 30)) * 0xbf58476d1ce4e5b9) & mask
     h = ((h ^ (h >> 27)) * 0x94d049bb133111eb) & mask
     return 9999800 + ((h ^ (h >> 31)) % 200)
 
 
-def root_at(prefix, target):
-    return next(name for i in range(100000) if pg(name := f"{prefix}-{i}") == target)
-
-
 def verify(root):
     addresses = [endpoint() for _ in range(10)]
     storage, masters, metas = [], [], []
-    seed_root, shard_root = root_at("topology", 9999800), root_at("metadata", 9999801)
+    seed_root, shard_root = "0000000000000000ff00000000000000", "0000100000000000ff00000000000001"
     topology = root / "topology.pbtxt"
     text = ['cluster_id: "metadata-move"']
     for i in range(6):

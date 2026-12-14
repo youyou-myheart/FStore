@@ -8,21 +8,28 @@
 | 副本 | 固定 5 个不同 FServer；日志写入仍按 3/5 持久化确认 |
 | PG | 全局 `[9,999,800, 10,000,000)`，共 200 个专用 PG |
 | 放置 | 每个 PG 使用同一组五个配置投票节点 |
-| FHA ID 路由 | 固定 FNV-1a 字节哈希，再经 `hash_chunk_index`，对 200 取余加区间起点 |
-| 文件 | FServer 第一数据目录下 `.meta_space/pg-<PG_ID>/<opaque-id>.meta` |
+| FHA ID 路由 | `9,999,800 + hash_index56(index) % 200` |
+| 文件 | FServer 第一数据目录下 `.meta_space/pg-<PG_ID>/<chunk-id>.meta` |
 | 容量 | FHA Chunk 上限 8 MiB，具体容量仍受 FHA 配置约束 |
 
-FHA 保持原有字符串 Chunk ID，普通用户 Chunk 保持 120-bit ID 和 `hash(index) % 10,000,000` 路由。用户 Space 从 ID 0 开始，最多 255 个。系统 PG 不参与用户 Space 的 PG 绑定；用户不能通过普通 Space 命令变更系统副本数或 PG 范围。
+新部署的拓扑组、Pool 组以及向 FMaster 注册的应用组都使用 [统一 128 位 ID](spaces.md#chunk-id)。每组占用一个全局 Shard ID。同一组所有文件使用 Space 255。五个投票位置共享同一逻辑 Chunk ID。
+
+- PaxosRoot 使用 seq 0。初始 index 等于 Shard ID，自动换员时按配置代次和目标 PG 选新 index，跳过初始 Root 所在的编号周期。手工换员也需要使用 `metaspace::transfer_root` 生成目标 ID。
+- Manifest 的 seq 从上一份已选定的 Manifest 加一，首次取 1。切换 PaxosRoot 后仍沿用前一份 Manifest 的序号。选主候选者使用 index 的最高位 1 和 55 位随机数。Manifest 头部先写 16 字节独立随机值，再写父 Manifest ID。若两个候选恰好使用同一 ID，条件追加可以区分它们的头部。
+- 当选后，Log 和 Checkpoint 各分段共用这代 seq，依次分配 index 的低 55 位，起点取自这代 Manifest，最高位固定为 0。失败和跳过的编号不重用。下一任从新的 seq 开始。Blob 和 FHA 分别使用各自的计数器，Space 字段隔离两类文件。
+- 拓扑组的初始 Root 为 `0000000000000000ff00000000000000`。Shard 1 的初始 Root 为 `0000100000000000ff00000000000001`。
+
+用户 Space 从 ID 0 开始，最多 255 个。系统 PG 不参与用户 Space 的 PG 绑定；用户不能通过普通 Space 命令变更系统副本数或 PG 范围。
 
 ## 初始化和恢复
 
 先启动五个 FServer，在拓扑中登记相同的 endpoint。FMaster 自身 FHA 的 `meta_endpoints` 与 FMeta MetadataLayout 的 `voter_endpoints` 必须为同一组五个节点。手工首次部署先初始化 FMaster root；后续由配置 leader 在首个拓扑 KV/FHA 记录中建立 metaspace，再通过 FConfigSync 推送。这一步不依赖尚未生成的 Space 路由，避免启动循环依赖。
 
-已存在的拓扑 FHA 如果缺少 metaspace，由 leader 提交一次配置升级；follower 等待已提交配置，不独立写入。若已有用户占用 Space ID 255、名称 metaspace 或保留的 PG 区间，升级报冲突，需要先迁移原有资源。不会静默重映射用户数据。
+FMaster 保留 Space 255、名称 metaspace 和最后 200 个 PG。用户配置冲突时拒绝初始化。
 
-FServer 在独占目录锁下恢复原文件，然后将旧 `.meta_space/<id>.meta` 原子移动到计算出的 PG 目录，保持文件内容不变并同步目录。中途崩溃留下的新旧布局混合状态可继续迁移。重复文件、错误 PG、符号链接或完整记录 CRC 错误会拒绝加载；只有物理上不完整的尾记录允许截断。迁移后旧版 FServer 不支持该目录布局，升级时应先升级存储节点。
+FServer 在独占目录锁下只恢复 PG 目录中的元数据。目录层级不匹配、无效 ID、放错 PG、符号链接或完整记录 CRC 错误都会使加载失败。只有物理上不完整的尾记录允许截断。独立文件存储仍可单独选择平铺目录。
 
-内部 `MetaChunkService` 请求使用 `space="metaspace"` 和显式 `pg_id`，FServer 校验 PG 与 Chunk ID 一致。旧 `space="meta"` 请求作为兼容别名映射到同一 PG。普通 Chunk RPC 拒绝系统 Space ID；FHA 仍强制同步持久化，不受 `--append-sync=none` 影响。
+内部 `MetaChunkService` 请求使用 `space="metaspace"` 和显式 `pg_id`，FServer 校验 PG 与 Chunk ID 一致。普通 Chunk RPC 拒绝系统 Space ID；FHA 仍强制同步持久化，不受 `--append-sync=none` 影响。
 
 ## 部署与查看
 

@@ -114,7 +114,7 @@ struct ChunkScrubber::Impl {
             const bool open = std::any_of(copies.begin(), copies.end(), [](auto copy) { return copy && !is_closed(detail::wire_state(*copy)); });
             if (open) {
                 std::string fingerprint = std::to_string(group.pg.epoch());
-                for (auto copy : copies) fingerprint += copy ? "/" + std::to_string(copy->length()) + ":" + std::to_string(copy->capacity()) + ":" + std::to_string(copy->frozen()) : "/missing";
+                for (auto copy : copies) fingerprint += copy ? "/" + std::to_string(copy->length()) + ":" + std::to_string(copy->capacity()) + ":" + std::to_string(is_closed(detail::wire_state(*copy))) : "/missing";
                 const auto now = std::chrono::steady_clock::now();
                 auto found = open_observations.find(key);
                 if (found == open_observations.end() || found->second.value != fingerprint) {

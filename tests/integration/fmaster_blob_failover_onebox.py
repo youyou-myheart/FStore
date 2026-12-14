@@ -48,7 +48,7 @@ def verify(root):
             "rpc_timeout_ms: 100", "heartbeat_interval_ms: 100", "election_timeout_ms: 1000",
             "automatic_election: true", "kv_fsm: true",
             *(f"meta_endpoints: {json.dumps(value)}" for value in addresses[:5]),
-            'shards { id: 1 root_chunk_id: "blob-failover-root" buckets { begin: 0 end: 16 } }',
+            'shards { id: 1 root_chunk_id: "0000100000000000ff00000000000001" buckets { begin: 0 end: 16 } }',
         ]))
         masters.append(Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={directory}",
                                 f"--listen={addresses[5+i]}", f"--config={topology}",
@@ -168,9 +168,9 @@ def verify(root):
             batch = page["chunk_ids"]
             assert len(batch) <= 3
             for chunk_id in batch:
-                assert len(chunk_id) == 30 and int(chunk_id[:12], 16) == int(sequence), page
-                assert int(chunk_id[12:14], 16) == record["blob"]["space_id"], page
-                cursor = index_hash(int(chunk_id[14:], 16))
+                assert len(chunk_id) == 32 and int(chunk_id[:16], 16) == int(sequence), page
+                assert int(chunk_id[16:18], 16) == record["blob"]["space_id"], page
+                cursor = index_hash(int(chunk_id[18:], 16))
                 assert after is None or cursor > after, page
                 after = cursor
             collected.extend(batch)

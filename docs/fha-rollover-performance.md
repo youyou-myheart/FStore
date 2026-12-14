@@ -106,7 +106,7 @@ Pool 用例原先在 SDK 初始化之前采样旧选主状态，且未等待启�
 
 实现见 [流水写协议](fha-pipeline.md)。正常切块 Head + Seal 成功后不回读旧块正文；失败切块先封存 quorum，持久化旧块已确认边界，再发布新 LogRef，按原编码/LSN 重写失败批次及后续在途批次。封存、Manifest 或再次重写失败仍停止该世代，不降低 quorum。
 
-新 Manifest 使用 HeaderV6；新程序读取兼容旧版本，旧程序不能读取 V6。应先升级支持日志排序的 FServer，再升级同一 shard 的全部 FHA 进程；不能降级给旧二进制读取新世代。
+当前 Manifest 使用操作码 27，按提交水位和切块边界恢复。
 
 ```sh
 cmake --build build -j4 --target chunk_server fha_rpc_bench fha_pipeline_bench fha_stress_bench

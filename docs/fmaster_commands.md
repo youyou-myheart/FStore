@@ -119,7 +119,7 @@ Space 使用独立的目录版本号，与节点配置版本分开。下列命�
 | `pgs NAME [START=0 [LIMIT=100]]` | 按全局编号分页查看该 Space 绑定的 PG，最多 1,000 条，可加 `--include-inactive` |
 | `pg NAME PG_ID` | 查看一个 PG，未绑定时也可查询 |
 | `blob-create SPACE [CHUNK_COUNT=1] [--shard=N] [--request-id=TOKEN]` | 一次申请 Blob 和首批 Chunk ID/路由，数量为 1..1024；FHA 中原子记录 Blob 与准确 ID，不创建 FServer 文件 |
-| `blob-allocate NAME [COUNT=1] [--shard=N] [--request-id=TOKEN]` | 只申请 48 位 Blob 序号及起点，最多 1024 个；FHA 中保存 Chunk 数为 0 的 Blob |
+| `blob-allocate NAME [COUNT=1] [--shard=N] [--request-id=TOKEN]` | 只申请 64 位 Blob 序号及起点，最多 1024 个；FHA 中保存 Chunk 数为 0 的 Blob |
 | `blob-get SPACE SEQ_ID [--stale]` | FHA：查询 Blob 身份、Space 规格、分片、创建时间、Chunk 数、游标及 Blob revision |
 | `blob-chunks SPACE SEQ_ID [--after=N] [--limit=N] [--stale]` | FHA：按 hash(index) 顺序列出准确 Chunk ID，默认 100 个、最多 1024 个 |
 | `allocate NAME SEQ_ID [CURSOR=auto [COUNT=1]] [--request-id=TOKEN]` | 最多分配 1024 个 Chunk；FHA 的 `auto` 继续已保存的 next_cursor，旧模式 `auto` 选择首批起点 |

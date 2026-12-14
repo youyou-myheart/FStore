@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "fha/fha_routing.hpp"
 #include "fha/fha_instance.hpp"
 #include "support/unit.hpp"
@@ -24,26 +25,26 @@ struct Peer {
     void stop() { server.Stop(0); server.Join(); }
     ~Peer() { stop(); }
 };
-std::string in_pg(std::string base, unsigned pg) { for (unsigned i = 0; i < 100000; ++i) { auto id = base + std::to_string(i); if (metaspace::pg(id) == pg) return id; } throw std::runtime_error("id search"); }
+std::string in_pg(std::string base, unsigned pg) { for (unsigned i = 0; i < 100000; ++i) { auto id = test::part(base, i); if (metaspace::pg(id) == pg) return id; } throw std::runtime_error("id search"); }
 void fence_restart() {
-    Directory d; const auto pg = metaspace::pg("journal");
+    Directory d; const auto pg = metaspace::pg(test::part("journal"));
     const auto other = in_pg("other", pg);
     {
-        FileReplica f(d.path, true); f.create_journal("journal", 8192); f.write("journal", 0, "FJM1-test");
+        FileReplica f(d.path, true); f.create_journal(test::part("journal"), 8192); f.write(test::part("journal"), 0, "FJM1-test");
         f.fence_pg(pg, 0, 7, 4);
-        f.access("journal", 0, true, [&] { f.write("journal", 9, "tail"); });
+        f.access(test::part("journal"), 0, true, [&] { f.write(test::part("journal"), 9, "tail"); });
         unit::expect<Conflict>([&] { f.access(other, 0, true, [&] { f.create_journal(other, 8192); }, true); });
         f.fence_pg(pg, 0, 7, 1);
         unit::expect<Conflict>([&] { f.fence_pg(pg, 0, 7, 4); });
     }
     {
         FileReplica f(d.path, true); unit::check(f.pg_state(pg).mode == 1, "fence lost after restart");
-        unit::expect<Conflict>([&] { f.access("journal", 0, true, [] {}); });
-        unit::expect<Conflict>([&] { f.recovery_access("journal", 6, [] {}); });
-        f.recovery_access("journal", 7, [&] { f.seal_journal("journal"); });
+        unit::expect<Conflict>([&] { f.access(test::part("journal"), 0, true, [] {}); });
+        unit::expect<Conflict>([&] { f.recovery_access(test::part("journal"), 6, [] {}); });
+        f.recovery_access(test::part("journal"), 7, [&] { f.seal_journal(test::part("journal")); });
         f.fence_pg(pg, 0, 7, 0); unit::check(f.pg_state(pg).epoch == 7, "activation did not bump epoch");
-        unit::expect<Conflict>([&] { f.access("journal", 0, false, [] {}); });
-        f.access("journal", 7, false, [&] { unit::check(f.head("journal").sealed, "sealed data lost"); });
+        unit::expect<Conflict>([&] { f.access(test::part("journal"), 0, false, [] {}); });
+        f.access(test::part("journal"), 7, false, [&] { unit::check(f.head(test::part("journal")).sealed, "sealed data lost"); });
         unit::expect<Conflict>([&] { f.fence_pg(pg, 7, 7, 1); });
     }
 }
@@ -53,7 +54,7 @@ void epoch_and_discovery_quorum() {
     std::array<std::string, 5> seeds; for (unsigned i = 0; i < 5; ++i) seeds[i] = nodes[i]->endpoint;
     const std::vector<std::string> endpoints(seeds.begin(), seeds.end());
     RoutedStorage storage(seeds, 100); std::vector<std::shared_ptr<Replica>> writers;
-    const std::string id = "pinned-journal"; const auto pg = metaspace::pg(id);
+    const std::string id = test::manifest("pinned-journal"); const auto pg = metaspace::pg(id);
     for (unsigned i = 0; i < 5; ++i) { writers.push_back(storage.journal(i)); writers.back()->create_journal(id, 8192); writers.back()->write(id, 0, "FJM1-data"); }
     for (auto& node : nodes) node->service.store().fence_pg(pg, 0, 19, 1, endpoints);
     std::vector<Peer*> ordered; for (const auto& node : nodes) ordered.push_back(node.get());
@@ -83,7 +84,7 @@ void background_snapshot_routes_remain_fixed() {
     std::array<std::string, 5> seeds;
     for (unsigned i = 0; i < 5; ++i) { nodes.push_back(std::make_unique<Peer>(d.path / std::to_string(i))); seeds[i] = nodes.back()->endpoint; }
     RoutedStorage storage(seeds, 1000);
-    const std::string id = "checkpoint-route"; const auto pg = metaspace::pg(id);
+    const std::string id = test::manifest("checkpoint-route"); const auto pg = metaspace::pg(id);
     const auto stale_factory = storage.journal(0)->background_factory();
     const std::vector<std::string> endpoints(seeds.begin(), seeds.end());
     for (auto& node : nodes) { node->service.store().fence_pg(pg, 0, 19, 1, endpoints); node->service.store().fence_pg(pg, 0, 19, 0); }
@@ -158,7 +159,7 @@ struct DelayedRoutePeer {
 void async_route_epoch_is_pinned() {
     DelayedRoutePeer peer;
     { std::lock_guard lock(peer.service.mutex); peer.service.hold_head = true; }
-    const std::string id = "archived-async-root";
+    const std::string id = chunkstore::metaspace::root(1);
     std::array<std::string, 5> seeds{"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4", "127.0.0.1:5"};
     auto members = seeds; members[4] = peer.endpoint;
     RoutedStorage storage(seeds, 1000);
@@ -173,7 +174,7 @@ void async_route_epoch_is_pinned() {
 void explicit_probe_bypasses_cooldown_and_pins_epoch() {
     DelayedRoutePeer peer;
     { std::lock_guard lock(peer.service.mutex); peer.service.hold_head = true; }
-    const std::string id = "probe-journal";
+    const std::string id = test::manifest("probe-journal");
     std::array<std::string, 5> members{peer.endpoint, "127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4"};
     RoutedStorage storage(members, 300);
     StorageRoute route{metaspace::pg(id), 19, false, members, {}}; storage.update({route});
@@ -193,7 +194,7 @@ void explicit_probe_bypasses_cooldown_and_pins_epoch() {
 void archived_root_probe_bypasses_validation_cooldown() {
     DelayedRoutePeer peer;
     { std::lock_guard lock(peer.service.mutex); peer.service.hold_head = true; }
-    const std::string id = "archived-probe-root";
+    const std::string id = chunkstore::metaspace::root(1);
     std::array<std::string, 5> seeds{"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4", "127.0.0.1:5"};
     auto members = seeds; members[4] = peer.endpoint;
     RoutedStorage storage(seeds, 300);
@@ -225,7 +226,7 @@ void async_discovery_cannot_replace_newer_config() {
     for (const std::uint64_t new_epoch : {19u, 20u}) {
         // Pause after the initial candidate was read, before its quorum is counted.
         { std::lock_guard lock(peers[0]->service.mutex); peers[0]->service.hold_inventory = peers[0]->service.inventories + 2; }
-        const std::string id = "async-discovery";
+        const std::string id = test::manifest("async-discovery");
         RoutedStorage storage(members, 1000);
         auto position = storage.journal(0); auto call = position->read_async(id);
         peers[0]->wait(); storage.update({{metaspace::pg(id), new_epoch, false, members, {}}}); peers[0]->service.release();
@@ -242,12 +243,12 @@ void moved_root_restart() {
     auto assemble = [&](RoutedStorage& routed, const std::string& name) {
         std::vector<std::shared_ptr<Replica>> voters, journals;
         for (unsigned i = 0; i < 5; ++i) { voters.push_back(routed.voter(seeds[i])); journals.push_back(routed.journal(i)); }
-        auto instance = std::make_unique<Instance>(voters, "seed-root", name, 65536, std::make_unique<KvFsm>());
+        auto instance = std::make_unique<Instance>(voters, chunkstore::metaspace::root(1), name, 65536, std::make_unique<KvFsm>());
         instance->configure_membership(seeds, [&](const std::string& e) { return routed.voter(e); });
         instance->configure_journals(journals); return instance;
     };
     auto leader = assemble(storage, "leader"); leader->bootstrap(); leader->campaign(); leader->propose(encode_set("key", "durable"));
-    const auto pg = metaspace::pg("seed-root"); auto next_pg = pg == metaspace::pg_begin ? pg + 1 : pg - 1;
+    const auto pg = metaspace::pg(chunkstore::metaspace::root(1)); auto next_pg = pg == metaspace::pg_begin ? pg + 1 : pg - 1;
     while (next_pg == pg || next_pg == metaspace::pg(leader->status().manifest_id) || next_pg == metaspace::pg(leader->observe()->log_id))
         next_pg = metaspace::pg_begin + (next_pg - metaspace::pg_begin + 1) % metaspace::pg_count;
     std::array<std::string, 5> fresh = seeds; fresh[4] = nodes[5]->endpoint;
@@ -257,15 +258,15 @@ void moved_root_restart() {
         auto& f = nodes[i]->service.store(); f.fence_pg(next_pg, 0, 9, i == 5 ? 2 : 1, destinations, moved_member); f.fence_pg(next_pg, 0, 9, 0);
     }
     StorageRoute next{next_pg, 9, false, fresh, moved_member}; storage.update({next});
-    MembershipChange change{"replace-E", 1, "seed-root", in_pg("new-root", next_pg), leader->status().manifest_id, seeds, fresh, 16};
+    MembershipChange change{"replace-E", 1, chunkstore::metaspace::root(1), metaspace::transfer_root(metaspace::root(1), 1, next_pg), leader->status().manifest_id, seeds, fresh, 16};
     leader->change_member(change); leader->propose(encode_set("after", "retained")); leader->heartbeat();
-    std::vector<View> history; for (unsigned i = 0; i < 4; ++i) history.push_back(nodes[i]->service.store().read("seed-root"));
-    const auto archived = terminal_root_archive("seed-root", history); validate_terminal_root("seed-root", archived);
+    std::vector<View> history; for (unsigned i = 0; i < 4; ++i) history.push_back(nodes[i]->service.store().read(chunkstore::metaspace::root(1)));
+    const auto archived = terminal_root_archive(chunkstore::metaspace::root(1), history); validate_terminal_root(chunkstore::metaspace::root(1), archived);
     unit::expect<Conflict>([&] { terminal_root_archive(change.new_root, {nodes[0]->service.store().read(change.new_root)}); });
     unit::expect<Corrupt>([&] { validate_terminal_root("wrong-root", archived); });
     for (unsigned i : {0u, 1u, 2u, 3u, 5u}) {
         auto& f = nodes[i]->service.store(); f.fence_pg(pg, 0, 11, i == 5 ? 2 : 1, destinations, moved_member);
-        f.recovery_access("seed-root", 11, [&] { f.install_terminal("seed-root", archived.capacity, archived.data); });
+        f.recovery_access(chunkstore::metaspace::root(1), 11, [&] { f.install_terminal(chunkstore::metaspace::root(1), archived.capacity, archived.data); });
         f.fence_pg(pg, 0, 11, 0);
     }
     StorageRoute moved{pg, 11, false, fresh, {{seeds[4], fresh[4]}}}; storage.update({moved});
@@ -307,7 +308,7 @@ void moved_root_restart() {
     unit::check(refreshes >= 2, "stale bootstrap did not discover both moved Root PGs");
     unit::check(follower->get("key") == "durable" && follower->get("after") == "retained", "restart through moved root lost data");
     unit::check(follower->status().root_id == change.new_root, "did not follow archived Root redirect");
-    unit::expect<Conflict>([&] { restarted.voter(seeds[4])->write("seed-root", archived.data.size(), "bad"); });
+    unit::expect<Conflict>([&] { restarted.voter(seeds[4])->write(chunkstore::metaspace::root(1), archived.data.size(), "bad"); });
 }
 }
 int main() { return unit::run({{"background snapshot routes stay fixed", background_snapshot_routes_remain_fixed}, {"persistent metadata PG fencing", fence_restart}, {"epoch pin and route-discovery quorum", epoch_and_discovery_quorum}, {"async route pins epoch across validation", async_route_epoch_is_pinned}, {"explicit recovery probe and epoch", explicit_probe_bypasses_cooldown_and_pins_epoch}, {"archived root recovery probe and epoch", archived_root_probe_bypasses_validation_cooldown}, {"late async discovery preserves newer config", async_discovery_cannot_replace_newer_config}, {"moved old Root discovers new Root after restart", moved_root_restart}}); }

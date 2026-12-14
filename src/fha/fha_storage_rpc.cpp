@@ -26,7 +26,7 @@ namespace wire = ::fstore::fha::v1;
 
 void valid_id(const std::string& id) {
     if (!metaspace::valid_chunk_id(id)) {
-        throw std::invalid_argument("metadata chunk ID must contain 1..128 letters, digits, dots, underscores or hyphens");
+        throw std::invalid_argument("expected a 128-bit metaspace ID");
     }
 }
 
@@ -45,12 +45,10 @@ void valid_write(std::uint64_t offset, std::uint64_t length, std::string_view da
 
 template<class Request>
 void valid_request(const Request& request) {
-    // Old clients used "meta" without a PG; map them to the same system PG.
-    if (request.space() != metaspace::name && request.space() != "meta")
+    if (request.space() != metaspace::name)
         throw std::invalid_argument("FHA storage requires metaspace");
     valid_id(request.chunk_id());
-    if ((request.space() == metaspace::name && !request.has_pg_id()) ||
-        (request.has_pg_id() && request.pg_id() != metaspace::pg(request.chunk_id())))
+    if (!request.has_pg_id() || request.pg_id() != metaspace::pg(request.chunk_id()))
         throw std::invalid_argument("FHA Chunk does not belong to the requested metaspace PG");
 }
 
@@ -663,7 +661,7 @@ async::Task<View> RpcReplica::read_async(std::string id) {
     impl_->before(); co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.Read(&controller, &request, &response, done); }); impl_->after(controller);
     check_response(controller, response);
     if (!response.capacity() || response.capacity() > max_chunk_bytes || response.data().size() > response.capacity() ||
-        (response.has_logical_length() && response.logical_length() != response.data().size())) {
+        !response.has_logical_length() || response.logical_length() != response.data().size()) {
         throw Corrupt("invalid metadata snapshot response");
     }
     co_return {response.capacity(), response.sealed(), std::move(*response.mutable_data())};
@@ -681,7 +679,7 @@ async::Task<View> RpcReplica::probe_read_async(std::string id) {
     if (!controller.Failed()) impl_->retry_after_ns.store(0, std::memory_order_relaxed);
     check_response(controller, response);
     if (!response.capacity() || response.capacity() > max_chunk_bytes || response.data().size() > response.capacity() ||
-        (response.has_logical_length() && response.logical_length() != response.data().size()))
+        !response.has_logical_length() || response.logical_length() != response.data().size())
         throw Corrupt("invalid metadata snapshot probe response");
     co_return View{response.capacity(), response.sealed(), std::move(*response.mutable_data())};
 }
@@ -694,14 +692,7 @@ async::Task<RangeView> RpcReplica::read_range_async(std::string id, std::uint64_
     request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_offset(offset); request.set_length(length);
     wire::ReadResponse response; brpc::Controller controller;
     impl_->before(); co_await async::rpc(controller, [&](google::protobuf::Closure* done) { impl_->stub.Read(&controller, &request, &response, done); }); impl_->after(controller); check_response(controller, response);
-    if (!response.has_offset()) {
-        // Older servers return the complete snapshot. Validate before slicing.
-        if (!response.capacity() || response.capacity() > max_chunk_bytes || response.data().size() > response.capacity() ||
-            (response.has_logical_length() && response.logical_length() != response.data().size()))
-            throw Corrupt("invalid legacy range response");
-        co_return {response.capacity(), response.data().size(), offset, response.sealed(), offset < response.data().size() ? response.data().substr(offset, length) : std::string{}};
-    }
-    if (response.offset() != offset || !response.has_logical_length() || !response.capacity() || response.capacity() > max_chunk_bytes ||
+    if (!response.has_offset() || response.offset() != offset || !response.has_logical_length() || !response.capacity() || response.capacity() > max_chunk_bytes ||
         response.logical_length() > response.capacity() ||
         response.data().size() != (offset < response.logical_length() ? std::min(length, response.logical_length() - offset) : 0)) throw Corrupt("invalid metadata range response");
     co_return {response.capacity(), response.logical_length(), offset, response.sealed(), std::move(*response.mutable_data())};

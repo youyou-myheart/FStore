@@ -1,4 +1,5 @@
 #include "fha/fha_instance.hpp"
+#include "common/metaspace.hpp"
 #include <cstdio>
 #include "fha/fha_local_checkpoint.hpp"
 #include "fha/fha_checkpoint_worker.hpp"
@@ -17,7 +18,7 @@
 
 namespace chunkstore::fha {
 namespace {
-std::string candidate_id() {
+std::string candidate_id(const std::string& root, const std::optional<RootEntry>& previous) {
     std::array<unsigned char, 16> random{};
     std::size_t offset = 0;
     while (offset < random.size()) {
@@ -26,10 +27,23 @@ std::string candidate_id() {
         if (count <= 0) throw std::system_error(errno ? errno : EIO, std::generic_category(), "manifest identity");
         offset += static_cast<std::size_t>(count);
     }
-    constexpr char hex[] = "0123456789abcdef";
-    std::string result = "manifest-";
-    for (const auto byte : random) { result += hex[byte >> 4]; result += hex[byte & 15]; }
-    return result;
+    if (!metaspace::encoded(root)) throw Corrupt("invalid PaxosRoot ID");
+    const auto base = ChunkId::parse(root);
+    if (base.local_sequence()) throw Corrupt("invalid managed PaxosRoot sequence");
+    std::uint64_t seq = 0;
+    if (previous) {
+        if (!metaspace::encoded(previous->manifest_id)) throw Corrupt("missing managed Manifest identity");
+        const auto parent = ChunkId::parse(previous->manifest_id);
+        if (parent.shard_id() != base.shard_id() || !parent.local_sequence() || !(parent.index & metaspace::manifest_bit))
+            throw Corrupt("Manifest outside its FHA Shard");
+        seq = parent.local_sequence();
+    }
+    if (seq == ChunkId::max_local_sequence) throw Conflict("FHA generation exhausted");
+    std::uint64_t nonce = 0;
+    for (unsigned i = 0; i < 7; ++i) nonce = (nonce << 8) | random[i];
+    return ChunkId{ChunkId::sequence(base.shard_id(), seq + 1), metaspace::space_id,
+                   nonce | metaspace::manifest_bit}.str();
+
 }
 }
 
@@ -272,7 +286,10 @@ struct Instance::Impl {
     Impl(std::vector<std::shared_ptr<Replica>> peers, std::string id, std::string node, std::uint64_t limit,
          std::unique_ptr<Fsm> machine, LeaseClock* timer)
         : replicas(std::move(peers)), root(std::make_unique<PaxosRoot>(replicas, id, node, limit)),
-          root_id(std::move(id)), node_id(std::move(node)), capacity(limit), clock(timer ? *timer : LeaseClock::system()), fsm(std::move(machine)) {}
+          root_id(std::move(id)), node_id(std::move(node)), capacity(limit), clock(timer ? *timer : LeaseClock::system()), fsm(std::move(machine)) {
+        if (!metaspace::encoded(root_id) || ChunkId::parse(root_id).local_sequence())
+            throw std::invalid_argument("PaxosRoot requires a metaspace ID with sequence zero");
+    }
 
     void check_owner() const {
         if (std::this_thread::get_id() != owner) throw Conflict("FHA instance must execute on its owner OS thread");
@@ -395,13 +412,15 @@ void Instance::configure_journals(std::vector<std::shared_ptr<Replica>> replicas
 void Instance::configure_membership(std::array<std::string, 5> members, ReplicaFactory factory) {
     auto& state = *impl_; state.check_idle();
     if (state.factory || state.leader || !factory) throw Conflict("membership resolver must be configured once before use");
-    MembershipChange check{"validate", 1, state.root_id, state.root_id == "validation-root" ? "other-root" : "validation-root", "manifest", members, members, 0};
-    check.validate(); state.root->configure_membership(members);
+    state.root->configure_membership(members);
     state.members = std::move(members); state.factory = std::move(factory);
 }
 
 std::unique_ptr<PaxosRoot> Instance::prepare_destination(const MembershipChange& change) {
     auto& state = *impl_;
+    if (!metaspace::encoded(change.new_root) ||
+        change.new_root != metaspace::transfer_root(change.old_root, change.epoch, metaspace::pg(change.new_root)))
+        throw Conflict("invalid transfer Root for this Shard and epoch");
     std::vector<std::shared_ptr<Replica>> destination;
     for (const auto& member : change.new_members) destination.push_back(state.factory(member));
     auto next = std::make_unique<PaxosRoot>(destination, change.new_root, state.node_id, state.capacity);
@@ -520,10 +539,10 @@ CampaignResult Instance::campaign() {
         const auto previous = state.root->recover();
         if (previous && previous->transfer) { finish_change(*previous->transfer); continue; }
         if (previous && previous->slot == std::numeric_limits<std::uint64_t>::max()) throw Conflict("FHA root slots exhausted");
-        auto id = candidate_id();
+        auto id = candidate_id(state.root_id, previous);
         for (unsigned attempt = 0; !state.replicas.front()->allocation_allowed(id); ++attempt) {
             if (attempt >= 10000) throw Unavailable("no writable Manifest PG");
-            id = candidate_id();
+            id = candidate_id(state.root_id, previous);
         }
         auto candidate = std::make_unique<ShardJournal>(state.replicas, id, state.capacity);
         // The predecessor link must survive a crash immediately after root election.
@@ -601,11 +620,14 @@ Progress Instance::renew_lease_if_due(std::chrono::milliseconds interval) {
 }
 
 ReadTerm Instance::check_read_lease() const {
+    return read_lease_window().term;
+}
+ReadLeaseWindow Instance::read_lease_window() const {
     const auto& state = *impl_;
     state.check_owner(); state.require_fsm(); state.require_primary();
     if (!state.fsm_ready || state.fsm_failed || state.fsm->last_applied() != state.journal->last_lsn())
         throw Conflict("FHA state machine is not caught up for lease read");
-    return state.lease.check(state.clock.now());
+    return state.lease.window(state.clock.now());
 }
 void Instance::validate_read_lease(ReadTerm term) const {
     if (check_read_lease() != term) throw Conflict("FHA term changed during read");

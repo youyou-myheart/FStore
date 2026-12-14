@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "fha/fha_storage_rpc.hpp"
 #include "common/metaspace.hpp"
 #include "support/unit.hpp"
@@ -36,23 +37,23 @@ void real_head_has_no_payload() {
     check(server.Start("127.0.0.1:0", nullptr) == 0, "start metadata service failed");
     const std::string endpoint = butil::endpoint2str(server.listen_address()).c_str();
     fha::RpcReplica peer(endpoint);
-    peer.create_paxos("root", 8192);
-    const auto root_dir = directory.path / ("pg-" + std::to_string(chunkstore::metaspace::pg("root")));
-    check(std::filesystem::exists(root_dir / "root.paxos"), "RPC did not persist root guard");
-    std::filesystem::remove(root_dir / "root.meta");
-    unit::expect<fha::Conflict>([&] { peer.create_paxos("root", 8192); });
-    unit::expect<fha::Conflict>([&] { peer.create("root", 8192); });
-    peer.create("chunk", 256 * 1024);
-    check(peer.head("chunk").length == 0, "empty head length is missing or invalid");
+    peer.create_paxos(chunkstore::metaspace::root(1), 8192);
+    const auto root_dir = directory.path / ("pg-" + std::to_string(chunkstore::metaspace::pg(chunkstore::metaspace::root(1))));
+    check(std::filesystem::exists(root_dir / (chunkstore::metaspace::root(1) + ".paxos")), "RPC did not persist root guard");
+    std::filesystem::remove(root_dir / (chunkstore::metaspace::root(1) + ".meta"));
+    unit::expect<fha::Conflict>([&] { peer.create_paxos(chunkstore::metaspace::root(1), 8192); });
+    unit::expect<fha::Conflict>([&] { peer.create(chunkstore::metaspace::root(1), 8192); });
+    peer.create(test::part("chunk"), 256 * 1024);
+    check(peer.head(test::part("chunk")).length == 0, "empty head length is missing or invalid");
     const std::string payload(128 * 1024 + 11, '\0');
     fha::CompletionSignal completion;
-    auto pending = peer.begin_write("chunk", 0, payload, false, completion);
+    auto pending = peer.begin_write(test::part("chunk"), 0, payload, false, completion);
     while (!pending->ready()) { const auto generation = completion.generation(); if (!pending->ready()) completion.wait(generation); }
     pending->finish(); pending.reset();
-    const auto head = peer.head("chunk");
+    const auto head = peer.head(test::part("chunk"));
     check(head.length == payload.size() && head.capacity == 256 * 1024 && !head.sealed, "wrong head metadata");
-    check(peer.read("chunk").data == payload, "head broke full read");
-    const auto range = peer.read_range("chunk", 65530, 100);
+    check(peer.read(test::part("chunk")).data == payload, "head broke full read");
+    const auto range = peer.read_range(test::part("chunk"), 65530, 100);
     check(range.offset == 65530 && range.length == payload.size() && range.data == payload.substr(65530, 100), "range RPC lost logical bounds");
 
     brpc::Channel channel;
@@ -62,7 +63,7 @@ void real_head_has_no_payload() {
     check(channel.Init(endpoint.c_str(), &options) == 0, "raw metadata channel failed");
     wire::MetaChunkService_Stub stub(&channel);
     wire::ReadRequest request;
-    request.set_space("meta"); request.set_chunk_id("chunk"); request.set_head_only(true);
+    request.set_space("metaspace"); request.set_pg_id(chunkstore::metaspace::pg(test::part("chunk"))); request.set_chunk_id(test::part("chunk")); request.set_head_only(true);
     wire::ReadResponse response;
     brpc::Controller controller;
     stub.Read(&controller, &request, &response, nullptr);
@@ -71,21 +72,21 @@ void real_head_has_no_payload() {
           response.data().empty() && response.ByteSizeLong() < 256 && controller.response_attachment().empty(),
           "head RPC transmitted the log body or omitted explicit length");
 
-    peer.write("chunk", payload.size(), {}, true);
-    const auto sealed = peer.head("chunk");
+    peer.write(test::part("chunk"), payload.size(), {}, true);
+    const auto sealed = peer.head(test::part("chunk"));
     check(sealed.sealed && sealed.length == payload.size(), "sealed head changed length");
-    const auto full = peer.read("chunk");
+    const auto full = peer.read(test::part("chunk"));
     check(full.sealed && full.data == payload, "seal lost full-read data");
     controller.Reset(); response.Clear(); request.set_head_only(false);
     stub.Read(&controller, &request, &response, nullptr);
     check(!controller.Failed() && response.status().code() == wire::OK && response.has_logical_length() &&
           response.logical_length() == response.data().size() && response.data() == payload,
           "full response length does not describe its payload");
-    controller.Reset(); response.Clear(); request.set_space("data"); request.set_head_only(true);
+    controller.Reset(); response.Clear(); request.set_space("meta"); request.set_head_only(true);
     stub.Read(&controller, &request, &response, nullptr);
     check(!controller.Failed() && response.status().code() == wire::INVALID_ARGUMENT &&
           response.data().empty() && !response.has_logical_length(), "head bypassed the meta namespace");
-    request.set_space("metaspace"); request.set_pg_id(chunkstore::metaspace::pg("chunk"));
+    request.set_space("metaspace"); request.set_pg_id(chunkstore::metaspace::pg(test::part("chunk")));
     controller.Reset(); response.Clear(); stub.Read(&controller, &request, &response, nullptr);
     check(response.status().code() == wire::OK && response.logical_length() == payload.size(), "canonical metaspace route failed");
     request.set_pg_id(request.pg_id() == 9999999 ? 9999800 : request.pg_id() + 1);
@@ -93,23 +94,23 @@ void real_head_has_no_payload() {
     check(response.status().code() == wire::INVALID_ARGUMENT, "wrong system PG accepted");
     request.clear_pg_id(); controller.Reset(); response.Clear(); stub.Read(&controller, &request, &response, nullptr);
     check(response.status().code() == wire::INVALID_ARGUMENT, "new metaspace client omitted PG");
-    const auto path = directory.path / ("pg-" + std::to_string(chunkstore::metaspace::pg("chunk"))) / "chunk.meta";
-    check(std::filesystem::exists(path) && !std::filesystem::exists(directory.path / "chunk.meta"), "RPC bypassed system PG storage");
-    peer.create_journal("retired", 8192); peer.write("retired", 0, "FJM1log");
-    const auto retired_pg = chunkstore::metaspace::pg("retired");
+    const auto path = directory.path / ("pg-" + std::to_string(chunkstore::metaspace::pg(test::part("chunk")))) / (test::part("chunk") + ".meta");
+    check(std::filesystem::exists(path) && !std::filesystem::exists(directory.path / (test::part("chunk") + ".meta")), "RPC bypassed system PG storage");
+    peer.create_journal(test::part("retired"), 8192); peer.write(test::part("retired"), 0, "FJM1log");
+    const auto retired_pg = chunkstore::metaspace::pg(test::part("retired"));
     service.store().fence_pg(retired_pg, 0, 42, 1);
-    unit::expect<fha::Conflict>([&] { peer.retire_journal("retired"); });
-    wire::RetireRequest retire; retire.set_space("metaspace"); retire.set_chunk_id("retired"); retire.set_pg_id(retired_pg); retire.set_recovery_token(42);
+    unit::expect<fha::Conflict>([&] { peer.retire_journal(test::part("retired")); });
+    wire::RetireRequest retire; retire.set_space("metaspace"); retire.set_chunk_id(test::part("retired")); retire.set_pg_id(retired_pg); retire.set_recovery_token(42);
     wire::WriteResponse retired_response; controller.Reset();
     stub.RetireJournal(&controller, &retire, &retired_response, nullptr);
     check(!controller.Failed() && retired_response.status().code() == wire::OK, "PG repair did not propagate GC tombstone");
     const auto inventory = service.store().inventory(retired_pg, "", 100);
-    check(std::any_of(inventory.begin(), inventory.end(), [](const auto& e) { return e.id == "retired" && e.retired; }), "retired RPC omitted inventory tombstone");
+    check(std::any_of(inventory.begin(), inventory.end(), [](const auto& e) { return e.id == test::part("retired") && e.retired; }), "retired RPC omitted inventory tombstone");
     service.store().fence_pg(retired_pg, 0, 42, 0);
     fha::RpcReplica current(endpoint, 1000, 42);
-    current.retire_journal("retired");
-    unit::expect<fha::NotFound>([&] { current.read("retired"); });
-    unit::expect<fha::Conflict>([&] { current.create_journal("retired", 8192); });
+    current.retire_journal(test::part("retired"));
+    unit::expect<fha::NotFound>([&] { current.read(test::part("retired")); });
+    unit::expect<fha::Conflict>([&] { current.create_journal(test::part("retired"), 8192); });
     server.Stop(0); server.Join();
 }
 
@@ -169,7 +170,7 @@ void connection_lanes_bound_shared_sockets() {
             ready.arrive_and_wait();
             if (peer) try {
                 for (unsigned n = 0; n < 8; ++n)
-                    check(peer->head_async("chunk").get().length == 3, "lane changed async RPC result");
+                    check(peer->head_async(test::part("chunk")).get().length == 3, "lane changed async RPC result");
             } catch (...) { errors[i] = std::current_exception(); }
             // Keep every channel alive until all owners finish using it.
             finished.arrive_and_wait();
@@ -189,18 +190,20 @@ void legacy_and_malformed_responses() {
     check(server.AddService(&fixture, brpc::SERVER_DOESNT_OWN_SERVICE) == 0, "add response fixture failed");
     check(server.Start("127.0.0.1:0", nullptr) == 0, "start response fixture failed");
     fha::RpcReplica peer(butil::endpoint2str(server.listen_address()).c_str());
-    unit::expect<fha::Conflict>([&] { peer.create_paxos("root", 8192); });
-    fixture.mode.store(10); peer.create_paxos("root", 8192); fixture.mode.store(0);
-    check(peer.head("chunk").length == 3, "valid head response rejected");
+    unit::expect<fha::Conflict>([&] { peer.create_paxos(chunkstore::metaspace::root(1), 8192); });
+    fixture.mode.store(10); peer.create_paxos(chunkstore::metaspace::root(1), 8192); fixture.mode.store(0);
+    check(peer.head(test::part("chunk")).length == 3, "valid head response rejected");
     for (const unsigned mode : {1, 2, 3, 4, 5, 7, 8, 9}) {
         fixture.mode.store(mode);
-        unit::expect<fha::Corrupt>([&] { peer.head("chunk"); });
+        unit::expect<fha::Corrupt>([&] { peer.head(test::part("chunk")); });
     }
     fixture.mode.store(1);
-    check(peer.read("chunk").data == "abc", "legacy full read compatibility lost");
+    unit::expect<fha::Corrupt>([&] { peer.read(test::part("chunk")); });
+    fixture.mode.store(0);
+    unit::expect<fha::Corrupt>([&] { peer.read_range(test::part("chunk"), 0, 3); });
     for (const unsigned mode : {2, 4, 5, 6, 7, 8, 9}) {
         fixture.mode.store(mode);
-        unit::expect<fha::Corrupt>([&] { peer.read("chunk"); });
+        unit::expect<fha::Corrupt>([&] { peer.read(test::part("chunk")); });
     }
     server.Stop(0); server.Join();
 }

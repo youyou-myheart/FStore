@@ -56,6 +56,7 @@ def seed(root, key, size):
     path = folder / (key + ".frozen")
     with path.open("wb") as chunk:
         chunk.truncate(size)
+    os.setxattr(path, "user.chunkstore.close_reason", b"USER_FREEZE")
     os.setxattr(path, "user.chunkstore.capacity", str(size).encode())
 
 

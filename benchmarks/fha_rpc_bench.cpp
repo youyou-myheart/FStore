@@ -1,3 +1,4 @@
+#include "common/metaspace.hpp"
 #include "fha/fha_storage_rpc.hpp"
 #include "fha/fha_manifest.hpp"
 #include <algorithm>
@@ -49,22 +50,15 @@ int main(int argc,char**argv) try {
         };
         auto error=[&](const std::exception&e){std::strncpy(results[t].error,e.what(),511);};
         try {
-            for(unsigned n=0;;++n) {
-                id="bench-"+mode+"-"+std::to_string(bytes)+"-"+std::to_string(threads)+"-"+std::to_string(t)+"-"+std::to_string(n);
-                if(FileReplica::metadata_bucket(id)==t) break;
-            }
-            // Isolate runs on a persistent server without changing the original
-            // metadata-owner placement (including the first quorum LogChunk).
-            // Selection and all allocations happen before the timed workload.
-            if (run_namespace && *run_namespace) {
-                const auto bucket = FileReplica::metadata_bucket(id), log_bucket = FileReplica::metadata_bucket(id + "-l0");
-                for (unsigned n = 0;; ++n) {
-                    if (n == 10000000) throw std::runtime_error("cannot preserve benchmark owner placement");
-                    auto candidate = "ns-" + std::string(run_namespace) + "-" + id + "-" + std::to_string(n);
-                    if (FileReplica::metadata_bucket(candidate) == bucket && (!quorum || FileReplica::metadata_bucket(candidate + "-l0") == log_bucket)) {
-                        id = std::move(candidate); break;
-                    }
-                }
+            // Pick a typed ID on the requested owner before the timed loop.
+            const auto label = std::string(run_namespace ? run_namespace : "") + mode +
+                "-" + std::to_string(bytes) + "-" + std::to_string(threads) + "-" + std::to_string(t);
+            const auto seq = 1 + std::hash<std::string>{}(label) % chunkstore::ChunkId::max_local_sequence;
+            for (std::uint64_t n = 0;; ++n) {
+                const auto child = chunkstore::ChunkId{seq, 255, n}.str();
+                if (FileReplica::metadata_bucket(child) != t) continue;
+                id = quorum ? chunkstore::ChunkId{seq, 255, n | chunkstore::metaspace::manifest_bit}.str() : child;
+                break;
             }
             if(quorum) {
                 std::vector<std::shared_ptr<Replica>> replicas;

@@ -46,6 +46,10 @@ type FSM interface {
 type Validator interface{ Validate(command []byte) error }
 
 type Options struct {
+	// Set Master for cluster allocation, or a unique ShardID for standalone deployment.
+	Master        string
+	ShardID       uint32
+	Provision     bool // Register the group with Master before initial Bootstrap.
 	Group, NodeID string
 	Voters        [5]string     // same ordered list of distinct FServer IPv4:port endpoints
 	RPCTimeout    time.Duration // default 100ms
@@ -79,7 +83,17 @@ type request struct {
 	reply chan Result
 }
 
+type leaseWindow struct {
+	term           Term
+	sent, deadline int64
+}
+
+func (w *leaseWindow) valid(now int64) bool {
+	return w != nil && w.sent >= 0 && now >= w.sent && now < w.deadline
+}
+
 type Group struct {
+	window   atomic.Pointer[leaseWindow] // immutable, published only by the pinned owner
 	mu       sync.RWMutex
 	closed   bool
 	pending  atomic.Int64
@@ -150,11 +164,23 @@ func (g *Group) run(o Options, fsm FSM, ready chan<- error) {
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	// Only the pinned owner mutates the native group. Invalidate before
+	// entering C (including callbacks and error paths), publish only after
+	// all journal entries are applied and no more polls are outstanding.
+	control := func(op int) error {
+		g.window.Store(nil)
+		err := n.control(op)
+		g.window.Store(n.window())
+		return err
+	}
 	var maintenance error
 	var ids [maxBatch]uint64
 	var jobs [maxBatch]request
 	count := 0
 	drain := func() {
+		if count == 0 {
+			return
+		}
 		for j := 0; j < count; j++ {
 			id, v := n.poll()
 			if id != ids[j] {
@@ -164,6 +190,7 @@ func (g *Group) run(o Options, fsm FSM, ready chan<- error) {
 			jobs[j] = request{}
 		}
 		count = 0
+		g.window.Store(n.window())
 	}
 	for {
 		var r request
@@ -172,7 +199,7 @@ func (g *Group) run(o Options, fsm FSM, ready chan<- error) {
 			select {
 			case <-ticker.C:
 				drain()
-				maintenance = n.control(tick)
+				maintenance = control(tick)
 				continue
 			case r, ok = <-g.queue:
 			default:
@@ -182,13 +209,14 @@ func (g *Group) run(o Options, fsm FSM, ready chan<- error) {
 		} else {
 			select {
 			case <-ticker.C:
-				maintenance = n.control(tick)
+				maintenance = control(tick)
 				continue
 			case r, ok = <-g.queue:
 			}
 		}
 		if !ok {
 			drain()
+			g.window.Store(nil)
 			g.closeErr = n.close()
 			return
 		}
@@ -205,8 +233,14 @@ func (g *Group) run(o Options, fsm FSM, ready chan<- error) {
 					continue
 				}
 			}
+			if count == 0 {
+				g.window.Store(nil)
+			}
 			id, err := n.submit(r.data)
 			if err != nil {
+				if count == 0 {
+					g.window.Store(n.window())
+				}
 				g.finish(r, Result{Err: err})
 				continue
 			}
@@ -227,7 +261,7 @@ func (g *Group) run(o Options, fsm FSM, ready chan<- error) {
 				res.status, res.Err = n.status()
 				res.status.MaintenanceError = maintenance
 			default:
-				res.Err = n.control(r.op)
+				res.Err = control(r.op)
 			}
 		}
 		g.finish(r, res)
@@ -266,6 +300,44 @@ func (g *Group) Checkpoint(ctx context.Context) error { return g.control(ctx, ch
 func (g *Group) Status(ctx context.Context) (Status, error) {
 	r := g.control(ctx, inspect)
 	return r.status, r.Err
+}
+
+// ReadTerm authorizes access to separately synchronized application data.
+// Compare the term again after the read and discard results on any error.
+// It is not a queue barrier and never grants direct access to the group FSM.
+// Use Read for the FSM and Status for ordered diagnostics.
+func (g *Group) ReadTerm(ctx context.Context) (Term, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return Term{}, err
+		}
+		g.mu.RLock()
+		if g.closed {
+			g.mu.RUnlock()
+			return Term{}, ErrClosed
+		}
+		w := g.window.Load()
+		// A fresh pointer is published on every renewal. Recheck identity
+		// after sampling the clock so a paused reader cannot reuse a revoked lease.
+		if w != nil && w.valid(bootTimeNS()) && g.window.Load() == w {
+			g.mu.RUnlock()
+			return w.term, nil
+		}
+		g.mu.RUnlock()
+		// Join the ordered path through an in-flight mutation. A queued
+		// reply can itself become stale while the reader is descheduled,
+		// so only the live window above may authorize the read.
+		s, err := g.Status(ctx)
+		if err != nil {
+			return Term{}, err
+		}
+		if !s.Leader {
+			return Term{}, ErrNotLeader
+		}
+		if !s.Readable || g.window.Load() == w {
+			return Term{}, ErrNoLease
+		}
+	}
 }
 
 // ProposeAsync copies the command and sends exactly one completion. Once sent

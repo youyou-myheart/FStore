@@ -38,7 +38,7 @@ std::string deletion_key(std::uint64_t seq) {return "fmaster/deleted-blob/"+hex(
 std::string locations_key(std::uint64_t seq) {return "fmaster/blob-locations/"+hex(seq);}
 std::string extent_key(std::string_view id) { return "fmaster/extent/" + std::string(id); }
 std::string batch_key(std::uint64_t seq, std::uint64_t cursor) { return "fmaster/batch/" + hex(seq) + "/" + hex(cursor); }
-std::uint64_t cursor_of(std::string_view id) { return hash_chunk_index(ChunkId::parse(id).index); }
+std::uint64_t cursor_of(std::string_view id) { return ChunkId::parse(id).cursor(); }
 void token_valid(std::string_view token) {
     if (token.size() > 128 || token.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") != token.npos) {
         throw Error(data::INVALID_ARGUMENT, "request_id must contain at most 128 safe ASCII characters");
@@ -70,8 +70,7 @@ struct Shard::Impl {
     std::shared_ptr<BlobFreezer> freezer;
     async::RowLocks rows;
     std::unique_ptr<kv::Coordination> coordination;
-    unsigned backfill_prefix = 0;
-    std::string backfill_cursor, deletion_cursor;
+    std::string deletion_cursor;
 
     async::Task<async::RowLocks::Guard> lock_blob(std::uint64_t seq, const std::string& request) {
         token_valid(request);
@@ -93,14 +92,14 @@ struct Shard::Impl {
         : db(database), store(t), id(shard_id), buckets(count), routing_version(version), space_id(space), pool_id(pool), ranges(std::move(owned)),
           layout(pool ? "FMP1:" + identity + "|pool=" + hex(*pool) : (version == 2 ? "FMB2:" : "FMB1:") + identity), dedup(std::move(options)) {
         if (version == 2) {
-            if (id < 1 || id > 256 || !space || *space > 255 || !ranges.empty() || identity.empty()) throw std::invalid_argument("invalid named shard identity");
+            if (id < 1 || id > ChunkId::max_shard || !space || *space >= 255 || !ranges.empty() || identity.empty()) throw std::invalid_argument("invalid named shard identity");
             if (pool) {
                 kv::CoordinationOptions options; options.group_prefix=group_root();
                 coordination = std::make_unique<kv::Coordination>(db, "fcoord/pool/" + hex(*pool) + "/", user_prefix(), std::move(options));
             }
             return;
         }
-        if (version != 0 || space || pool) throw std::invalid_argument("unknown catalog routing version");
+        if (version != 0 || space || pool || id > ChunkId::max_shard) throw std::invalid_argument("unknown catalog routing version");
         if (!buckets || ranges.empty() || identity.empty()) throw std::invalid_argument("invalid Blob catalog shard layout");
         std::sort(ranges.begin(), ranges.end());
         std::uint32_t end = 0;
@@ -129,8 +128,8 @@ struct Shard::Impl {
         if (std::find(result.shard_ids().begin(), result.shard_ids().end(), id) == result.shard_ids().end()) throw Error(data::WRONG_SHARD, "Shard not owned by namespace");
         return result;
     }
-    void check_pool(const std::string& space, const std::string& pool) const {
-        if (pool_id || !pool.empty()) (void)scope(space, pool);
+    master::PGSelection selection() const {
+        return pool_id ? master::PGSelection::Balanced : master::PGSelection::Cursor;
     }
     void owns_key(const data::Pool& scope, std::string_view key) const {
         if (name_shard(scope, key) != id) throw Error(data::WRONG_SHARD, "key/name belongs to another shard");
@@ -159,7 +158,8 @@ struct Shard::Impl {
     }
     std::string request_prefix() const { return pool_id ? "fuser/pool/" + hex(*pool_id) + "/request/" : "fuser/request/" + hex(*space_id) + "/"; }
     bool owns(std::uint64_t seq) const {
-        if (routing_version == 2) return seq >= 256 && (seq & 255) + 1 == id;
+        if ((seq >> 44) != id) return false;
+        if (routing_version == 2) return true;
         const auto bucket = hash_chunk_index(seq) % buckets;
         return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
             return bucket >= range.first && bucket < range.second;
@@ -187,16 +187,16 @@ struct Shard::Impl {
         return term;
     }
     void seq_valid(std::uint64_t seq) const {
-        if (!seq || seq > ChunkId::max_sequence) throw Error(data::INVALID_ARGUMENT, "invalid 48-bit Blob sequence");
+        if (!ChunkId::valid_sequence(seq)) throw Error(data::INVALID_ARGUMENT, "invalid Blob sequence");
         if (!owns(seq)) throw Error(data::CONFLICT, "Blob sequence belongs to another metadata shard");
     }
     data::Blob blob(std::uint64_t seq, std::string_view space, const std::string& pool = {}, bool include_deleted = false) const {
-        check_pool(std::string(space), pool);
+        if (pool_id || !pool.empty()) (void)scope(std::string(space), pool);
         seq_valid(seq);
         const auto bytes = read(blob_key(seq));
         if (!bytes) throw Error(data::NOT_FOUND, "Blob has not been allocated");
         auto result = decode<data::Blob>(*bytes);
-        if (result.seq_id() != seq || result.space_id() > 255 || result.space_name().empty() ||
+        if (result.seq_id() != seq || result.space_id() >= 255 || result.space_name().empty() ||
             result.shard_id() != id || !result.revision() || !result.has_spec()) throw kv::Corrupt("invalid persisted Blob identity");
         if (!space.empty() && result.space_name() != space) throw Error(data::NOT_FOUND, "Blob does not belong to this Space");
         if (pool_id.has_value() != result.has_pool_id() || (pool_id && (*pool_id != result.pool_id() || pool != result.pool_name()))) throw Error(data::NOT_FOUND, "Blob does not belong to this Pool");
@@ -240,26 +240,16 @@ struct Shard::Impl {
     }
     std::vector<std::uint64_t> sequences(std::uint32_t count) const {
         const auto saved = read(sequence_key);
-        auto next = saved ? number(*saved) : 0;
-        if (next > ChunkId::max_sequence) throw kv::Corrupt("Blob sequence allocator exceeds 48 bits");
+        auto next = saved ? number(*saved) : ChunkId::sequence(id, 0);
+        if (saved && (!ChunkId::valid_sequence(next) || !owns(next)))
+            throw kv::Corrupt("Blob allocator belongs to another Shard");
         std::vector<std::uint64_t> result;
         result.reserve(count);
-        if (routing_version == 2) {
-            if (saved && !owns(next)) throw kv::Corrupt("named Blob allocator belongs to another shard");
-            for (unsigned i = 0; i < count; ++i) {
-                const auto counter = (next >> 8) + 1;
-                if (counter >= (1ULL << 40)) throw Error(data::CONFLICT, "40-bit shard Blob sequence exhausted");
-                next = (counter << 8) | (id - 1);
-                if (read(blob_key(next))) throw kv::Corrupt("named Blob sequence would be reused");
-                result.push_back(next);
-            }
-            return result;
-        }
         // A pathological one-bucket shard must not occupy its worker forever.
         // No state is consumed on rejection; smaller batches can be requested.
         constexpr std::uint64_t search_budget = 64ULL * 1024 * 1024;
         for (std::uint64_t attempts = 0; result.size() < count; ++attempts) {
-            if (next == ChunkId::max_sequence) throw Error(data::CONFLICT, "48-bit Blob sequences exhausted");
+            if ((next & ChunkId::max_local_sequence) == ChunkId::max_local_sequence) throw Error(data::CONFLICT, "44-bit Shard sequence exhausted");
             if (attempts == search_budget) throw Error(data::CONFLICT, "Blob sequence search budget exceeded; reduce batch size or rebalance buckets");
             ++next;
             if (owns(next)) {
@@ -287,17 +277,6 @@ struct Shard::Impl {
         if (dedup.retention_ms > UINT64_MAX - now) throw Error(data::INVALID_ARGUMENT, "dedup expiry overflow");
         const auto deadline = now + dedup.retention_ms;
         batch.Put(expiry, hex(deadline)); batch.Put(gc_key(key, deadline), "");
-    }
-    void backfill_expiration(unsigned limit, kv::WriteBatch& batch) {
-        if (!dedup.retention_ms || backfill_prefix >= (space_id ? 2u : 1u)) return;
-        const auto prefix = backfill_prefix == 0 ? std::string("fmaster/request/") : request_prefix();
-        bool more = false;
-        const auto entries = db.Scan(prefix, backfill_cursor.empty() ? std::nullopt : std::optional<std::string_view>(backfill_cursor),
-                                     limit, {kv::ReadConsistency::Local, 64 * 1024}, &more);
-        for (const auto& entry : entries) if (!read(expiry_key(entry.key))) expire_at(entry.key, batch);
-        // Cursor publication is deferred until the batch commits by the caller.
-        if (more && !entries.empty()) backfill_cursor = entries.back().key;
-        else { ++backfill_prefix; backfill_cursor.clear(); }
     }
     template<class Request, class Response>
     bool replay(const Request& request, std::string_view operation, Response& response) {
@@ -367,11 +346,7 @@ unsigned Shard::collect_expired_requests(unsigned limit) {
         if (current && number(*current) == expires) { batch.Delete(key); batch.Delete(expiry); }
         batch.Delete(entry.key); ++count;
     }
-    const auto previous_prefix = s.backfill_prefix; const auto previous_cursor = s.backfill_cursor;
-    try {
-        s.backfill_expiration(limit, batch);
-        if (!batch.Empty()) s.db.Write(batch);
-    } catch (...) { s.backfill_prefix = previous_prefix; s.backfill_cursor = previous_cursor; throw; }
+    if (!batch.Empty()) s.db.Write(batch);
     return count;
 }
 
@@ -393,9 +368,10 @@ async::Task<data::CreateBlobResponse> Shard::create_blob_async(data::CreateBlobR
         s.refresh_routes(result, result.blob()); response.Swap(&result); co_return response;
     }
     if (s.routing_version == 2 && s.read(s.name_key(request.blob_name()))) throw Error(data::CONFLICT, "blob_name already exists in this Space");
+    const auto selection = s.selection();
     const auto seq = s.sequences(1).front();
     const auto data_space = s.routing_version == 2 ? s.scope(request.space(), request.pool()).space() : request.space();
-    s.store.plan_blob(data_space, seq, count, result, s.pool_id ? master::PGSelection::Balanced : master::PGSelection::Cursor);
+    s.store.plan_blob(data_space, seq, count, result, selection);
     s.initialize(*result.mutable_blob());
     auto* info = result.mutable_blob();
     info->set_chunk_count(count); info->set_blob_name(request.blob_name());
@@ -473,7 +449,7 @@ async::Task<data::AllocateChunksResponse> Shard::allocate_chunks_async(data::All
     const auto start = request.has_start_cursor() ? request.start_cursor() : info.next_cursor();
     if (start != info.next_cursor()) throw Error(data::CONFLICT, "allocation cursor must match the Blob's persisted next_cursor");
     auto planned = request; planned.set_start_cursor(start); planned.set_name(info.space_name());
-    s.store.plan_blob_chunks(planned, info.space_id(), result, s.pool_id ? master::PGSelection::Balanced : master::PGSelection::Cursor);
+    s.store.plan_blob_chunks(planned, info.space_id(), result, s.selection());
     if (result.chunks_size() != static_cast<int>(count)) throw kv::Corrupt("incomplete planned Chunk batch");
     s.same_space(info, result.chunks(0).space());
     if (info.chunk_count() > UINT64_MAX - count || info.revision() == UINT64_MAX) throw Error(data::CONFLICT, "Blob metadata counters exhausted");
@@ -528,7 +504,7 @@ async::Task<data::ListBlobChunksResponse> Shard::list_blob_chunks_async(data::Li
     for (std::size_t i = 0; i < count; ++i) {
         const auto chunk = ChunkId::parse(entries[i].value);
         if (chunk.seq_id != request.seq_id() || chunk.space_id != result.blob().space_id() ||
-            entries[i].key != prefix + hex(hash_chunk_index(chunk.index))) throw kv::Corrupt("invalid persisted Chunk index");
+            entries[i].key != prefix + hex(chunk.cursor())) throw kv::Corrupt("invalid persisted Chunk index");
         result.add_chunk_ids(entries[i].value);
         if (const auto extent = s.read(extent_key(entries[i].value)))
             *result.add_closed_chunks() = decode<data::ChunkExtent>(*extent);
@@ -548,7 +524,7 @@ async::Task<data::LocateChunkResponse> Shard::locate_chunk_async(data::LocateChu
     const auto chunk = ChunkId::parse(request.chunk_id());
     s.read_lease();
     const auto info = s.blob(chunk.seq_id, request.name(), request.pool());
-    const auto saved = s.read(chunk_prefix(chunk.seq_id) + hex(hash_chunk_index(chunk.index)));
+    const auto saved = s.read(chunk_prefix(chunk.seq_id) + hex(chunk.cursor()));
     if (chunk.space_id != info.space_id() || !saved || *saved != request.chunk_id()) {
         throw Error(data::NOT_FOUND, "Chunk ID has not been allocated in this Blob");
     }
@@ -571,7 +547,7 @@ async::Task<data::FinalizeChunkResponse> Shard::finalize_chunk_async(data::Final
     auto rows = co_await s.lock_blob(id.seq_id, {});
     s.primary();
     auto info = s.blob(id.seq_id, request.space(), request.pool());
-    const auto allocated = s.read(chunk_prefix(id.seq_id) + hex(hash_chunk_index(id.index)));
+    const auto allocated = s.read(chunk_prefix(id.seq_id) + hex(id.cursor()));
     if (id.space_id != info.space_id() || !allocated || *allocated != request.chunk_id())
         throw Error(data::NOT_FOUND, "Chunk ID has not been allocated in this Blob");
     if (request.length() > info.spec().chunk_size()) throw Error(data::INVALID_ARGUMENT, "logical length exceeds Chunk capacity");
@@ -602,7 +578,7 @@ async::Task<wire::FreezeBlobChunkResponse> Shard::freeze_blob_chunk_async(wire::
     auto rows=co_await s.lock_blob(id.seq_id,{});
     const auto term=s.read_lease();
     auto info=s.blob(id.seq_id,{},request.pool());
-    const auto allocated=s.read(chunk_prefix(id.seq_id)+hex(hash_chunk_index(id.index)));
+    const auto allocated=s.read(chunk_prefix(id.seq_id)+hex(id.cursor()));
     if(id.space_id!=info.space_id() || !allocated || *allocated!=request.chunk_id())
         throw Error(data::NOT_FOUND,"Chunk ID has not been allocated in this Blob");
     data::LocateChunkRequest locate;locate.set_name(info.space_name());locate.set_chunk_id(request.chunk_id());
@@ -1009,7 +985,7 @@ async::Task<wire::NotifyResponse> Shard::ack_notify_async(wire::AckNotifyRequest
             if(round.topic()!="blob.handoff" || round.payload()!=handoff.chunk_id() || round.targets_size()!=1)
                 throw Error(data::CONFLICT,"handoff round must name this Chunk and exactly one former writer");
             auto info=s.blob(id.seq_id,{},request.pool());
-            const auto allocated=s.read(chunk_prefix(id.seq_id)+hex(hash_chunk_index(id.index)));
+            const auto allocated=s.read(chunk_prefix(id.seq_id)+hex(id.cursor()));
             if(id.space_id!=info.space_id() || !allocated || *allocated!=handoff.chunk_id()) throw Error(data::NOT_FOUND,"handoff Chunk is not in this Blob");
             if(handoff.length()>info.spec().chunk_size()) throw Error(data::INVALID_ARGUMENT,"handoff length exceeds Chunk capacity");
             const auto key=extent_key(handoff.chunk_id());

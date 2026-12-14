@@ -31,7 +31,7 @@ struct Directory {
     Directory() { char name[] = "/tmp/fstore-sync-XXXXXX"; if (!::mkdtemp(name)) throw std::runtime_error("mkdtemp"); path = name; }
     ~Directory() { fs::remove_all(path); }
 };
-std::string id(unsigned n) { return ChunkId{n, 1, unhash_chunk_index(37)}.str(); }
+std::string id(unsigned n) { return ChunkId{n, 1, unhash_index56(37)}.str(); }
 void default_and_group_commit() {
     Directory root; ChunkStore store(root.path);
     store.create_chunk(id(1), 4);

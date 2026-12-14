@@ -80,7 +80,7 @@ def create_pool(c, name, space, shards):
 
 
 def hash_index(value):
-    mask = (1 << 64) - 1
+    mask = (1 << 56) - 1
     value = ((value ^ (value >> 30)) * 0xbf58476d1ce4e5b9) & mask
     value = ((value ^ (value >> 27)) * 0x94d049bb133111eb) & mask
     return value ^ (value >> 31)
@@ -97,7 +97,8 @@ def physical_check(c, report):
     system_files = 0
     for route in report['routes']:
         identifier = route['chunkId']
-        space_id, pg = int(identifier[12:14], 16), hash_index(int(identifier[14:], 16)) % 10000000
+        assert len(identifier) == 32 and identifier == f'{int(identifier, 16):032x}'
+        space_id, pg = int(identifier[16:18], 16), hash_index(int(identifier[18:], 16)) % 10000000
         assert space_id == report['space'].get('id', 0) and space_id != 255
         assert pg == route['pg'].get('id', 0) and pg < 9999800
         targets = {r['serverId'] for r in route['pg']['replicas']}
@@ -119,8 +120,11 @@ def physical_check(c, report):
             assert not files
             continue
         assert files and all(9999800 <= int(p.parent.name[3:]) < 10000000 for p in files)
-        assert any(p.name.startswith('pool-') for p in files)
-        assert any(p.name == 'master-topology.meta' for p in files)
+        for p in files:
+            assert len(p.stem) == 32 and p.stem == f'{int(p.stem, 16):032x}' and p.stem[16:18] == 'ff'
+            assert int(p.parent.name[3:]) == 9999800 + hash_index(int(p.stem[18:], 16)) % 200
+        assert any(int(p.stem[:5], 16) > 0 for p in files)
+        assert any(p.name == '0000000000000000ff00000000000000.meta' for p in files)
         system_files += len(files)
     return {'physical_replicas_checked': replicas, 'fha_files_in_metaspace_pgs': system_files,
             'user_data_outside_metaspace': True, 'capacity_xattrs_correct': True}

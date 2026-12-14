@@ -61,6 +61,7 @@ public:
     void validate_config(const wire::ValidateConfigRequest& request, wire::ValidateConfigResponse& response) const;
     wire::Space space_metadata(const std::string& name) const;
     wire::Pool pool_metadata(const std::string& name) const;
+    void resolve_fha(const wire::ResolveFHARequest&, wire::ResolveFHAResponse&);
     void create_pool(const wire::CreatePoolRequest&, wire::PoolResponse&);
     void list_pools(const wire::ListPoolsRequest&, wire::ListPoolsResponse&) const;
     std::uint64_t complete_shard_provisioning(std::uint32_t id, std::uint64_t expected_revision);

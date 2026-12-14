@@ -1,3 +1,4 @@
+#include "common/metaspace.hpp"
 #include "fha/fha_paxos.hpp"
 
 #include <algorithm>
@@ -57,7 +58,7 @@ unsigned eligible(std::string_view value) {
 }
 bool valid_value(std::string_view value) {
     if (is_membership(value)) { (void)decode_membership(value); return true; }
-    return valid_id(value);
+    return metaspace::is_manifest(value);
 }
 RootEntry entry(std::uint64_t slot, const std::string& value) {
     if (is_membership(value)) {
@@ -129,7 +130,7 @@ Snapshot decode(View view, std::uint64_t capacity) {
         const auto proposer_size = get(input, 2), value_size = get(input, 2);
         if (size != fixed_record_bytes + proposer_size + value_size ||
             proposer_size + value_size > input.size() || !round ||
-            slot >= capacity / fixed_record_bytes || (type < 1 || type > 4)) {
+            slot >= capacity / fixed_record_bytes || (type < 2 || type > 4)) {
             throw Corrupt("invalid Paxos record fields");
         }
         const Ballot ballot{round, std::string(input.substr(0, proposer_size))};
@@ -142,7 +143,7 @@ Snapshot decode(View view, std::uint64_t capacity) {
             value.remove_suffix(1);
             if (std::popcount(acknowledgements & eligible(value)) < 3) throw Corrupt("transfer certificate includes insufficient retained voters");
         }
-        if (!valid_id(ballot.proposer, 256) || (type == 1 ? !value.empty() : type == 4 ? false : !valid_value(value))) {
+        if (!valid_id(ballot.proposer, 256) || (type != 4 && !valid_value(value))) {
             throw Corrupt("invalid Paxos ballot or manifest ID");
         }
         if (terminal_before(result, slot)) throw Corrupt("Paxos record follows terminal transfer");
@@ -262,7 +263,7 @@ struct PaxosRoot::Impl {
         std::set<const Replica*> distinct;
         for (const auto& node : replicas) if (node) distinct.insert(node.get());
         if (replicas.size() != 5 || distinct.size() != 5) throw std::invalid_argument("Paxos requires five distinct replicas");
-        if (!valid_id(root) || capacity > max_chunk_bytes || capacity < 1024) throw std::invalid_argument("invalid Paxos root ID or capacity");
+        if (!metaspace::is_root(root) || capacity > max_chunk_bytes || capacity < 1024) throw std::invalid_argument("invalid Paxos root ID or capacity");
     }
 
     void validate_change(const MembershipChange& change, bool destination = false) const {
@@ -508,7 +509,7 @@ PaxosRoot::PaxosRoot(std::vector<std::shared_ptr<Replica>> replicas, std::string
     : impl_(std::make_unique<Impl>(std::move(replicas), std::move(root_id), proposer_id, capacity)) {}
 PaxosRoot::~PaxosRoot() = default;
 void PaxosRoot::configure_membership(std::array<std::string, 5> members) {
-    MembershipChange{"validate", 1, "old", "new", "manifest", members, members, 0}.validate();
+    validate_members(members);
     std::lock_guard lock(impl_->mutex);
     if (impl_->members) throw Conflict("Paxos identities are immutable");
     for (const auto& replica : impl_->replicas) replica->bind_root(impl_->root, members);
@@ -586,7 +587,7 @@ std::optional<RootEntry> PaxosRoot::observe() {
     return impl_->observe();
 }
 RootEntry PaxosRoot::propose(std::uint64_t slot, const std::string& manifest_id) {
-    if (!valid_id(manifest_id)) throw std::invalid_argument("invalid manifest chunk ID");
+    if (!metaspace::is_manifest(manifest_id) || impl_->root.compare(0, 5, manifest_id, 0, 5)) throw std::invalid_argument("invalid manifest chunk ID");
     std::lock_guard lock(impl_->mutex);
     auto recovered = impl_->recover_entries();
     if (!recovered.empty() && recovered.back().transfer) throw Conflict("Paxos root transferred to " + recovered.back().transfer->new_root);

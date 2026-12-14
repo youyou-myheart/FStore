@@ -22,7 +22,7 @@ def verify(root):
         metas.append(Process([BUILD / 'fmeta', f'--data-dir={root / f"meta-{i}"}', f'--listen={addresses[6+i]}', f'--node-id=m{i}', '--cluster-id=vecdb-test', '--config-timeout-ms=10000'], addresses[6+i], root / f'meta-{i}.log'))
     lines += ['metadata { routing_version: 2 capacity: 1048576', *(f'voter_endpoints: "{a}"' for a in addresses[:5]), '}']
     topology=root/'topology.pbtxt';topology.write_text('\n'.join(lines))
-    fha=root/'master.pbtxt';fha.write_text('\n'.join(['node_id: "master"','bucket_count: 1','capacity: 1048576','rpc_timeout_ms: 100','heartbeat_interval_ms: 100','election_timeout_ms: 1000',*(f'meta_endpoints: "{a}"' for a in addresses[:5]),'shards { id: 0 root_chunk_id: "master-root" buckets { begin: 0 end: 1 } }']))
+    fha=root/'master.pbtxt';fha.write_text('\n'.join(['node_id: "master"','bucket_count: 1','capacity: 1048576','rpc_timeout_ms: 100','heartbeat_interval_ms: 100','election_timeout_ms: 1000',*(f'meta_endpoints: "{a}"' for a in addresses[:5]),'shards { id: 0 root_chunk_id: "0000000000000000ff00000000000000" buckets { begin: 0 end: 1 } }']))
     master=Process([BUILD/'fmaster',f'--data-dir={root/"master"}',f'--listen={addresses[5]}',f'--config={topology}',f'--fha-config={fha}','--heartbeat-interval-ms=100','--heartbeat-timeout-ms=3000','--probe-timeout-ms=200','--recovery-interval-ms=60000'],addresses[5],root/'master.log')
     sdk=None
     def call(tool,address,*args):

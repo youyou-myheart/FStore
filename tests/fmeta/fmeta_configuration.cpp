@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "fmeta/fmeta_runtime.hpp"
 #include "common/config/fconfig_delta.hpp"
 #include "support/unit.hpp"
@@ -27,7 +28,7 @@ wire::Topology topology() {
     auto* layout = value.mutable_metadata(); layout->set_bucket_count(16); layout->set_capacity(1048576);
     for (unsigned i = 0; i < 5; ++i) layout->add_voter_endpoints("127.0.0.1:" + std::to_string(19200 + i));
     for (unsigned i = 0; i < 2; ++i) {
-        auto* shard = layout->add_shards(); shard->set_id(i + 1); shard->set_root_chunk_id("root-" + std::to_string(i));
+        auto* shard = layout->add_shards(); shard->set_id(i + 1); shard->set_root_chunk_id(chunkstore::metaspace::root(shard->id()));
         auto* range = shard->add_buckets(); range->set_begin(i * 8); range->set_end((i + 1) * 8);
         shard->add_fmeta_ids("m0"); shard->add_fmeta_ids("m1");
     }
@@ -93,10 +94,16 @@ void scheduling_configuration_cas_and_restart() {
     master::Store restarted(directory.path);
     check(listing(restarted).SerializeAsString() == committed, "scheduler configuration/drain lost on restart");
 }
+void set_snapshot_envelope(meta::wire::PushConfigurationRequest& push) {
+    const chunkstore::config_sync::Image image(push.snapshot());
+    push.set_protocol_version(1);
+    push.set_configuration_revision(image.snapshot.revision());
+    push.set_configuration_checksum(image.checksum);
+}
 meta::wire::PushConfigurationRequest request(master::Store& store) {
     store.enable_fha_blob_catalog(); store.enable_fha_configuration("master-layout");
     meta::wire::PushConfigurationRequest result; *result.mutable_snapshot() = store.configuration_seed();
-    store.apply_configuration(result.snapshot()); store.list(*result.mutable_observations()); return result;
+    store.apply_configuration(result.snapshot()); store.list(*result.mutable_observations()); set_snapshot_envelope(result); return result;
 }
 void runtime_budget_update() {
     Directory directory; master::Store source(directory.path / "source");
@@ -108,7 +115,7 @@ void runtime_budget_update() {
     auto next = push; next.mutable_snapshot()->set_revision(push.snapshot().revision() + 1);
     auto* layout = next.mutable_snapshot()->mutable_topology()->mutable_metadata();
     layout->set_fsm_byte_limit(1000000); layout->set_proposal_byte_limit(65536); layout->set_checkpoint_interval_ms(1000);
-    *next.mutable_observations()->mutable_topology() = next.snapshot().topology();
+    *next.mutable_observations()->mutable_topology() = next.snapshot().topology(); set_snapshot_envelope(next);
     runtime.push(next, result); check(result.ready(), "runtime policy update stopped serving");
     {
         meta::Runtime::Call call(runtime);
@@ -132,12 +139,14 @@ void push_version_identity_and_restart() {
         runtime.push(push, status); check(status.ready() && status.local_shards_size() == 2, "multiple shards not installed");
         { meta::Runtime::Call call(runtime); }
         runtime.push(push, status); check(status.ready(), "idempotent push failed");
-        auto wrong = push; wrong.mutable_snapshot()->mutable_topology()->set_cluster_id("wrong");
+        auto wrong = push; wrong.clear_protocol_version();
+        unit::expect<master::Error>([&] { runtime.push(wrong, status); });
+        wrong = push; wrong.mutable_snapshot()->mutable_topology()->set_cluster_id("wrong");
         unit::expect<master::Error>([&] { runtime.push(wrong, status); });
         wrong = push; wrong.mutable_observations()->mutable_topology()->set_revision(100);
         unit::expect<master::Error>([&] { runtime.push(wrong, status); });
         wrong = push; wrong.mutable_snapshot()->mutable_topology()->mutable_fmetas(0)->set_disabled(true);
-        *wrong.mutable_observations()->mutable_topology() = wrong.snapshot().topology();
+        *wrong.mutable_observations()->mutable_topology() = wrong.snapshot().topology(); set_snapshot_envelope(wrong);
         unit::expect<master::Error>([&] { runtime.push(wrong, status); }); // same version, different content
         std::this_thread::sleep_for(std::chrono::milliseconds(550)); runtime.status(status);
         check(!status.ready(), "expired topology still authorizes service");
@@ -145,7 +154,7 @@ void push_version_identity_and_restart() {
         runtime.push(push, status); check(status.ready(), "refresh did not reopen service");
         auto newer = push; newer.mutable_snapshot()->set_revision(2);
         newer.mutable_snapshot()->mutable_topology()->mutable_fmetas(0)->set_endpoint("127.0.0.1:19999");
-        *newer.mutable_observations()->mutable_topology() = newer.snapshot().topology();
+        *newer.mutable_observations()->mutable_topology() = newer.snapshot().topology(); set_snapshot_envelope(newer);
         runtime.push(newer, status);
         check(!status.ready() && status.local_shards().empty(), "old endpoint retained ownership");
         unit::expect<master::Error>([&] { runtime.push(push, status); });
@@ -153,11 +162,11 @@ void push_version_identity_and_restart() {
     }
     meta::Runtime restarted(directory.path / "meta", "m0", "test-cluster", "127.0.0.1:19999");
     restarted.status(status); check(!status.ready(), "backup authorized restarted runtime");
-    auto old = push; old.mutable_snapshot()->set_revision(1);
+    auto old = push; old.mutable_snapshot()->set_revision(1); set_snapshot_envelope(old);
     unit::expect<master::Error>([&] { restarted.push(old, status); });
     restarted.push(push, status); check(status.ready(), "same committed version did not restore backup");
     push.mutable_snapshot()->set_revision(3); push.mutable_snapshot()->mutable_topology()->mutable_fmetas(0)->set_disabled(true);
-    *push.mutable_observations()->mutable_topology() = push.snapshot().topology();
+    *push.mutable_observations()->mutable_topology() = push.snapshot().topology(); set_snapshot_envelope(push);
     restarted.push(push, status); check(!status.ready(), "disabled runtime accepted data calls");
 }
 void delta_order_retry_and_restart() {
@@ -169,9 +178,9 @@ void delta_order_retry_and_restart() {
     cfg::Image second(value);
     value.set_revision(3); value.mutable_topology()->mutable_fmetas(1)->set_disabled(false);
     cfg::Image third(value);
-    auto full = cfg::prepare(first, nullptr, false, initial.observations());
-    auto delta = cfg::prepare(second, &first, true, initial.observations());
-    auto future = cfg::prepare(third, &second, true, initial.observations());
+    auto full = cfg::prepare(first, nullptr, initial.observations());
+    auto delta = cfg::prepare(second, &first, initial.observations());
+    auto future = cfg::prepare(third, &second, initial.observations());
     check(delta.has_delta() && future.has_delta(), "fixture did not select delta");
     meta::wire::MetaStatus status;
     {
@@ -186,7 +195,7 @@ void delta_order_retry_and_restart() {
         runtime.push(delta, status); check(cfg::acknowledged(second, status) && status.delta_pushes() == 2, "lost ACK retry not idempotent");
         runtime.push(future, status); check(cfg::acknowledged(third, status), "contiguous delta failed");
         runtime.push(delta, status); check(status.need_snapshot() && status.configuration_revision() == 3, "old delta rolled back state");
-        auto refresh = cfg::prepare(third, &third, true, initial.observations());
+        auto refresh = cfg::prepare(third, &third, initial.observations());
         runtime.push(refresh, status); check(status.refresh_pushes() == 1 && status.ready(), "idle refresh failed");
         const auto bytes = status.sync_bytes();
         std::this_thread::sleep_for(std::chrono::milliseconds(550));
@@ -194,10 +203,10 @@ void delta_order_retry_and_restart() {
         runtime.push(refresh, status); check(status.ready() && status.refresh_pushes() == 2, "valid refresh did not renew config");
     }
     meta::Runtime restarted(directory.path / "meta", "m0", "test-cluster", "127.0.0.1:19100");
-    restarted.push(cfg::prepare(third, &third, true, initial.observations()), status);
+    restarted.push(cfg::prepare(third, &third, initial.observations()), status);
     check(status.need_snapshot() && !status.ready(), "backup authorized refresh after restart");
     restarted.push(future, status); check(status.need_snapshot(), "restart accepted missing delta base");
-    restarted.push(cfg::prepare(third, nullptr, true, initial.observations()), status);
+    restarted.push(cfg::prepare(third, nullptr, initial.observations()), status);
     check(status.ready() && cfg::acknowledged(third, status) && status.full_pushes() == 1, "full fallback failed after restart");
 }
 
@@ -222,7 +231,7 @@ void concurrent_worker_reassignment() {
                 if (assigned) shard.add_fmeta_ids("m0");
                 shard.add_fmeta_ids("m1");
             }
-            *push.mutable_observations()->mutable_topology() = *topology;
+            *push.mutable_observations()->mutable_topology() = *topology; set_snapshot_envelope(push);
             meta::wire::MetaStatus status; runtime.push(push, status);
             check(status.ready() == assigned && status.local_shards_size() == (assigned ? 2 : 0), "reassignment exposed incomplete worker startup");
             if (assigned) { meta::Runtime::Call call(runtime); }

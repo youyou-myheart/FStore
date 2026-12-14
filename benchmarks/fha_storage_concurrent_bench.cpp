@@ -1,3 +1,4 @@
+#include "common/metaspace.hpp"
 // Independent metadata append+Stat streams, with real fsync on every append.
 // Usage: fha_storage_concurrent_bench [threads=8] [operations/thread=256]
 #include "fha/fha_storage.hpp"
@@ -23,12 +24,12 @@ int main(int argc, char** argv) {
         double seconds = 0;
         {
             chunkstore::fha::FileReplica file(name, true);
-            for (unsigned i = 0; i < threads; ++i) file.create_journal("bench-" + std::to_string(i), bytes * operations);
+            for (unsigned i = 0; i < threads; ++i) file.create_journal(chunkstore::ChunkId{1, 255, i}.str(), bytes * operations);
             std::barrier start(threads + 1);
             std::vector<std::thread> workers;
             for (unsigned i = 0; i < threads; ++i) workers.emplace_back([&, i] {
                 // Payload and latency samples are allocated/freed by this worker.
-                const auto id = "bench-" + std::to_string(i);
+                const auto id = chunkstore::ChunkId{1, 255, i}.str();
                 std::string data(bytes, 'v'); data.replace(0, 4, "FJM1");
                 std::vector<double> latency; latency.reserve(operations);
                 try { file.head(id); } catch (...) { results[i].error = std::current_exception(); }

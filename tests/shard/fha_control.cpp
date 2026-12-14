@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "shard/fha_control.hpp"
 #include "fha/fha_storage.hpp"
 #include "support/unit.hpp"
@@ -26,7 +27,7 @@ control::Config valid() {
     control::Config config; config.set_node_id("master-a"); config.set_bucket_count(16);
     for (int i = 0; i < 5; ++i) config.add_meta_endpoints("127.0.0.1:" + std::to_string(8100 + i));
     for (unsigned i = 0; i < 2; ++i) {
-        auto* shard = config.add_shards(); shard->set_id(i + 1); shard->set_root_chunk_id("root." + std::to_string(i + 1));
+        auto* shard = config.add_shards(); shard->set_id(i + 1); shard->set_root_chunk_id(chunkstore::metaspace::root(shard->id()));
         auto* range = shard->add_buckets(); range->set_begin(i * 8); range->set_end((i + 1) * 8);
     }
     return config;
@@ -111,13 +112,14 @@ void explicit_boundaries_and_optional_defaults() {
     config.set_capacity(1024); config.set_rpc_timeout_ms(1);
     config.set_heartbeat_interval_ms(1); config.set_election_timeout_ms(10);
     config.set_automatic_election(true); config.set_kv_fsm(true);
-    config.mutable_shards(0)->set_root_chunk_id(std::string(128, 'r'));
-    config.mutable_shards(0)->set_id(0); config.mutable_shards(1)->set_id(UINT32_MAX);
+    config.mutable_shards(0)->set_root_chunk_id(chunkstore::metaspace::root(0));
+    config.mutable_shards(1)->set_root_chunk_id(chunkstore::metaspace::root(chunkstore::ChunkId::max_shard));
+    config.mutable_shards(0)->set_id(0); config.mutable_shards(1)->set_id(chunkstore::ChunkId::max_shard);
     save(path, config);
     const auto small = chunkstore::fha::load_control_config(path);
     check(small.capacity() == 1024 && small.rpc_timeout_ms() == 1 && small.heartbeat_interval_ms() == 1 &&
-          small.election_timeout_ms() == 10 && small.shards(0).id() == 0 && small.shards(1).id() == UINT32_MAX,
-          "valid minimum or uint32 shard IDs rejected");
+          small.election_timeout_ms() == 10 && small.shards(0).id() == 0 && small.shards(1).id() == chunkstore::ChunkId::max_shard,
+          "valid minimum or 20-bit shard IDs rejected");
 
     config.set_capacity(chunkstore::fha::max_chunk_bytes); config.set_rpc_timeout_ms(60000);
     config.set_heartbeat_interval_ms(60000); config.set_election_timeout_ms(3600000);
@@ -144,7 +146,7 @@ void pool_size_and_shard_count_limits() {
     Directory root; const auto path = root.path / "fha.pbtxt";
     auto config = valid(); config.clear_shards(); config.set_bucket_count(256);
     for (unsigned i = 0; i < 256; ++i) {
-        auto* shard = config.add_shards(); shard->set_id(i); shard->set_root_chunk_id("root-" + std::to_string(i));
+        auto* shard = config.add_shards(); shard->set_id(i); shard->set_root_chunk_id(chunkstore::metaspace::root(shard->id()));
         auto* range = shard->add_buckets(); range->set_begin(i); range->set_end(i + 1);
     }
     save(path, config);
@@ -156,7 +158,7 @@ void pool_size_and_shard_count_limits() {
     unit::expect<std::invalid_argument>([&] { chunkstore::fha::load_control_config(path); });
 
     config = valid(); config.clear_shards(); config.set_bucket_count(UINT32_MAX);
-    auto* single = config.add_shards(); single->set_id(1); single->set_root_chunk_id("large-pool");
+    auto* single = config.add_shards(); single->set_id(1); single->set_root_chunk_id(chunkstore::metaspace::root(1));
     range = single->add_buckets(); range->set_begin(0); range->set_end(UINT32_MAX);
     save(path, config);
     check(chunkstore::fha::load_control_config(path).bucket_count() == UINT32_MAX,

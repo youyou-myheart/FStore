@@ -27,7 +27,7 @@ public:
         auto* blob = response->mutable_blob();
         blob->set_seq_id(sequence); blob->set_space_id(3); blob->set_start_cursor(10);
         for (unsigned i = 0; i < request->preallocate_chunks(); ++i) {
-            const chunkstore::ChunkId id{sequence, 3, chunkstore::unhash_chunk_index(10 + i)};
+            const auto id = chunkstore::ChunkId(sequence, 3, chunkstore::unhash_index56(10 + i));
             auto* route = response->add_chunks(); route->set_chunk_id(id.str());
             auto* space = route->mutable_space(); space->set_name("logs"); space->set_id(3);
             space->set_total_pgs(chunkstore::global_pg_count); space->set_bound_pgs(200);

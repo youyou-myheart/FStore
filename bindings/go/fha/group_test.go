@@ -70,8 +70,10 @@ func (f *journal) state() ([]byte, uint64, uint64) {
 }
 
 func TestInvalidOptions(t *testing.T) {
-	valid := Options{Group: "app", NodeID: "go1", Voters: [5]string{"127.0.0.1:6001", "127.0.0.1:6002", "127.0.0.1:6003", "127.0.0.1:6004", "127.0.0.1:6005"}}
+	valid := Options{ShardID: 1, Group: "app", NodeID: "go1", Voters: [5]string{"127.0.0.1:6001", "127.0.0.1:6002", "127.0.0.1:6003", "127.0.0.1:6004", "127.0.0.1:6005"}}
 	for _, modify := range []func(*Options){
+		func(o *Options) { o.ShardID = 0 }, func(o *Options) { o.ShardID = 1 << 20 },
+		func(o *Options) { o.Master = "127.0.0.1:18000" }, func(o *Options) { o.Provision = true },
 		func(o *Options) { o.Group = "bad/name" }, func(o *Options) { o.NodeID = "one\x00two" },
 		func(o *Options) { o.Voters[4] = o.Voters[0] }, func(o *Options) { o.Voters[4] = "127.0.0.1:06001" },
 		func(o *Options) { o.Voters[3] = "" }, func(o *Options) { o.RPCTimeout = -time.Second },
@@ -90,6 +92,40 @@ func TestInvalidOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestReadTermWindow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := &leaseWindow{Term{9, 0}, 100, 200}
+	if w.valid(-1) || w.valid(99) || !w.valid(100) || !w.valid(199) || w.valid(200) {
+		t.Fatal("invalid lease boundaries")
+	}
+	// There is no owner goroutine. Even an empty or full owner queue must
+	// not prevent an independent read during a valid local lease.
+	g := &Group{queue: make(chan request)}
+	now := bootTimeNS()
+	if now < 0 {
+		t.Fatal("could not read lease clock")
+	}
+	w.sent, w.deadline = now, now+int64(time.Second)
+	g.window.Store(w)
+	if got, err := g.ReadTerm(ctx); err != nil || got != w.term {
+		t.Fatal(got, err)
+	}
+	g.window.Store(&leaseWindow{w.term, 0, now})
+	if _, err := g.ReadTerm(ctx); !errors.Is(err, ErrBusy) {
+		t.Fatal("expired snapshot bypassed ordered inspection", err)
+	}
+	g.window.Store(w)
+	cancel()
+	if _, err := g.ReadTerm(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	g.closed = true
+	if _, err := g.ReadTerm(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+}
+
 func TestQueueLimits(t *testing.T) {
 	g := Group{queue: make(chan request, 1)}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -175,7 +211,8 @@ func endpoints(t *testing.T, name string) Options {
 	if len(servers) != 5 {
 		t.Fatal(servers)
 	}
-	o := Options{Group: name, NodeID: "candidate-a"}
+	ids := map[string]uint32{"sdk-journal": 1, "sdk-drain": 2, "sdk-apply-error": 3, "sdk-voters": 4}
+	o := Options{ShardID: ids[name], Group: name, NodeID: "candidate-a"}
 	copy(o.Voters[:], servers)
 	return o
 }
@@ -187,6 +224,13 @@ func TestOneboxApplication(t *testing.T) {
 	a := openTest(t, o, primary)
 	check(t, a.Bootstrap(ctx))
 	check(t, a.Campaign(ctx))
+	first, err := a.ReadTerm(ctx)
+	check(t, err)
+	status, err := a.Status(ctx)
+	check(t, err)
+	if first != (Term{status.ConfigEpoch, status.Slot}) || !status.Readable {
+		t.Fatal("initial lease disagrees with ordered status", first, status)
+	}
 	if err := a.Bootstrap(ctx); err == nil {
 		t.Fatal("existing history overwritten")
 	}
@@ -254,7 +298,13 @@ func TestOneboxApplication(t *testing.T) {
 	if v := <-b.ProposeInTermAsync(ctx, Term{s.ConfigEpoch, s.Slot}, []byte("after takeover")); v.Err != nil || v.LSN != batch+2 {
 		t.Fatal(v)
 	}
+	if got, err := b.ReadTerm(ctx); err != nil || got != (Term{s.ConfigEpoch, s.Slot}) || got == first {
+		t.Fatal("takeover did not advance the lease term", got, err)
+	}
 	check(t, b.StepDown(ctx))
+	if _, err := b.ReadTerm(ctx); !errors.Is(err, ErrNotLeader) {
+		t.Fatal("retained lease after step-down", err)
+	}
 	if _, err := b.Propose(ctx, []byte("old writer")); !errors.Is(err, ErrNotLeader) {
 		t.Fatal(err)
 	}
@@ -300,6 +350,9 @@ func TestOneboxCancellationAndClose(t *testing.T) {
 	case <-f.entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Apply never entered")
+	}
+	if g.window.Load() != nil {
+		t.Fatal("lease still published while FSM apply is paused")
 	}
 	cancelSent()
 	queued, cancelQueued := context.WithCancel(ctx)
@@ -354,6 +407,9 @@ func TestOneboxApplyFailure(t *testing.T) {
 	if s, err := a.Status(ctx); err != nil || s.Leader || s.Readable || s.AppliedLSN != 0 {
 		t.Fatal(s, err)
 	}
+	if _, err := a.ReadTerm(ctx); !errors.Is(err, ErrNotLeader) {
+		t.Fatal("retained lease after Apply failure", err)
+	}
 	check(t, a.Close())
 	o.NodeID = "another"
 	recovered := &journal{}
@@ -397,6 +453,9 @@ func TestOneboxQuorum(t *testing.T) {
 	if s, err := a.Status(ctx); err != nil || s.Leader || s.Readable {
 		t.Fatal("minority still serving", s, err)
 	}
+	if _, err := a.ReadTerm(ctx); !errors.Is(err, ErrNotLeader) {
+		t.Fatal("retained lease after quorum loss", err)
+	}
 	check(t, a.Close())
 	o.NodeID = "alternate"
 	o.AutoElection = true
@@ -421,5 +480,34 @@ func TestOneboxQuorum(t *testing.T) {
 	got, lsn, _ := recovered.state()
 	if lsn < 1 || !bytes.HasPrefix(got, []byte("\x00\x00\x00\x06quorum")) {
 		t.Fatal("missing acknowledged command", got)
+	}
+}
+
+// Model an inspection whose reply was ready before the caller was scheduled.
+// A positive but stale Status must never authorize data from that old term.
+func TestReadTermRevalidatesOrderedReply(t *testing.T) {
+	for _, renewed := range []bool{false, true} {
+		g := &Group{queue: make(chan request, 1)}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		go func(publish bool) {
+			select {
+			case r := <-g.queue:
+				if publish {
+					now := bootTimeNS()
+					g.window.Store(&leaseWindow{Term{4, 7}, now, now + int64(time.Second)})
+				}
+				g.finish(r, Result{status: Status{Leader: true, Readable: true, ConfigEpoch: 4, Slot: 6}})
+			case <-ctx.Done():
+			}
+		}(renewed)
+		got, err := g.ReadTerm(ctx)
+		cancel()
+		if renewed {
+			if err != nil || got != (Term{4, 7}) {
+				t.Fatal("failed to check live term", got, err)
+			}
+		} else if !errors.Is(err, ErrNoLease) {
+			t.Fatal("accepted a stale positive Status", got, err)
+		}
 	}
 }

@@ -105,7 +105,7 @@ struct ReplicaReply {
 struct ReplicaReadResult {
     std::string endpoint;
     butil::IOBuf data;
-    // Legacy immutable flag: true for both user Freeze and repair Seal.
+    // Derived from state: true for both user Freeze and repair Seal.
     std::optional<bool> frozen;
     std::exception_ptr error; // Per-replica failure; data is empty and state unset.
     std::optional<State> state;

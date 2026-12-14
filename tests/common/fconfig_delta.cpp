@@ -51,9 +51,9 @@ void roundtrip_and_size() {
     check(cfg::apply(base, *delta).SerializeAsString() == target.bytes, "nested patch differs from full snapshot");
     check(delta->ByteSizeLong() < target.bytes.size() / 20, "sparse change retransmitted large PG list");
     wire::ListResponse observations;
-    auto request = cfg::prepare(target, &base, true, observations);
+    auto request = cfg::prepare(target, &base, observations);
     check(request.has_delta() && !request.has_snapshot() && !request.observations().has_topology(), "delta sent duplicate topology");
-    auto refresh = cfg::prepare(target, &target, true, observations);
+    auto refresh = cfg::prepare(target, &target, observations);
     check(!refresh.has_snapshot() && !refresh.has_delta() && refresh.ByteSizeLong() < 64, "idle round retransmitted config");
     std::cout << "sparse fixture: full=" << target.bytes.size() << " delta=" << delta->ByteSizeLong() << " refresh=" << refresh.ByteSizeLong() << " bytes\n";
     for (const std::function<void(wire::ConfigurationSnapshot&)>& change : std::vector<std::function<void(wire::ConfigurationSnapshot&)>>{
@@ -88,14 +88,12 @@ void failures_atomic_and_fallback() {
     unit::expect<std::invalid_argument>([&] { cfg::apply(base, bad); });
     check(base.bytes == original && base.snapshot.SerializeAsString() == original, "rejected patch mutated base");
     wire::ListResponse observations;
-    check(cfg::prepare(target, nullptr, true, observations).has_snapshot(), "missing base not full");
-    auto legacy = cfg::prepare(target, &base, false, observations);
-    check(legacy.has_snapshot() && legacy.observations().has_topology(), "old peer cannot read full push");
+    check(cfg::prepare(target, nullptr, observations).has_snapshot(), "missing base not full");
     auto unknown = target.snapshot; unknown.GetReflection()->MutableUnknownFields(&unknown)->AddVarint(100, 42);
-    check(cfg::prepare(cfg::Image(unknown), &base, true, observations).has_snapshot(), "unknown schema fields not full fallback");
+    check(cfg::prepare(cfg::Image(unknown), &base, observations).has_snapshot(), "unknown schema fields not full fallback");
     wire::ConfigurationSnapshot empty; empty.set_revision(1);
     cfg::Image tiny(empty); empty.set_revision(2); cfg::Image tiny_next(empty);
-    check(cfg::prepare(tiny_next, &tiny, true, observations).has_snapshot(), "larger delta not replaced with full");
+    check(cfg::prepare(tiny_next, &tiny, observations).has_snapshot(), "larger delta not replaced with full");
 }
 void history_and_ack() {
     cfg::History history(2, 1024 * 1024); auto first = history.remember(fixture());
@@ -108,7 +106,7 @@ void history_and_ack() {
     current = state; current.set_layout_identity("different"); unit::expect<std::invalid_argument>([&] { history.remember(current); });
     cfg::History byte_bound(16, 1); auto image = byte_bound.remember(fixture()); std::weak_ptr<const cfg::Image> old = image;
     image.reset(); byte_bound.remember(state); check(old.expired(), "byte budget ignored");
-    cfg::wire::MetaStatus response; response.mutable_status(); response.set_supports_delta(true);
+    cfg::wire::MetaStatus response; response.mutable_status();
     response.set_configuration_revision(state.revision()); response.set_configuration_checksum(latest->checksum);
     check(cfg::acknowledged(*latest, response), "matching ACK rejected");
     response.set_need_snapshot(true); check(!cfg::acknowledged(*latest, response), "resync request advanced ACK");

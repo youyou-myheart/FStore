@@ -4,6 +4,13 @@
 namespace fmaster_test {
 namespace master = chunkstore::master;
 namespace wire = fstore::master::v1;
+inline void admit_writes(wire::HeartbeatReport& report) {
+    auto* capacity = report.mutable_storage_capacity();
+    capacity->set_healthy(true);
+    capacity->set_write_allowed(true);
+    capacity->set_total_bytes(1000000);
+    capacity->set_available_bytes(800000);
+}
 inline void node(master::Store& store, unsigned id, const std::string& dc) {
     wire::SetServerRequest server;
     server.set_id("s" + std::to_string(id));
@@ -26,6 +33,7 @@ inline void node(master::Store& store, unsigned id, const std::string& dc) {
     observed->set_total_bytes(1000000);
     observed->set_free_bytes(900000);
     observed->set_available_bytes(800000);
+    fmaster_test::admit_writes(report);
     store.record_heartbeat(report);
 }
 

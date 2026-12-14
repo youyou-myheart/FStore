@@ -121,6 +121,10 @@ public:
         complete(done, response, [&] { store_.create_space(*request, *response); });
     }
 
+    void ResolveFHA(google::protobuf::RpcController*, const wire::ResolveFHARequest* request,
+                    wire::ResolveFHAResponse* response, google::protobuf::Closure* done) override {
+        complete(done, response, [&] { store_.resolve_fha(*request, *response); });
+    }
     void CreatePool(google::protobuf::RpcController*, const wire::CreatePoolRequest* request,
                     wire::PoolResponse* response, google::protobuf::Closure* done) override {
         complete(done, response, [&] { store_.create_pool(*request, *response); });

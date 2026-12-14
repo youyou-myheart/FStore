@@ -13,19 +13,15 @@ inline rpc::v1::CloseReason close_reason(State state) {
     throw std::invalid_argument("invalid chunk state");
 }
 template<class Message> void set_wire_state(Message& message, State state) {
-    message.set_frozen(is_closed(state)); // Legacy field means immutable, not who closed it.
     message.set_close_reason(close_reason(state));
 }
 template<class Message> State wire_state(const Message& message) {
-    if (!message.has_close_reason()) return message.frozen() ? State::Frozen : State::Open;
-    State state;
+    if (!message.has_close_reason()) throw std::invalid_argument("missing chunk close reason");
     switch (message.close_reason()) {
-    case rpc::v1::NOT_CLOSED: state = State::Open; break;
-    case rpc::v1::USER_FREEZE: state = State::Frozen; break;
-    case rpc::v1::PG_REPAIR: state = State::Sealed; break;
+    case rpc::v1::NOT_CLOSED: return State::Open;
+    case rpc::v1::USER_FREEZE: return State::Frozen;
+    case rpc::v1::PG_REPAIR: return State::Sealed;
     default: throw std::invalid_argument("unknown chunk close reason");
     }
-    if (message.frozen() != is_closed(state)) throw std::invalid_argument("inconsistent frozen flag and close reason");
-    return state;
 }
 }

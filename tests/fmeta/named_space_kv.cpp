@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "support/fmaster_fixture.hpp"
 #include "support/lease_clock.hpp"
 #include "fmeta/fmeta_shard.hpp"
@@ -6,6 +7,7 @@
 #include "kv/replicated_kv.hpp"
 #include "kv/coordination.hpp"
 #include "common/routing/space_shard.hpp"
+#include "common/metaspace.hpp"
 #include "support/unit.hpp"
 #include "support/paused_replica.hpp"
 #include <array>
@@ -53,7 +55,7 @@ struct Worker {
     kv::DB db;
     meta::Shard shard;
     Worker(std::vector<std::shared_ptr<fha::Replica>> replicas, const master::Store& store, unsigned id, unsigned space, bool fresh, std::optional<std::uint64_t> pool = std::nullopt, fha::LeaseClock* clock = nullptr, meta::DedupOptions dedup = {}, std::shared_ptr<meta::BlobFreezer> freezer = {})
-        : instance(std::move(replicas), "root-" + std::to_string(id), fresh ? "primary" : "follower", fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), clock),
+        : instance(std::move(replicas), chunkstore::metaspace::root(id), fresh ? "primary" : "follower", fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), clock),
           db(instance), shard(db, store, id, 0, {}, "named-" + std::to_string(id), 2, space, pool, std::move(dedup), std::move(freezer)) {
         if (fresh) { instance.bootstrap(); instance.campaign(); } else instance.catch_up();
     }
@@ -445,18 +447,11 @@ void dedup_expiration_is_replicated_and_atomic() {
     a.shard.get_kv(get, value); check(value.value() == "v3", "dedup GC deleted user data");
 }
 
-void legacy_dedup_gets_a_full_retention_window() {
+void permanent_dedup_has_no_expiration() {
     Fixture f; const auto pool = f.create("logs", 1); const auto id = pool.shard_ids(0);
     std::uint64_t now = 10000;
-    Worker a(f.replicas, f.store, id, pool.space_id(), true, pool.id(), &f.clock, {1000, [&] { return now; }});
-    a.db.Put("fmaster/request/legacy", "legacy-response");
-    check(a.shard.collect_expired_requests() == 0 && a.db.Get("fmaster/request/legacy").has_value(), "backfill expired a legacy token immediately");
-    now = 10999; check(a.shard.collect_expired_requests() == 0, "backfilled token expired early");
-    a.instance.snapshot();
-    Worker b(f.replicas, f.store, id, pool.space_id(), false, pool.id(), &f.clock, {1000, [&] { return now; }});
-    a.instance.step_down(); b.instance.campaign(); now = 11000;
-    check(b.shard.collect_expired_requests() == 1 && !b.db.Get("fmaster/request/legacy"), "backfilled expiry lost on snapshot/takeover");
-    meta::Shard permanent(b.db, f.store, id, 0, {}, "named-" + std::to_string(id), 2, pool.space_id(), pool.id(), {0, [&] { return now; }});
+    Worker b(f.replicas, f.store, id, pool.space_id(), true, pool.id(), &f.clock, {0, [&] { return now; }});
+    auto& permanent = b.shard;
     mw::KVPutRequest put; put.set_pool("logs"); put.set_key("item"); put.set_value("v"); put.set_request_id("permanent");
     mw::KVWriteResponse first, second; permanent.put_kv(put, first); now += 1000000000;
     permanent.collect_expired_requests(); permanent.put_kv(put, second);
@@ -486,9 +481,7 @@ void atomic_space_resources_and_retry() {
     unit::expect<master::Error>([&] { f.create("logs", 3); });
     unit::expect<master::Error>([&] { f.create("logs", 4, "different"); });
     unit::expect<master::Error>([&] { f.create("bad", 0); });
-    unit::expect<master::Error>([&] { f.create("bad", 251); });
-    auto old = creation("deprecated", wire::PlacementPolicy::SINGLE_DATACENTER); old.set_shard_count(4); wire::SpaceResponse ignored;
-    unit::expect<master::Error>([&] { f.store.create_space(old, ignored); });
+    unit::expect<master::Error>([&] { f.create("bad", chunkstore::ChunkId::max_shard + 1); });
     wire::CreatePoolRequest invalid; invalid.set_name("bad"); invalid.set_space("missing"); invalid.set_shard_count(1); wire::PoolResponse reply;
     unit::expect<master::Error>([&] { f.store.create_pool(invalid, reply); });
     invalid.set_space("metaspace"); unit::expect<master::Error>([&] { f.store.create_pool(invalid, reply); });
@@ -502,6 +495,41 @@ void atomic_space_resources_and_retry() {
 
 wire::CreateBlobRequest blob_request(const std::string& name) {
     wire::CreateBlobRequest r; r.set_pool("logs"); r.set_blob_name(name); r.set_preallocate_chunks(3); r.set_request_id("create-" + name); return r;
+}
+void managed_shards_and_retries() {
+    Fixture f;
+    wire::ResolveFHARequest request; request.set_name("vecdb");
+    for (unsigned i = 0; i < 5; ++i) request.add_voters("127.0.0.1:" + std::to_string(19100 + i));
+    wire::ResolveFHAResponse result;
+    unit::expect<master::Error>([&] { f.store.resolve_fha(request, result); });
+    request.set_create(true);
+    f.replication.lost = true;
+    unit::expect<master::Error>([&] { f.store.resolve_fha(request, result); });
+    f.store.apply_configuration(f.replication.saved); f.replication.lost = false;
+    const auto commits = f.replication.calls;
+    f.store.resolve_fha(request, result);
+    check(commits == f.replication.calls && result.shard_id() == 1 &&
+          result.root_chunk_id() == chunkstore::metaspace::root(1), "ambiguous registration reused Shard");
+    auto pool = f.create("wide", 257);
+    check(pool.shard_ids(0) == 2 && pool.shard_ids(256) == 258, "Pool and external FHA overlap");
+    request.set_name("next"); f.store.resolve_fha(request, result);
+    check(result.shard_id() == 259, "external group reused a Pool Shard");
+    request.set_voters(0, "127.0.0.1:9000");
+    unit::expect<master::Error>([&] { f.store.resolve_fha(request, result); });
+    const auto high = pool.shard_ids(256);
+    std::string name;
+    for (unsigned n = 0; ; ++n) {
+        name = "wide-" + std::to_string(n);
+        if (meta::name_shard(pool, name) == high) break;
+    }
+    auto& w = f.worker(pool, high);
+    auto create = blob_request(name); create.set_pool(pool.name());
+    wire::CreateBlobResponse made; w.shard.create_blob(create, made);
+    check(made.blob().seq_id() == chunkstore::ChunkId::sequence(high, 1), "high Shard ID truncated");
+    for (const auto& route : made.chunks()) {
+        const auto id = chunkstore::ChunkId::parse(route.chunk_id());
+        check(id.shard_id() == high && id.local_sequence() == 1 && id.pg() == route.pg().id(), "packed Shard route");
+    }
 }
 void named_blobs_and_namespace_isolation() {
     Fixture f; auto space = f.create(); auto& owner = f.owner(space, "photo.jpg");
@@ -661,6 +689,7 @@ void pool_picker_balances_creates_extensions_and_retries() {
         report.set_config_revision(configuration.topology().revision());
         for (const auto& d : server.disks()) { auto* disk = report.add_disks(); disk->set_id(d.id()); disk->set_path(d.path()); disk->set_healthy(true);
             disk->set_total_bytes(1000000); disk->set_free_bytes(900000); disk->set_available_bytes(800000); }
+        fmaster_test::admit_writes(report);
         renewed.record_heartbeat(report);
     }
     Worker successor(f.replicas, renewed, meta::name_shard(pool, name), pool.space_id(), false, pool.id(), &f.clock);
@@ -702,7 +731,8 @@ int main() { return unit::run({{"live handoff atomically commits length and ACK"
     {"Freeze rejects replies from an old PG epoch",freeze_rechecks_pg_epoch_before_publish},
     {"Freeze boundary survives checkpoint and takeover",freeze_checkpoint_restores_boundary_and_revision},
     {"handoff validation and Freeze race remain atomic",handoff_rejects_invalid_execution_and_racing_freeze},
-    {"queued KV rows and exact dedup LSN", queued_kv_rows_and_exact_dedup_lsn},{"legacy dedup migration and permanent retention", legacy_dedup_gets_a_full_retention_window}, {"replicated dedup expiration and failed quorum", dedup_expiration_is_replicated_and_atomic}, {"Blob precheck and KV double check without storage IO", blob_precheck_and_kv_double_check}, {"legacy named Space remains readable", legacy_named_space_keeps_its_namespace}, {"atomic Pool/Shard allocation and retries", atomic_space_resources_and_retry},
+    {"queued KV rows and exact dedup LSN", queued_kv_rows_and_exact_dedup_lsn},{"permanent dedup retention", permanent_dedup_has_no_expiration}, {"replicated dedup expiration and failed quorum", dedup_expiration_is_replicated_and_atomic}, {"Blob precheck and KV double check without storage IO", blob_precheck_and_kv_double_check}, {"legacy named Space remains readable", legacy_named_space_keeps_its_namespace}, {"atomic Pool/Shard allocation and retries", atomic_space_resources_and_retry},
+    {"shared 20-bit FHA allocator and lost acknowledgements", managed_shards_and_retries},
     {"Pool picker: shared Space, retries and takeover", pool_picker_balances_creates_extensions_and_retries},
     {"named Blob routing and user namespace isolation", named_blobs_and_namespace_isolation},
     {"binary KV, atomic batches, pagination, follower and failover", kv_batches_binary_paging_and_failover},

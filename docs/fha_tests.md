@@ -43,7 +43,7 @@ ctest --test-dir build -R '^(fha_control_rpc|fha_lease_onebox)$' --output-on-fai
 | 选主计时 | `tests/fha/fha_lease.cpp` | 启动等待、精确超时边界、重复/倒退进度、日志滚动、729 组进度顺序、截止时间和时长溢出 |
 | 配置 | `tests/shard/fha_control.cpp` | 默认值、合法边界、端点和桶映射、40 组非法配置、异常文件 |
 | bRPC | `tests/fha/fha_storage_rpc.cpp`、`tests/shard/fha_control_rpc.cpp` | 响应协议校验、错误码、二进制 KV、shard 隔离、follower apply、快照接管、旧模式及失去多数派 |
-| Blob 预规划与模式保护 | `tests/common/fmaster_blob_planner.cpp` | 零/多 Chunk 预规划不消耗旧序号、失败不修改结果和目录、健康/repair 检查、Space/PG/ID 校验、FSPACE05 重启保护、持久化失败和旧目录迁移边界 |
+| Blob 预规划与模式保护 | `tests/common/fmaster_blob_planner.cpp` | 零/多 Chunk 预规划不消耗旧序号、失败不修改结果和目录、健康/repair 检查、Space/PG/ID 校验、FSPACE07 重启保护、持久化失败和旧目录迁移边界 |
 | 业务 Shard → KV → FHA | `tests/fmeta/fmaster_blob_catalog.cpp` | Blob/准确 ID/游标原子提交、请求去重、分页、PG 扩展后批次重试、快照接管、强读与陈旧读、跨 shard 唯一序号及布局/Space 不一致拒绝 |
 | 进程级故障 | `tests/integration/fha_onebox.py`、`tests/integration/fha_lease_onebox.py`、`tests/integration/fha_fsm_onebox.py` | 五个 FServer、两个 FMaster，SIGKILL/SIGSTOP/SIGCONT、真实 RPC 超时、旧主恢复、全进程重启 |
 | Blob 进程级集群 | `tests/integration/fmaster_blob_fha_onebox.py` | 五个 FServer、两个 FMaster、两个 shard，真实 Blob 分配/查询/分页/去重、主进程退出后接管、checkpoint 和全进程重启、3/5 与 2/5 行为 |
@@ -75,9 +75,9 @@ Blob 目录测试分别检查以下业务约束：
 - Chunk 清单按哈希游标分页；合法格式、合法 PG 内但从未登记的 ID 不能通过 `LocateChunk`。
 - follower 必须显式选择允许陈旧读取；默认查询要求 leader 建立读取屏障，旧 leader 被隔离后不能继续返回强读或提交。
 - checkpoint 和接管恢复 Blob 数量、准确 ID、游标及去重记录；少数派失败不提前 apply，后续恢复可合法采纳完整的不确定批次，重试不重复发号。
-- 两个 shard 按固定 hash 桶分配互不重复的 48 位 seq_id；布局、Space ID 或规格改变时拒绝访问，非法请求不推进分配器。
+- 两个 shard 按固定 hash 桶分配互不重复的 64 位 seq_id；布局、Space ID 或规格改变时拒绝访问，非法请求不推进分配器。
 
-预规划测试另外验证：FHA 模式禁止旧分配器和 PG 解绑；`FSPACE05` 所有权标记在重启、遗漏 FHA 启动配置后仍生效；模式写盘失败后停止继续操作；文件格式与所有权字段不一致时拒绝加载；已有旧式序号预留必须显式迁移，不能从预留段猜测 Blob 清单。
+预规划测试另外验证：FHA 模式禁止旧分配器和 PG 解绑；`FSPACE07` 所有权标记在重启、遗漏 FHA 启动配置后仍生效；模式写盘失败后停止继续操作；文件格式与所有权字段不一致时拒绝加载；已有旧式序号预留必须显式迁移，不能从预留段猜测 Blob 清单。
 
 `fha_control_rpc` 还通过真实 bRPC handler 并发交替发送参数冲突和正常重试，随后提交新 Blob，验证错误路径不会终止进程或重复分配。控制层在等待 owner 释放结果前退出 `catch`，通过 `exception_ptr` 在等待后重新抛出，避免 bthread 跨 OS 工作线程恢复时破坏 C++ 的线程局部异常状态。
 

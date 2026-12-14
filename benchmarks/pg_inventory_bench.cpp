@@ -21,13 +21,13 @@ int main(int argc, char** argv) {
         {
             PGInventory inventory(name);
             for (unsigned i = 0; i < threads * per_worker; ++i)
-                inventory.update(ChunkId{i + 1, 1, unhash_chunk_index(37)}.str(), State::Open);
+                inventory.update(ChunkId{i + 1, 1, unhash_index56(37)}.str(), State::Open);
             std::barrier start(threads + 1);
             std::vector<std::exception_ptr> errors(threads);
             std::vector<std::thread> workers;
             for (unsigned worker = 0; worker < threads; ++worker) workers.emplace_back([&, worker] {
                 std::vector<std::string> ids; ids.reserve(per_worker);
-                for (unsigned i = 0; i < per_worker; ++i) ids.push_back(ChunkId{worker * per_worker + i + 1, 1, unhash_chunk_index(37)}.str());
+                for (unsigned i = 0; i < per_worker; ++i) ids.push_back(ChunkId{worker * per_worker + i + 1, 1, unhash_index56(37)}.str());
                 { auto guard = inventory.guard(ids[0], 0, PGAccess::Read); }
                 start.arrive_and_wait();
                 try {

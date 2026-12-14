@@ -75,7 +75,7 @@ chunk_server DATA_DIR HOST:PORT --server-id=s1 \
 水位触发后，空间超过保留量加 `disk-resume-mib` 才恢复 admission，避免反复开关。
 这批是一个拒写水位加恢复迟滞，不是分优先级的多档空间配额。
 
-兼容 DATA_DIR 单盘模型，也支持显式注册多个独立 Volume；不自动探测目录内嵌套挂载。
+支持 DATA_DIR 单盘模型，也支持显式注册多个独立 Volume；不自动探测目录内嵌套挂载。
 同一文件系统上的普通数据与 `.meta_space` 共用预算，不同文件系统分别计费。新建文件、普通追加、FHA CAS/日志
 追加和修复安装，在第一个数据变更 syscall 前预留；连续聚合请求按整组预留。
 成功/失败的尝试都不会立刻返还给缓存的可用空间。后台采样时对跨采样窗口的 in-flight 和
@@ -106,7 +106,7 @@ fha_cli FMETA_ENDPOINT status SHARD_ID
 FMaster 在新增分配和故障 PG 选择替换节点时排除没有写入余量的目标，但不会把它当作
 故障源节点；存量读取仍可用。已有 PG 内单 Chunk 修复仍按原拓扑进行，由接收端保护空间，
 不会仅因水位不足自动迁移整个 PG。
-缺失新字段的旧 FServer 继续使用原有健康检查。修复的精确全 PG 空间预留尚未实现，接收端
+新放置需要 FServer 或目标 Volume 显式上报容量健康且允许写入。报告缺失时不分配新副本，仍可从健康副本读取。修复的精确全 PG 空间预留尚未实现，接收端
 会继续按块保护实际空间。
 
 存储字段包括：`total_bytes/available_bytes/floor_bytes`、`pending_bytes/spent_bytes`、

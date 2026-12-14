@@ -43,19 +43,19 @@ RPC 传输失败后的普通请求有 1 秒端点冷却。失败切块为每个�
 
 ## 日志格式
 
-新世代使用 `HeaderV6=26`，读取兼容 V5。V6 增加失败切块边界；外层仍是原来的大端长度与 IEEE CRC32：
+Manifest 使用 `Header=27`，包含 16 字节随机标识和可选父 Manifest ID。帧使用大端长度和 CRC 校验。
 
 ```text
 FJM1 | operation:u8 | payload_bytes:u32 | payload | crc32:u32
 ```
 
-`UserCommandV2=23` 的 payload 为：
+`UserCommand=23` 的 payload 为：
 
 ```text
 lsn:u64 | commit_lsn:u64 | apply_lsn:u64 | commit_apply_lsn:u64 | command
 ```
 
-`HeartbeatV2=24` 使用相同四个整数，没有 command。每条新记录固定开销 45 字节，整数均为大端。
+`Heartbeat=24` 使用相同四个整数，没有 command。每条新记录固定开销 45 字节，整数均为大端。
 
 Manifest 中的 `LogBoundary=25` payload 为：
 
@@ -74,7 +74,7 @@ committed_apply_lsn:u64 | committed_bytes:u64 | committed_lsn:u64 | old_log_chun
 
 ## follower 追尾
 
-V5/V6 LogChunk 正常每轮只向固定的一个位置读取增量尾部。读到的记录先校验 CRC、连续 LSN 和提交水位，保存在 owner 内存；只有提交前缀内的用户命令才进入 FSM。收到的未提交后缀会被缓存，下一轮从已接收位置继续读取，不要求重读它。每个 LogChunk 的后缀受其容量约束，当前容量上限 8 MiB。
+LogChunk 正常每轮只向固定的一个位置读取增量尾部。读到的记录先校验 CRC、连续 LSN 和提交水位，保存在 owner 内存；只有提交前缀内的用户命令才进入 FSM。收到的未提交后缀会被缓存，下一轮从已接收位置继续读取，不要求重读它。每个 LogChunk 的后缀受其容量约束，当前容量上限 8 MiB。
 
 读取失败时换源；至少两轮无新增数据且持续 200 ms 时也尝试其他位置，避免一直读到能响应但落后的副本。换源会校验重叠的待提交后缀，较短的副本不能清空缓存。损坏记录导致本轮失败，下轮从其他位置重建游标；已经 apply 的业务 LSN 不回退。
 
@@ -82,11 +82,11 @@ V5/V6 LogChunk 正常每轮只向固定的一个位置读取增量尾部。读�
 
 退主、成员转移、checkpoint 停止旧 Log 前显式发布一次最后的提交水位。新 LogRef、已发布 checkpoint 和 Ready 基线也提供相应的已提交历史边界。精确业务 LSN 的 checkpoint 控制仍在对应 apply 边界执行。
 
-Root 发现、Manifest 控制证明以及选主恢复仍保留 quorum 校验；这次减少的是正常 LogChunk 正文读取。`ShardJournal::tail()` 保留显式 quorum 诊断语义；运行中的 FSM follower 使用 `tail_incremental()` 单副本路径。旧世代没有显式水位，仍按旧协议读取。
+Root 发现、Manifest 控制证明以及选主恢复仍保留 quorum 校验；这次减少的是正常 LogChunk 正文读取。`ShardJournal::tail()` 保留显式 quorum 诊断语义；运行中的 FSM follower 使用 `tail_incremental()` 单副本路径。日志记录必须携带显式水位。
 
 新 leader 必须封存并恢复 quorum，保留所有已确认数据；不能把某个 follower 最后看到的 `commit_lsn` 当作截断点，因为最后一次已确认写可能尚未公布水位。
 
-## 验证与兼容
+## 验证
 
 `fha_async` 覆盖 2048 请求分成 16 个 128 条批次、连续 offset、倒序 ACK、单副本读取、待提交缓存，以及只写到一个副本的水位记录可以确认旧前缀但不能提交自身。`fha_storage_rpc_io` 覆盖真实 bRPC 16 条倒序到达、缺口补齐、超时丢弃、幂等重试和 Paxos 隔离。已有恢复、checkpoint、成员变更和故障模型继续验证已确认数据不丢失。
 
@@ -105,10 +105,6 @@ python3 tests/integration/fha_pipeline_faults.py build \
 ```
 
 测试保持 4096 个活跃 key（hot 场景 64 个），每 64 次完成写验证一次强读，定期快照、回收、校验 follower。输出吞吐、p50/p99/max、checkpoint 耗时、GC 数量和读 Lease 拒绝计数；运行时不要同时编译或跑其他压测。
-
-新程序兼容旧世代；旧程序会拒绝 V6 操作号，不能忽略边界记录继续回放。应先升级支持乱序日志追加的 FServer，再升级承载同一个 shard 的全部 FHA 进程，之后才能创建 V6 世代，不能降级给旧二进制读取。
-
-旧格式中恰好填满 Chunk 的命令可能无法容纳新增的 24 字节水位。接管时保留这类基线命令的旧封装，由 Activation/Ready 的 quorum 证明其已提交；V5 的正常写入后缀不允许旧封装。这样升级不会丢失或拒绝原先合法的大记录。
 
 ### 历史结果：1c4cb0a 提交前，2026-12-07
 

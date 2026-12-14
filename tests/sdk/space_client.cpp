@@ -13,7 +13,7 @@ int main(int argc, char** argv) {
         if (!first.next_cursor || first.chunks.size() != 2) throw std::runtime_error("missing sparse batch");
         auto second = client.allocate_chunks(first.seq_id, *first.next_cursor, 1);
         if (second.chunks.front().decoded_id().seq_id != first.seq_id ||
-            chunkstore::hash_chunk_index(second.chunks.front().decoded_id().index) <= chunkstore::hash_chunk_index(first.chunks.back().decoded_id().index)) {
+            chunkstore::hash_index56(second.chunks.front().decoded_id().index) <= chunkstore::hash_index56(first.chunks.back().decoded_id().index)) {
             throw std::runtime_error("Blob sequence binding or continuation failed");
         }
         auto chunk = std::move(first.chunks.front());

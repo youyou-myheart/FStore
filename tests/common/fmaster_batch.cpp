@@ -99,12 +99,12 @@ void later_unavailable_pg_rejects_whole_batch() {
 void exhaustion_and_invalid_count_are_atomic() {
     Fixture f; f.only_pg_zero();
     wire::AllocateChunksRequest request; request.set_name("logs"); request.set_seq_id(blob(f.store, "logs"));
-    constexpr auto last = UINT64_MAX - UINT64_MAX % chunkstore::global_pg_count;
+    constexpr auto last = chunkstore::ChunkId::max_index - chunkstore::ChunkId::max_index % chunkstore::global_pg_count;
     request.set_start_cursor(last); request.set_count(2);
     wire::AllocateChunksResponse response;
     rejected_unchanged(response, wire::CONFLICT, [&] { f.store.allocate_chunks(request, response); });
     request.set_count(1); f.store.allocate_chunks(request, response);
-    check(!response.has_next_cursor() && chunkstore::hash_chunk_index(chunkstore::ChunkId::parse(response.chunks(0).chunk_id()).index) == last,
+    check(!response.has_next_cursor() && chunkstore::hash_index56(chunkstore::ChunkId::parse(response.chunks(0).chunk_id()).index) == last,
           "last valid sparse cursor was lost or wrapped");
     request.set_start_cursor(last + 1);
     rejected_unchanged(response, wire::CONFLICT, [&] { f.store.allocate_chunks(request, response); });

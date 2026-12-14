@@ -1,3 +1,4 @@
+#include "common/metaspace.hpp"
 #include "support/fmaster_fixture.hpp"
 #include "support/lease_clock.hpp"
 #include "fmeta/fmeta_shard.hpp"
@@ -53,7 +54,7 @@ struct Worker {
     kv::DB db;
     meta::Shard shard;
     Worker(std::vector<std::shared_ptr<fha::Replica>> replicas, const master::Store& store, unsigned id, unsigned space, bool fresh, std::optional<std::uint64_t> pool = std::nullopt, fha::LeaseClock* clock = nullptr, meta::DedupOptions dedup = {}, std::shared_ptr<meta::BlobFreezer> freezer = {})
-        : instance(std::move(replicas), "root-" + std::to_string(id), fresh ? "primary" : "follower", fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), clock),
+        : instance(std::move(replicas), chunkstore::metaspace::root(id), fresh ? "primary" : "follower", fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), clock),
           db(instance), shard(db, store, id, 0, {}, "named-" + std::to_string(id), 2, space, pool, std::move(dedup), std::move(freezer)) {
         if (fresh) { instance.bootstrap(); instance.campaign(); } else instance.catch_up();
     }

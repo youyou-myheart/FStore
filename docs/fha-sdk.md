@@ -6,7 +6,8 @@
 
 - 一个组使用五个独立 FServer 作为投票和存储位置。应用节点只参与竞选和回放，比如两个应用进程加五个 FServer 即可验证主备。写入需 3/5 持久化确认。只有两个存储副本可用时无法继续提交。
 - 首版直接连接固定的五个 IPv4:port，使用原生 `metaspace`、元数据 PG 和初始 PG epoch 0。所有进程须配置**完全相同、顺序一致**的五个地址，不能用不同地址指向同一 FServer。运维需确认这些位置与集群的元数据布局一致。SDK 尚未订阅 FMaster 拓扑，也未开放在线换员。不要用它接管已迁移的 PG，也不要通过更改地址或重新 Bootstrap 替换故障副本。
-- 每组独立使用 `app-fha-v1-<Group>` 作为 PaxosRoot。组名在同一存储集群内唯一，组内不同进程使用各自的 NodeID。名称允许字母、数字、下划线、点和短横线，不能为空或单独的 `.`、`..`。Group 最多 117 字节，NodeID 最多 128 字节。名称前缀只区分用途，部署需限制对原生存储接口的访问。
+- 集群部署使用 `fha.Options{Master: addr, Group: name, ...}`，C 接口为 `fstore_fha_open`。首次注册时设置 `Provision: true`，由 FMaster 的 `ResolveFHA` 把名称、五个有序投票位置和全局 Shard ID 一起提交。注册后仍需显式 Bootstrap。其他节点和重启时使用默认的 `Provision: false`。注册重试复用原编号，改动投票位置会报冲突。只在 Open 时访问 FMaster，运行中的日志走原五副本通道。详见 [FHA Chunk ID](metaspace.md)。
+- 独立部署不设置 Master，必须在各进程指定相同的 `ShardID`（1 到 1,048,575）。运维负责在同一组存储节点上保证编号全局唯一。不要和集群自动分配的编号混用。组名与节点名是业务标识，不能用作物理文件名。
 - 每个打开的 Go 组占用一个固定 OS 线程。建议用于少量需要选主和确定性回放的控制状态。调用方自行管理 FSM 容量和数据格式兼容性。
 
 ## 构建
@@ -47,6 +48,7 @@ func (r *register) Restore(lsn uint64, data []byte) error {
 ```go
 state := new(register)
 group, err := fha.Open(fha.Options{
+    Master: masterAddr, Provision: provision,
     Group: "catalog-control", NodeID: nodeID, Voters: voters,
     AutoElection: standby,
 }, state)
@@ -77,11 +79,20 @@ return group.Checkpoint(ctx)
 | CatchUp / Status | Go 每 100 ms 驱动跟随或续约，也可以手动追尾。Status 返回本地角色、可读性、ConfigEpoch、Slot、LSN、最近的本地 Checkpoint LSN 和最近一轮后台错误。Follower 的 LastLSN 反映本地应用进度。 |
 | ProposeAsync / Propose | 立即复制输入。异步接口返回可接收一次的结果通道，同步接口等待同一条路径。成功返回 LSN 时，日志已达多数派，且本地 Apply 已完成。 |
 | ProposeInTermAsync | 提交时携带预期的 ConfigEpoch 和 Slot。在固定线程上进入原生提交前检查任期和读租约，防止旧任务在本进程重新当选后写入新任期。 |
+| ReadTerm | 校验本地主节点的读租约，返回当前 ConfigEpoch 和 Slot。适用于由应用单独加锁的数据，读前读后各检查一次，任一失败或任期不同都要丢弃结果。 |
 | ReadAsync / Read | 在同一组的固定线程上读取本地 FSM。读前、读后均校验角色、租约、应用进度和同一任期。返回数据在校验完成前复制。Follower 拒绝强读。 |
 | Checkpoint | 由 Leader 显式发起。应用快照按 LSN 生成，原生 FHA 负责分段、校验和恢复。每轮 Leader 维护最多回收一个待清理的旧 Chunk。 |
 | Close | 停止接纳新请求，排空已接受的操作，销毁原生实例后释放 Go 回调句柄。可并发重复调用。需要主动交接时先 StepDown。 |
 
-Leader 仅在近期没有成功写入时补写续约日志。本地读租约为 500 ms。开启 AutoElection 后，Follower 约 1 秒未观察到进展，加上竞选抖动，才尝试原生选主。新主接管还受原生隔离、恢复和 1 秒保护期约束，不能承诺 1 秒完成切换。RPCTimeout 默认 100 ms，按整毫秒配置，手动模式上限 60 秒，自动竞选模式上限 100 ms。Status 是观测值，业务强读始终走 Read。时钟约束见 [FHA 租约设计](fha.md)。
+Leader 仅在近期没有成功写入时补写续约日志。本地读租约为 500 ms。开启 AutoElection 后，Follower 约 1 秒未观察到进展，加上竞选抖动，才尝试原生选主。新主接管还受原生隔离、恢复和 1 秒保护期约束，不能承诺 1 秒完成切换。RPCTimeout 默认 100 ms，按整毫秒配置，手动模式上限 60 秒，自动竞选模式上限 100 ms。Status 用于有序观测，读取组内 FSM 仍走 Read。时钟约束见 [FHA 租约设计](fha.md)。
+
+### 应用独立数据的任期检查
+
+Go SDK 固定线程在没有在途提案、FSM 追平且本地主节点租约有效时，使用 `fstore_fha_read_window` 取得原生任期和时间边界并原子发布。每次提交第一条提案、执行控制操作或续约前先撤销快照，批次排空或控制操作结束后才重新获取。关闭时停止接纳。
+
+`ReadTerm` 在调用线程读取快照，用 Linux `CLOCK_BOOTTIME` 检查发送时刻至截止时间的左闭右开区间，再复核快照指针。主机挂起时间也计入租期。读取快照和收到确认都不会延长租约。没有可用快照时通过固定线程的有序 Status 复核，仍须有有效快照才能通过。跟随者返回 `ErrNotLeader`，本地租约失效返回 `ErrNoLease`。
+
+此接口不等待排在前面的新提案提交，不允许从其他线程访问组内 FSM。应用独立数据仍需自行同步，并在换主时封闭和恢复旧日志。C 调用方使用同一快照时也必须在原生组发生变化前撤销发布。更新 Go 绑定时需要一起更新头文件和动态库。
 
 ## 状态机和错误处理
 

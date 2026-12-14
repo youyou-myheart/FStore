@@ -29,7 +29,7 @@ def verify(root):
             f'node_id: "fsm-master-{i}"', "bucket_count: 16", "capacity: 16384",
             "heartbeat_interval_ms: 100", "election_timeout_ms: 1000", "replicate_configuration: false",
             *(f"meta_endpoints: {json.dumps(value)}" for value in addresses[:5]),
-            'shards { id: 1 root_chunk_id: "fsm-root" buckets { begin: 0 end: 16 } }',
+            'shards { id: 1 root_chunk_id: "0000100000000000ff00000000000001" buckets { begin: 0 end: 16 } }',
         ]))
         masters.append(Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={data}", f"--listen={addresses[5+i]}",
                                 f"--fha-config={config}"], addresses[5+i], root / f"master-{i}.log"))

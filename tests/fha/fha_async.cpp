@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "fha/fha_instance.hpp"
 #include "kv/replicated_kv.hpp"
 #include "support/lease_clock.hpp"
@@ -21,7 +22,7 @@ void quorum_then_apply_on_owner_and_exclusive_mutations() {
     std::vector<std::shared_ptr<Replica>> replicas;
     for (unsigned i = 0; i < 5; ++i) replicas.push_back(std::make_shared<Peer>(directory.path / std::to_string(i)));
     auto peer = [&](unsigned i) -> Peer& { return static_cast<Peer&>(*replicas[i]); };
-    Instance leader(replicas, "root", "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &clock);
+    Instance leader(replicas, chunkstore::metaspace::root(1), "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &clock);
     leader.bootstrap(); leader.campaign(); kv::DB db(leader);
     for (unsigned i = 0; i < 5; ++i) peer(i).paused = true;
     auto write = db.PutAsync(std::string("key"), std::string("value"));
@@ -60,7 +61,7 @@ void sixteen_batches_single_tail_waits_for_explicit_commit() {
     std::vector<std::shared_ptr<Replica>> replicas;
     for (unsigned i = 0; i < 5; ++i) replicas.push_back(std::make_shared<Peer>(directory.path / std::to_string(i)));
     auto peer = [&](unsigned i) -> Peer& { return static_cast<Peer&>(*replicas[i]); };
-    Instance leader(replicas, "root", "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &clock);
+    Instance leader(replicas, chunkstore::metaspace::root(1), "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &clock);
     leader.bootstrap(); leader.campaign(); kv::DB db(leader);
     for (unsigned i = 0; i < 5; ++i) peer(i).paused = true;
     std::vector<async::Task<std::uint64_t>> writes; writes.reserve(2048);
@@ -126,7 +127,7 @@ void queued_batch_owns_input_and_releases_on_encoding_error() {
     Directory directory; test::LeaseClock clock;
     std::vector<std::shared_ptr<Replica>> replicas;
     for (unsigned i = 0; i < 5; ++i) replicas.push_back(std::make_shared<Peer>(directory.path / std::to_string(i)));
-    Instance leader(replicas, "root", "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &clock);
+    Instance leader(replicas, chunkstore::metaspace::root(1), "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &clock);
     leader.bootstrap(); leader.campaign(); kv::DB db(leader);
     for (auto& p : replicas) static_cast<Peer&>(*p).paused = true;
     auto first = db.PutAsync("a", "first");
@@ -151,7 +152,7 @@ void journal_controls_require_drained_pipeline() {
     Directory directory;
     std::vector<std::shared_ptr<Replica>> replicas;
     for (unsigned i = 0; i < 5; ++i) replicas.push_back(std::make_shared<Peer>(directory.path / std::to_string(i)));
-    ShardJournal journal(replicas, "controls"); journal.prepare(); journal.activate();
+    ShardJournal journal(replicas, test::manifest("controls")); journal.prepare(); journal.activate();
     for (auto& p : replicas) static_cast<Peer&>(*p).paused = true;
     auto write = journal.append_async(1, "pending");
     struct Drain {
@@ -169,7 +170,7 @@ void journal_controls_require_drained_pipeline() {
     }
     write.get(); journal.heartbeat(); journal.append(2, "next"); journal.heartbeat();
     TailCursor cursor;
-    const auto result = ShardJournal::tail_incremental(replicas, "controls", cursor, 0);
+    const auto result = ShardJournal::tail_incremental(replicas, test::manifest("controls"), cursor, 0);
     check(result.last_lsn == 2 && result.entries.size() == 2,
           "rejected overlapping control poisoned the pipeline or lost a write");
 }
@@ -180,7 +181,7 @@ void failed_pipeline_replays_same_lsn_once_in_successor() {
     std::vector<std::shared_ptr<Replica>> replicas;
     for (unsigned i = 0; i < 5; ++i) replicas.push_back(std::make_shared<Peer>(directory.path / std::to_string(i)));
     auto peer = [&](unsigned i) -> Peer& { return static_cast<Peer&>(*replicas[i]); };
-    Instance leader(replicas, "retry-root", "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &clock);
+    Instance leader(replicas, chunkstore::metaspace::root(1), "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &clock);
     leader.bootstrap(); leader.campaign(); kv::DB db(leader); db.Put("before", "durable");
     const auto manifest = leader.status().manifest_id;
     for (unsigned i = 0; i < 5; ++i) peer(i).paused = true;

@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "support/lease_clock.hpp"
 #include "fha/fha_instance.hpp"
 #include "common/metaspace.hpp"
@@ -43,9 +44,9 @@ struct Cluster {
 void quorum_rollover() {
     for (const bool lost_reply : {false, true}) {
         Cluster c;
-        Instance leader(c.replicas, "root", "leader", 8192, std::make_unique<KvFsm>(), &c.clock);
+        Instance leader(c.replicas, chunkstore::metaspace::root(1), "leader", 8192, std::make_unique<KvFsm>(), &c.clock);
         leader.bootstrap(); leader.campaign(); const auto old = *leader.observe();
-        const auto root = c.peers[0]->file.read("root").data;
+        const auto root = c.peers[0]->file.read(chunkstore::metaspace::root(1)).data;
         for (int n : {3, 4}) { c.peers[n]->fail_id = old.log_id; c.peers[n]->lose_reply = lost_reply; }
         unit::check(leader.propose(encode_set("committed", "retained")) == 1, "quorum success was discarded");
         const auto attempts = c.peers[4]->writes[old.log_id];
@@ -59,39 +60,39 @@ void quorum_rollover() {
             unit::check(leader.propose(encode_set("fill", std::string(1000, 'x'))) == ++lsn, "rollover LSN gap");
         }
         const auto current = *leader.observe();
-        unit::check(current.manifest_id == old.manifest_id && c.peers[0]->file.read("root").data == root,
+        unit::check(current.manifest_id == old.manifest_id && c.peers[0]->file.read(chunkstore::metaspace::root(1)).data == root,
                     "LogChunk rollover caused a Paxos election");
         for (auto& p : c.peers) unit::check(p->file.head(old.log_id).sealed, "old log was not sealed at rollover");
         unit::check(c.peers[4]->file.head(current.log_id).length == c.peers[0]->file.head(current.log_id).length,
                     "new Chunk did not retry previously failed position");
-        Instance follower(c.replicas, "root", "follower", 8192, std::make_unique<KvFsm>(), &c.clock);
+        Instance follower(c.replicas, chunkstore::metaspace::root(1), "follower", 8192, std::make_unique<KvFsm>(), &c.clock);
         follower.catch_up(); unit::check(follower.get("committed") == "retained" && follower.get("next") == "same-chunk",
                                        "follower lost acknowledged data across rollover");
         const auto source = c.peers[0]->file.journal_snapshot(old.log_id);
         for (int n : {3, 4}) c.peers[n]->file.install_journal(old.log_id, source.capacity, source.data);
         for (auto& p : c.peers) unit::check(p->file.read(old.log_id).data == source.data, "old log replica not repaired");
-        unit::expect<Conflict>([&] { c.peers[0]->file.journal_snapshot("root"); });
-        unit::expect<NotFound>([&] { c.peers[0]->file.seal_journal("root"); });
-        unit::expect<Conflict>([&] { c.peers[0]->file.install_journal("root", 8192, source.data); });
-        unit::check(!c.peers[0]->file.journal_head("root"), "Paxos root entered ordinary inventory");
+        unit::expect<Conflict>([&] { c.peers[0]->file.journal_snapshot(chunkstore::metaspace::root(1)); });
+        unit::expect<NotFound>([&] { c.peers[0]->file.seal_journal(chunkstore::metaspace::root(1)); });
+        unit::expect<Conflict>([&] { c.peers[0]->file.install_journal(chunkstore::metaspace::root(1), 8192, source.data); });
+        unit::check(!c.peers[0]->file.journal_head(chunkstore::metaspace::root(1)), "Paxos root entered ordinary inventory");
     }
 }
 void offline_heartbeat_does_not_consume_root() {
-    Cluster c; Instance leader(c.replicas, "root", "leader", 8192, std::make_unique<KvFsm>(), &c.clock);
+    Cluster c; Instance leader(c.replicas, chunkstore::metaspace::root(1), "leader", 8192, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign(); const auto before = *leader.observe();
-    const auto root = c.peers[0]->file.read("root").data;
+    const auto root = c.peers[0]->file.read(chunkstore::metaspace::root(1)).data;
     c.peers[4]->offline = true;
     for (unsigned i = 0; i < 500; ++i) leader.heartbeat();
     unit::check(leader.status().leader && leader.status().manifest_id == before.manifest_id &&
-                c.peers[0]->file.read("root").data == root, "offline voter caused heartbeat elections");
+                c.peers[0]->file.read(chunkstore::metaspace::root(1)).data == root, "offline voter caused heartbeat elections");
     unit::check(leader.observe()->log_id != before.log_id, "small configured capacity was overrun");
     c.peers[4]->offline = false;
-    Instance follower(c.replicas, "root", "follower", 8192, std::make_unique<KvFsm>(), &c.clock);
+    Instance follower(c.replicas, chunkstore::metaspace::root(1), "follower", 8192, std::make_unique<KvFsm>(), &c.clock);
     follower.campaign();
     unit::check(follower.propose(encode_set("after", "recovered")) == 1, "heartbeat rollover prevented takeover");
 }
 void four_mebibytes_and_whole_entry_boundary() {
-    Cluster c; ShardJournal journal(c.replicas, "manifest"); journal.prepare(); journal.activate();
+    Cluster c; ShardJournal journal(c.replicas, test::manifest("manifest")); journal.prepare(); journal.activate();
     const auto original = journal.current_tail();
     c.peers[4]->fail_id = original.log_id;
     const std::string entry(journal_rollover_bytes / 4 - 45, 'x');
@@ -111,11 +112,11 @@ void four_mebibytes_and_whole_entry_boundary() {
     journal.append(6, "after");
     unit::check(journal.current_tail().log_id != big.log_id && c.peers[0]->file.head(big.log_id).sealed,
                 "oversized standalone entry did not roll on next append");
-    const auto recovery = ShardJournal::tail(c.replicas, "manifest");
+    const auto recovery = ShardJournal::tail(c.replicas, test::manifest("manifest"));
     unit::check(recovery.last_lsn == 6 && recovery.entries[4].data == oversized, "entry boundary rollover lost data");
 }
 void reduced_set_still_needs_three_and_recovers() {
-    Cluster c; Instance leader(c.replicas, "root", "leader", 8192, std::make_unique<KvFsm>(), &c.clock);
+    Cluster c; Instance leader(c.replicas, chunkstore::metaspace::root(1), "leader", 8192, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign(); const auto log = leader.observe()->log_id;
     c.peers[3]->fail_id = log; c.peers[4]->fail_id = log;
     leader.propose(encode_set("committed", "before"));
@@ -127,7 +128,7 @@ void reduced_set_still_needs_three_and_recovers() {
                 "2/3 reduced set was treated as quorum or applied prematurely");
     unit::expect<Conflict>([&] { leader.propose(encode_set("forbidden", "write")); });
     for (auto& peer : c.peers) peer->offline = false;
-    Instance follower(c.replicas, "root", "follower", 8192, std::make_unique<KvFsm>(), &c.clock);
+    Instance follower(c.replicas, chunkstore::metaspace::root(1), "follower", 8192, std::make_unique<KvFsm>(), &c.clock);
     follower.campaign();
     unit::check(follower.get("committed") == "before", "takeover lost committed prefix");
 }
@@ -135,28 +136,28 @@ void repair_guards_and_restart() {
     Directory dir;
     {
         FileReplica file(dir.path);
-        file.create("journal", 100); file.write("journal", 0, "FJM1prefix");
-        unit::expect<Conflict>([&] { file.install_journal("journal", 100, "FJM1prefix-extra"); });
-        unit::check(file.seal_journal("journal") == 10 && file.seal_journal("journal") == 10, "online journal Seal was not idempotent");
-        unit::expect<Conflict>([&] { file.install_journal("journal", 100, "FJM1other"); });
-        unit::expect<Conflict>([&] { file.install_journal("journal", 100, "FJM1"); });
-        file.install_journal("journal", 100, "FJM1prefix-extra");
-        file.create_journal("empty", 100);
-        unit::check(file.seal_journal("empty") == 0, "empty typed journal cannot be sealed");
-        file.create("unknown-empty", 100); file.write("unknown-empty", 0, {}, true);
-        unit::expect<Conflict>([&] { file.install_journal("unknown-empty", 100, "FJM1payload"); });
+        file.create_journal(test::part("journal"), 100); file.write(test::part("journal"), 0, "FJM1prefix");
+        unit::expect<Conflict>([&] { file.install_journal(test::part("journal"), 100, "FJM1prefix-extra"); });
+        unit::check(file.seal_journal(test::part("journal")) == 10 && file.seal_journal(test::part("journal")) == 10, "online journal Seal was not idempotent");
+        unit::expect<Conflict>([&] { file.install_journal(test::part("journal"), 100, "FJM1other"); });
+        unit::expect<Conflict>([&] { file.install_journal(test::part("journal"), 100, "FJM1"); });
+        file.install_journal(test::part("journal"), 100, "FJM1prefix-extra");
+        file.create_journal(test::part("empty", 1), 100);
+        unit::check(file.seal_journal(test::part("empty", 1)) == 0, "empty typed journal cannot be sealed");
+        file.create(test::part("unknown-empty", 2), 100); file.write(test::part("unknown-empty", 2), 0, {}, true);
+        unit::expect<Conflict>([&] { file.install_journal(test::part("unknown-empty", 2), 100, "FJM1payload"); });
     }
     FileReplica restarted(dir.path);
-    unit::check(restarted.read("journal").data == "FJM1prefix-extra" && restarted.head("journal").sealed, "journal repair not crash durable");
-    const auto page = restarted.journals(chunkstore::metaspace::pg("journal"), "", 1);
+    unit::check(restarted.read(test::part("journal")).data == "FJM1prefix-extra" && restarted.head(test::part("journal")).sealed, "journal repair not crash durable");
+    const auto page = restarted.journals(chunkstore::metaspace::pg(test::part("journal")), "", 1);
     unit::check(page.size() == 1 && page[0].second.length == 16, "journal inventory not rebuilt on restart");
-    unit::check(restarted.journal_head("empty").has_value() && restarted.journal_snapshot("empty").data.empty(), "empty journal kind was lost on restart");
-    unit::check(!restarted.journal_head("unknown-empty"), "unknown empty acceptor was exposed for repair");
-    std::filesystem::remove(dir.path / "journal.meta");
-    unit::check(!restarted.journal_head("journal") && restarted.journals(chunkstore::metaspace::pg("journal"), "", 1).empty(),
+    unit::check(restarted.journal_head(test::part("empty", 1)).has_value() && restarted.journal_snapshot(test::part("empty", 1)).data.empty(), "empty journal kind was lost on restart");
+    unit::check(!restarted.journal_head(test::part("unknown-empty", 2)), "unknown empty acceptor was exposed for repair");
+    std::filesystem::remove(dir.path / (test::part("journal") + ".meta"));
+    unit::check(!restarted.journal_head(test::part("journal")) && restarted.journals(chunkstore::metaspace::pg(test::part("journal")), "", 1).empty(),
                 "live inventory hid a missing journal file behind cached length");
-    restarted.install_journal("journal", 100, "FJM1prefix-extra");
-    unit::check(restarted.journal_snapshot("journal").data == "FJM1prefix-extra", "missing journal could not be reinstalled");
+    restarted.install_journal(test::part("journal"), 100, "FJM1prefix-extra");
+    unit::check(restarted.journal_snapshot(test::part("journal")).data == "FJM1prefix-extra", "missing journal could not be reinstalled");
 }
 }
 int main() { return unit::run({{"quorum success, lost replies, rollover and repair", quorum_rollover},

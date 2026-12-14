@@ -24,16 +24,16 @@ void initial_cursor_boundaries() {
     const auto empty = state({});
     const auto error = unit::expect<chunkstore::master::Error>([&] { placement::initial_cursor(empty, 1); });
     check(error.code() == wire::CONFLICT, "empty Space returned wrong error");
-    check(!placement::next_cursor(empty, 0) && !placement::next_cursor(empty, UINT64_MAX), "empty Space produced a cursor");
+    check(!placement::next_cursor(empty, 0) && !placement::next_cursor(empty, chunkstore::ChunkId::max_index), "empty Space produced a cursor");
     const auto single = state({{9999999, 10000000}});
-    for (const auto sequence : std::array<std::uint64_t, 4>{1, 2, 4096, chunkstore::ChunkId::max_sequence}) {
+    for (const auto sequence : std::array<std::uint64_t, 4>{1, 2, 4096, chunkstore::ChunkId::max_local_sequence}) {
         check(placement::initial_cursor(single, sequence) == 9999999, "single-PG initial cursor overflowed or escaped ownership");
     }
     const auto fragmented = state({{100, 102}, {5000000, 5000003}, {9999999, 10000000}});
     // Fixed protocol examples also cover unequal interval sizes and last PG.
     for (const auto& [sequence, expected] : std::array<std::pair<std::uint64_t, std::uint64_t>, 7>{{
              {1, 101}, {2, 5000002}, {3, 5000000}, {5, 100}, {9, 5000001}, {10, 9999999},
-             {chunkstore::ChunkId::max_sequence, 5000000}}}) {
+             {chunkstore::ChunkId::max_local_sequence, 100}}}) {
         check(placement::initial_cursor(fragmented, sequence) == expected, "initial cursor golden example changed");
     }
 }
@@ -68,17 +68,17 @@ void gaps_and_wrap() {
 
 void uint64_exhaustion() {
     constexpr auto modulus = chunkstore::global_pg_count;
-    constexpr auto last_base = UINT64_MAX - UINT64_MAX % modulus;
-    constexpr auto last_pg = static_cast<std::uint32_t>(UINT64_MAX % modulus);
+    constexpr auto last_base = chunkstore::ChunkId::max_index - chunkstore::ChunkId::max_index % modulus;
+    constexpr auto last_pg = static_cast<std::uint32_t>(chunkstore::ChunkId::max_index % modulus);
     const auto at_limit = state({{last_pg, last_pg + 1}});
-    check(placement::next_cursor(at_limit, last_base) == UINT64_MAX, "last reachable cursor was skipped");
-    check(placement::next_cursor(at_limit, UINT64_MAX) == UINT64_MAX, "inclusive cursor excluded UINT64_MAX");
+    check(placement::next_cursor(at_limit, last_base) == chunkstore::ChunkId::max_index, "last reachable cursor was skipped");
+    check(placement::next_cursor(at_limit, chunkstore::ChunkId::max_index) == chunkstore::ChunkId::max_index, "inclusive cursor excluded chunkstore::ChunkId::max_index");
     check(!placement::next_cursor(state({{last_pg + 1, last_pg + 2}}), last_base), "cursor overflow wrapped to an earlier cycle");
     const auto below = state({{last_pg - 1, last_pg}});
-    check(placement::next_cursor(below, last_base) == UINT64_MAX - 1, "last partial cycle was truncated");
-    check(!placement::next_cursor(below, UINT64_MAX), "exhausted sparse cursor wrapped");
+    check(placement::next_cursor(below, last_base) == chunkstore::ChunkId::max_index - 1, "last partial cycle was truncated");
+    check(!placement::next_cursor(below, chunkstore::ChunkId::max_index), "exhausted sparse cursor wrapped");
     const auto full = state({{0, modulus}});
-    for (const auto input : std::array<std::uint64_t, 5>{0, 1, modulus, UINT64_MAX - 1, UINT64_MAX}) {
+    for (const auto input : std::array<std::uint64_t, 5>{0, 1, modulus, chunkstore::ChunkId::max_index - 1, chunkstore::ChunkId::max_index}) {
         check(placement::next_cursor(full, input) == input, "fully bound pool skipped an available cursor");
     }
 }
@@ -89,8 +89,8 @@ void cursor_wire_presence() {
     request.set_start_cursor(0);
     check(decoded.ParseFromString(request.SerializeAsString()) && decoded.has_start_cursor() && decoded.start_cursor() == 0,
           "explicit zero cursor lost presence on the wire");
-    request.set_start_cursor(UINT64_MAX);
-    check(decoded.ParseFromString(request.SerializeAsString()) && decoded.start_cursor() == UINT64_MAX, "cursor narrowed on wire");
+    request.set_start_cursor(chunkstore::ChunkId::max_index);
+    check(decoded.ParseFromString(request.SerializeAsString()) && decoded.start_cursor() == chunkstore::ChunkId::max_index, "cursor narrowed on wire");
     request.clear_start_cursor();
     check(decoded.ParseFromString(request.SerializeAsString()) && !decoded.has_start_cursor(), "clearing cursor did not restore automatic mode");
 }

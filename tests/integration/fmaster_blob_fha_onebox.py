@@ -11,22 +11,23 @@ import time
 from fmaster import BUILD, Process, endpoint
 
 
-MASK64 = (1 << 64) - 1
+INDEX_MASK = (1 << 56) - 1
 
 
-def index_hash(value):
-    value = ((value ^ (value >> 30)) * 0xbf58476d1ce4e5b9) & MASK64
-    value = ((value ^ (value >> 27)) * 0x94d049bb133111eb) & MASK64
+def index_hash(value, mask=INDEX_MASK):
+    value = ((value ^ (value >> 30)) * 0xbf58476d1ce4e5b9) & mask
+    value = ((value ^ (value >> 27)) * 0x94d049bb133111eb) & mask
     return value ^ (value >> 31)
 
 
 def inverse_hash(value):
+    mask = INDEX_MASK
     value ^= value >> 31
     value ^= value >> 62
-    value = (value * 0x319642b2d24d8ec3) & MASK64
+    value = (value * 0x319642b2d24d8ec3) & mask
     value ^= value >> 27
     value ^= value >> 54
-    value = (value * 0x96de1b173f119089) & MASK64
+    value = (value * 0x96de1b173f119089) & mask
     value ^= value >> 30
     value ^= value >> 60
     return value
@@ -56,8 +57,8 @@ def verify(root):
             "rpc_timeout_ms: 100", "heartbeat_interval_ms: 100", "election_timeout_ms: 1000",
             "automatic_election: false",
             *(f"meta_endpoints: {json.dumps(value)}" for value in addresses[:5]),
-            'shards { id: 1 root_chunk_id: "blob-root-1" buckets { begin: 0 end: 8 } }',
-            'shards { id: 2 root_chunk_id: "blob-root-2" buckets { begin: 8 end: 16 } }',
+            'shards { id: 1 root_chunk_id: "0000100000000000ff00000000000001" buckets { begin: 0 end: 8 } }',
+            'shards { id: 2 root_chunk_id: "0000200000000000ff00000000000002" buckets { begin: 8 end: 16 } }',
         ]))
         masters.append(Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={directory}",
                                 f"--listen={addresses[5+i]}", f"--config={topology}",
@@ -163,9 +164,9 @@ def verify(root):
             batch = result["chunk_ids"]
             assert len(batch) <= limit, result
             for chunk_id in batch:
-                assert len(chunk_id) == 30 and int(chunk_id[:12], 16) == sequence, result
-                assert int(chunk_id[12:14], 16) == result["blob"]["space_id"], result
-                cursor = index_hash(int(chunk_id[14:], 16))
+                assert len(chunk_id) == 32 and int(chunk_id[:16], 16) == sequence, result
+                assert int(chunk_id[16:18], 16) == result["blob"]["space_id"], result
+                cursor = index_hash(int(chunk_id[18:], 16))
                 assert after is None or cursor > after, result
                 after = cursor
                 collected.append(chunk_id)
@@ -195,7 +196,7 @@ def verify(root):
         first = cli(0, "blob-create", "logs", 3, "--shard=1", "--request-id=create-first")
         sequence = int(first["blob"]["seq_id"])
         known_ids = ids(first)
-        assert len(known_ids) == 3 and index_hash(sequence) % 16 < 8, first
+        assert len(known_ids) == 3 and index_hash(sequence, (1 << 64) - 1) % 16 < 8, first
         assert page_ids(0, sequence) == known_ids
         original = check_blob(0, sequence, 3, 1)
         assert int(original["next_cursor"]) == int(first["next_cursor"])
@@ -223,15 +224,15 @@ def verify(root):
         rejected(0, "pg-unbind", "logs", 0, 1)
 
         # A mathematically valid ID in an owned PG is still not an issued ID.
-        forged_cursor = index_hash(int(known_ids[0][14:], 16)) + 30_000_000
-        forged = known_ids[0][:14] + f"{inverse_hash(forged_cursor):016x}"
-        assert forged not in known_ids and index_hash(int(forged[14:], 16)) == forged_cursor
+        forged_cursor = index_hash(int(known_ids[0][18:], 16)) + 30_000_000
+        forged = known_ids[0][:18] + f"{inverse_hash(forged_cursor):014x}"
+        assert forged not in known_ids and index_hash(int(forged[18:], 16)) == forged_cursor
         rejected(0, "locate", "logs", forged, code="NOT_FOUND")
         assert cli(0, "locate", "logs", known_ids[0])["chunk"]["chunk_id"] == known_ids[0]
 
         other = cli(1, "blob-create", "logs", 2, "--shard=2", "--request-id=create-other")
         other_sequence = int(other["blob"]["seq_id"])
-        assert other_sequence != sequence and index_hash(other_sequence) % 16 >= 8, other
+        assert other_sequence != sequence and index_hash(other_sequence, (1 << 64) - 1) % 16 >= 8, other
         other_ids = ids(other)
         assert page_ids(1, other_sequence) == other_ids
         acknowledged_sequences = {sequence, other_sequence}

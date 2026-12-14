@@ -17,7 +17,7 @@ def wait_until_gone(path):
 
 
 def verify(node):
-    key = "a" * 30
+    key = "a" * 32
     shard = node.root / "aa"
     trash = shard / ".trash"
     node.cli("create", key, 4)
@@ -64,13 +64,13 @@ def verify(node):
     _, error = pending.communicate(timeout=3)
     assert pending.returncode != 0 and b"chunk error (2)" in error
 
-    key96 = "ab" * 12
-    node.cli("create", key96, 4)
-    node.cli("append", key96, 0, 0, "-", data=b"blob")
-    token96 = int(node.cli("delete", key96))
-    assert node.cli("restore", key96, token96) == b"open\n"
-    assert node.cli("read", key96, 0, 4) == b"blob"
-    token96 = int(node.cli("delete", key96))
+    other_key = "ab" * 16
+    node.cli("create", other_key, 4)
+    node.cli("append", other_key, 0, 0, "-", data=b"blob")
+    other_token = int(node.cli("delete", other_key))
+    assert node.cli("restore", other_key, other_token) == b"open\n"
+    assert node.cli("read", other_key, 0, 4) == b"blob"
+    other_token = int(node.cli("delete", other_key))
 
     # Simulate elapsed wall-clock time using isolated entries in the test directory.
     node.stop()
@@ -78,8 +78,8 @@ def verify(node):
     aged = trash / f"{key}.{old}.open"
     (trash / f"{key}.{fresh}.open").rename(aged)
     trash96 = node.root / "ab" / ".trash"
-    aged96 = trash96 / f"{key96}.{old}.open"
-    (trash96 / f"{key96}.{token96}.open").rename(aged96)
+    aged96 = trash96 / f"{other_key}.{old}.open"
+    (trash96 / f"{other_key}.{other_token}.open").rename(aged96)
     unrelated = trash / "unrelated"
     unrelated.write_bytes(b"keep")
     future = trash / f"{key}.{time.time_ns() + 1000}.open"

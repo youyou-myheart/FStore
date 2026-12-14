@@ -190,6 +190,10 @@ wire::ListPGPoolResponse Client::list_pg_pool(const wire::ListPGPoolRequest& req
     return response;
 }
 
+wire::ResolveFHAResponse Client::resolve_fha(const wire::ResolveFHARequest& request) const {
+    wire::ResolveFHAResponse response; brpc::Controller controller;
+    impl_->stub.ResolveFHA(&controller, &request, &response, nullptr); check_response(controller, response); return response;
+}
 wire::PoolResponse Client::create_pool(const wire::CreatePoolRequest& request) const {
     wire::PoolResponse response; brpc::Controller controller;
     impl_->stub.CreatePool(&controller, &request, &response, nullptr); check_response(controller, response); return response;

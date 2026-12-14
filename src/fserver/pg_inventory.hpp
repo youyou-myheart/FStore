@@ -41,13 +41,11 @@ public:
     std::vector<PGSummary> list(std::uint32_t start, std::uint32_t limit) const;
     void fence(std::uint32_t pg, std::uint64_t token, std::uint64_t expected_epoch, PGMode mode);
     std::uint64_t chunk_count() const;
-    std::uint64_t legacy_count() const { return legacy_; }
 private:
     std::shared_ptr<Group> group(std::uint32_t pg) const;
     void persist(std::uint32_t pg, std::uint64_t token, std::uint64_t epoch, PGMode mode);
     struct Impl;
     std::shared_ptr<Impl> impl_;
     std::filesystem::path root_;
-    std::uint64_t legacy_ = 0;
 };
 }

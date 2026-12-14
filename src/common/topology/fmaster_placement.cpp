@@ -130,16 +130,15 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
     std::set<std::uint32_t> ids;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> blob_ranges;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> global_ranges;
-    require(catalog.reserved_blob_sequence() <= ChunkId::max_sequence, "Blob sequence exceeds 48 bits");
+    require(catalog.reserved_blob_sequence() <= ChunkId::max_local_sequence, "Blob sequence exceeds 44 bits");
     std::set<std::uint32_t> all_shards;
     for (const auto& state : catalog.spaces()) {
         const auto& named = state.space();
         require(named.routing_version() == 0 || named.routing_version() == 2, "unknown Space routing version");
         require(named.routing_version() == 2 ? !named.shard_ids().empty() : named.shard_ids().empty(), "invalid Space shard assignment");
         std::uint32_t prior = 0;
-        for (auto id : named.shard_ids()) { require(id > prior && id <= 256 && all_shards.insert(id).second, "duplicate or invalid Space shard"); prior = id; }
+        for (auto id : named.shard_ids()) { require(id > prior && id <= ChunkId::max_shard && all_shards.insert(id).second, "duplicate or invalid Space shard"); prior = id; }
         require(named.initial_pgs() <= pg_count, "invalid initial PG count");
-        require(state.reserved_sequence() == 0, "legacy Chunk sequence cannot appear in a 120-bit catalog");
         const auto& space = state.space();
         require(!space.name().empty() && space.name().size() <= 64 &&
                 space.name().find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == std::string::npos,
@@ -214,7 +213,15 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
         require(found != catalog.spaces().end() && found->space().id() == pool.space_id() && !found->space().system() && pool.space() != "metaspace", "Pool references an invalid/system Space");
         require(pool.routing_version() == 2 && !pool.shard_ids().empty(), "invalid Pool routing layout");
         std::uint32_t prior = 0;
-        for (auto id : pool.shard_ids()) { require(id > prior && id <= 256 && all_shards.insert(id).second, "duplicate or invalid Pool shard"); prior = id; }
+        for (auto id : pool.shard_ids()) { require(id > prior && id <= ChunkId::max_shard && all_shards.insert(id).second, "duplicate or invalid Pool shard"); prior = id; }
+    }
+    std::set<std::string> applications;
+    for (const auto& app : catalog.applications()) {
+        require(!app.name().empty() && app.name().size() <= 128 && metaspace::valid_name(app.name()) &&
+                applications.insert(app.name()).second && app.shard_id() && app.shard_id() <= ChunkId::max_shard &&
+                all_shards.insert(app.shard_id()).second, "duplicate or invalid FHA application");
+        const std::set<std::string> voters(app.voters().begin(), app.voters().end());
+        require(app.voters_size() == 5 && voters.size() == 5 && !voters.contains(""), "invalid FHA voter set");
     }
     std::uint64_t previous_job = 0;
     std::set<std::pair<std::string, std::uint32_t>> pending;
@@ -255,7 +262,7 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
         require(shared || job.planned_move(), "recovery has no surviving source");
         for (const auto& node : old_members) require(new_members.contains(node) || failed_members.contains(node), "unrecorded removed replica");
         require(job.cursor().empty() || ((job.phase() == wire::SEALING || job.phase() == wire::COPYING || job.phase() == wire::VERIFYING) &&
-                (job.space_name() == metaspace::name ? job.cursor().size() <= 128 && job.cursor().find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == job.cursor().npos && metaspace::pg(job.cursor()) == job.pg_id() : job.cursor().size() == 30 && valid_storage_chunk_id(job.cursor()) && ChunkId::parse(job.cursor()).pg() == job.pg_id())), "invalid recovery cursor");
+                (job.space_name() == metaspace::name ? metaspace::valid_chunk_id(job.cursor()) && metaspace::pg(job.cursor()) == job.pg_id() : valid_storage_chunk_id(job.cursor()) && ChunkId::parse(job.cursor()).pg() == job.pg_id())), "invalid recovery cursor");
         if (job.phase() != wire::RECOVERED) require(pending.emplace(job.space_name(), job.pg_id()).second, "overlapping PG recoveries");
         if (job.phase() != wire::RECOVERED) {
             auto blocked = job.old_pg(); blocked.set_recovering(true);
@@ -346,7 +353,7 @@ std::string chunk_id(std::uint32_t space, std::uint64_t sequence, std::uint64_t 
 DecodedId decode_id(std::string_view id) {
     try {
         const auto value = ChunkId::parse(id);
-        require(value.seq_id != 0, "Blob sequence must be nonzero");
+        require(ChunkId::valid_sequence(value.seq_id), "Blob sequence must be nonzero");
         return {value.space_id, value.seq_id, value.index, value.pg()};
     } catch (const std::invalid_argument& error) {
         throw Error(wire::INVALID_ARGUMENT, error.what());
@@ -381,7 +388,7 @@ std::optional<std::uint64_t> next_cursor(const wire::SpaceState& state, std::uin
     const std::uint64_t skip = range == state.ranges().end() ?
         static_cast<std::uint64_t>(pg_count - pg) + state.ranges(0).begin() :
         std::max(pg, range->begin()) - pg;
-    if (skip > UINT64_MAX - cursor) return std::nullopt;
+    if (cursor > ChunkId::max_index || skip > ChunkId::max_index - cursor) return std::nullopt;
     return cursor + skip;
 }
 

@@ -167,11 +167,12 @@ control::Config validate_control_config(control::Config config) {
     std::set<std::string> roots;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
     for (const auto& shard : config.shards()) {
-        identifier(shard.root_chunk_id());
+        if (shard.root_chunk_id() != metaspace::root(shard.id()))
+            throw std::invalid_argument("initial PaxosRoot does not match its Shard");
         if (!ids.insert(shard.id()).second || !roots.insert(shard.root_chunk_id()).second) {
             throw std::invalid_argument("duplicate shard ID or Paxos root");
         }
-        if (named && (!shard.has_space_id() || shard.space_id() > 255 || !shard.id() || shard.id() > 256 || !shard.buckets().empty()))
+        if (named && (!shard.has_space_id() || shard.space_id() >= 255 || !shard.id() || shard.id() > ChunkId::max_shard || !shard.buckets().empty()))
             throw std::invalid_argument("invalid named FHA shard");
         if (!named && (shard.has_space_id() || shard.has_pool_id() || shard.provisioning() || shard.buckets().empty())) throw std::invalid_argument("invalid legacy FHA shard");
         for (const auto& range : shard.buckets()) {
@@ -434,7 +435,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
                             MembershipChange change;
                             change.change_id = "pgmove-" + std::to_string(job.drain->recovery_token()) + "-" + std::to_string(spec.id()) + "-" + std::to_string(state.config_epoch + 1);
                             change.epoch = state.config_epoch + 1; change.old_root = state.root_id;
-                            change.new_root = routing->allocate_root(change.change_id, target.pg);
+                            change.new_root = metaspace::transfer_root(state.root_id, change.epoch, target.pg);
                             change.manifest_id = state.manifest_id; change.old_members = state.members; change.new_members = target.endpoints;
                             for (unsigned i = 0; i < 5; ++i) if (std::find(job.drain->failed_endpoints().begin(), job.drain->failed_endpoints().end(), state.members[i]) != job.drain->failed_endpoints().end()) change.excluded |= 1u << i;
                             instance.change_member(change);
@@ -1035,7 +1036,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
     }
     std::uint32_t route_sequence(std::uint64_t seq_id) const {
         require_catalog();
-        if (!seq_id || seq_id > ChunkId::max_sequence) throw std::invalid_argument("invalid 48-bit Blob sequence");
+        if (!ChunkId::valid_sequence(seq_id)) throw std::invalid_argument("invalid Blob sequence");
         if (config.routing_version() == 2) return meta::sequence_shard(seq_id);
         return route_bucket(static_cast<std::uint32_t>(hash_chunk_index(seq_id) % config.bucket_count()));
     }
@@ -1470,7 +1471,7 @@ void ShardService::Checkpoint(google::protobuf::RpcController* controller, const
 void ShardService::RouteBlob(google::protobuf::RpcController* controller, const control::RouteBlobRequest* request,
                               control::RouteBlobResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
-        if (!request->seq_id() || request->seq_id() > ChunkId::max_sequence) throw std::invalid_argument("invalid 48-bit Blob sequence");
+        if (!ChunkId::valid_sequence(request->seq_id())) throw std::invalid_argument("invalid Blob sequence");
         if (impl_->config.routing_version() == 2) {
             const auto id = meta::sequence_shard(request->seq_id());
             if (std::none_of(impl_->config.shards().begin(), impl_->config.shards().end(), [&](const auto& shard) { return shard.id() == id; })) throw NotFound("Shard not found");

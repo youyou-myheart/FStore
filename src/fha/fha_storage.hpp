@@ -189,7 +189,8 @@ public:
 
 private:
     void install_closed(const std::string&, std::uint64_t, std::string_view, bool terminal);
-    void create_impl(const std::string& id, std::uint64_t capacity, bool paxos);
+    enum class FileKind { Raw, Journal, Paxos };
+    void create_impl(const std::string& id, std::uint64_t capacity, FileKind kind);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -1,3 +1,4 @@
+#include "common/metaspace.hpp"
 #include "fha/fha_membership.hpp"
 
 #include <algorithm>
@@ -34,20 +35,24 @@ unsigned MembershipChange::eligible() const {
     }
     return mask;
 }
+void validate_members(const std::array<std::string, 5>& members) {
+    std::set<std::string> distinct;
+    for (const auto& member : members) {
+        if (member.empty() || member.size() > 256 || member.find_first_of("\r\n\t ") != member.npos || member.find('\0') != member.npos) {
+            throw std::invalid_argument("invalid membership endpoint");
+        }
+        distinct.insert(member);
+    }
+    if (distinct.size() != 5) throw std::invalid_argument("membership requires five distinct endpoints");
+}
 void MembershipChange::validate() const {
-    if (!epoch || !id(change_id) || !id(old_root) || !id(new_root) || old_root == new_root || !id(manifest_id) || (excluded & ~31u)) {
+    if (!epoch || !id(change_id) || !metaspace::is_root(old_root) || !metaspace::is_root(new_root) ||
+        old_root == new_root || !metaspace::is_manifest(manifest_id) ||
+        old_root.compare(0, 5, new_root, 0, 5) || old_root.compare(0, 5, manifest_id, 0, 5) || (excluded & ~31u)) {
         throw std::invalid_argument("invalid membership identity, epoch or exclusion mask");
     }
-    for (const auto* members : {&old_members, &new_members}) {
-        std::set<std::string> distinct;
-        for (const auto& member : *members) {
-            if (member.empty() || member.size() > 256 || member.find_first_of("\r\n\t ") != member.npos || member.find('\0') != member.npos) {
-                throw std::invalid_argument("invalid membership endpoint");
-            }
-            distinct.insert(member);
-        }
-        if (distinct.size() != 5) throw std::invalid_argument("membership requires five distinct endpoints");
-    }
+    validate_members(old_members);
+    validate_members(new_members);
     if (std::popcount(eligible()) < 3) throw std::invalid_argument("membership change requires three retained eligible voters");
 }
 bool is_membership(std::string_view bytes) { return bytes.starts_with(magic); }

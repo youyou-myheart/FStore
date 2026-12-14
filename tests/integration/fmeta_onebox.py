@@ -33,7 +33,7 @@ def verify(root):
             "rpc_timeout_ms: 100", "heartbeat_interval_ms: 100", "election_timeout_ms: 1000",
             "automatic_election: true", "kv_fsm: true", "replicate_configuration: true",
             *(f'meta_endpoints: "{address}"' for address in addresses[:5]),
-            'shards { id: 0 root_chunk_id: "topology-root" buckets { begin: 0 end: 1 } }',
+            'shards { id: 0 root_chunk_id: "0000000000000000ff00000000000000" buckets { begin: 0 end: 1 } }',
         ]))
         masters.append(Process([BUILD / "fmaster", f"--data-dir={root / f'master-{i}'}", f"--listen={addresses[5+i]}",
                                 f"--config={topology}", f"--fha-config={config}", "--heartbeat-interval-ms=100",
@@ -41,8 +41,8 @@ def verify(root):
                                addresses[5+i], root / f"master-{i}.log"))
     text += ['metadata { bucket_count: 16 capacity: 1048576',
              *(f'voter_endpoints: "{address}"' for address in addresses[:5]),
-             'shards { id: 1 root_chunk_id: "metadata-root-1" buckets { begin: 0 end: 8 } fmeta_ids: "m0" fmeta_ids: "m1" }',
-             'shards { id: 2 root_chunk_id: "metadata-root-2" buckets { begin: 8 end: 16 } fmeta_ids: "m0" fmeta_ids: "m1" }', '}']
+             'shards { id: 1 root_chunk_id: "0000100000000000ff00000000000001" buckets { begin: 0 end: 8 } fmeta_ids: "m0" fmeta_ids: "m1" }',
+             'shards { id: 2 root_chunk_id: "0000200000000000ff00000000000002" buckets { begin: 8 end: 16 } fmeta_ids: "m0" fmeta_ids: "m1" }', '}']
     topology.write_text("\n".join(text))
     observed = {}
 

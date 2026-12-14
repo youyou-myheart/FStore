@@ -1,3 +1,4 @@
+#include "common/chunk_id.hpp"
 #include "sdk/fmeta_distributed_client.hpp"
 #include "sdk/blob_writer.hpp"
 #include "sdk/coordination_session.hpp"
@@ -65,6 +66,12 @@ int main(int argc, char** argv) {
             check(client.WriteAsync(batch, token).get() == lsn, "SDK batch retry not deduplicated");
             const auto created = client.create_blob_async(names.front(), 3, "blob-" + std::to_string(shard)).get();
             check(created.blob().shard_id() == shard && created.chunks_size() == 3, "Blob routed to wrong shard");
+            for (const auto& route : created.chunks()) {
+                const auto id = chunkstore::ChunkId::parse(route.chunk_id());
+                check(id.seq_id == created.blob().seq_id() && id.shard_id() == shard &&
+                      id.local_sequence() != 0 && id.space_id == created.blob().space_id() &&
+                      id.pg() == route.pg().id(), "invalid 128-bit Chunk route");
+            }
             blobs[names.front()] = created.blob().seq_id();
             check(client.get_blob_async(created.blob().seq_id()).get().blob().blob_name() == names.front(), "sequence route wrong");
         }

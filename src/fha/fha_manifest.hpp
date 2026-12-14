@@ -18,21 +18,15 @@ inline constexpr std::uint64_t journal_rollover_bytes = 4ULL * 1024 * 1024;
 // must reach Fsm::apply after commitment. All other kinds belong to FHA. Never
 // reuse a number: older readers reject unknown operations instead of skipping.
 enum class JournalOperation : std::uint8_t {
-    Header = 1, LogRef = 2, CheckpointRef = 3, UserCommand = 4,
-    Checkpoint = 5, Heartbeat = 6, BaseCheckpointRef = 7,
-    Activation = 8, Ready = 9, HeaderV2 = 10,
-    CheckpointBarrier = 11, StepDown = 12, ChangeMember = 13,
+    LogRef = 2, Checkpoint = 5,
+    Activation = 8, Ready = 9,
     CheckpointSet = 15, BaseCheckpointSet = 16, StagingRef = 17,
-    HeaderV3 = 14, // Requires the bounded read-lease takeover protocol.
     Control = 18, ControlCommitted = 19, CheckpointDigest = 20,
-    HeaderV4 = 21, // Manifest controls and exact apply barriers.
-    HeaderV5 = 22, // Explicit commit watermark; concurrent journal appends.
-    UserCommandV2 = 23, HeartbeatV2 = 24,
-    LogBoundary = 25, // Sealed predecessor's authoritative committed prefix.
-    HeaderV6 = 26, // Failed appends may be replayed into a successor LogChunk.
+    UserCommand = 23, Heartbeat = 24, LogBoundary = 25,
+    Header = 27, // Candidate nonce (16 bytes), then predecessor ID.
 };
 
-// A newly elected V2/V3 generation is still publishing its copied baseline. A
+// A newly elected generation is still publishing its copied baseline. A
 // standby may observe its quorum progress for failure detection, but must not
 // initialize, reset, or apply the FSM from its incomplete recovery contents.
 class ActivationPending : public Unavailable {
@@ -113,7 +107,6 @@ struct Tail {
 struct TailCursor {
     struct Log {
         std::uint64_t offset = 0, lsn = 0;
-        bool terminal = false;
         std::string pending;
         unsigned replica = 0, idle = 0;
         std::chrono::steady_clock::time_point last_growth{};
@@ -121,7 +114,7 @@ struct TailCursor {
     };
     unsigned preferred_replica = 0;
     std::optional<std::chrono::steady_clock::time_point> observation_time;
-    bool quorum_read = false; // Explicit diagnostic compatibility path; normal followers leave false.
+    bool quorum_read = false; // Explicit diagnostic quorum read; normal followers leave false.
     std::string manifest, manifest_prefix;
     std::map<std::string, Log> logs;
     std::optional<MembershipChange> transfer;

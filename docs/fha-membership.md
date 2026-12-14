@@ -102,5 +102,4 @@ Paxos 文件旁的 `.paxos` 创建保护文件随文件及目录一起持久化�
 首次部署的 bootstrap 要求五个位置可用；ChangeMember 的目标准备和新 Root
 运行需要三个确认，同时仍必须满足旧配置的三个有效保留成员确认。变更期间
 会短暂停写；根空间耗尽、有效保留成员少于三个或日志 quorum 不可用时失败关闭。
-新 Prepare 摘要和 ChangeMember 记录需所有 FHA 进程升级；新 Root 的远端创建
-还要求 FServer 返回 `paxos_guarded=true`，旧版服务器不能被当作安全创建成功。
+新 Root 的远端创建要求 FServer 返回 `paxos_guarded=true`，确认已启用 Paxos 写保护。

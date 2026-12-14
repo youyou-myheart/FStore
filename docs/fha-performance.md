@@ -7,7 +7,7 @@
 - FileReplica 按 Chunk ID 划分 64 个内存桶，每桶缓存最多 4 个文件描述符（合计 256 个）、已验证逻辑尾部和每 64 KiB 的物理定位索引。正常 Append/Stat 不再扫描历史正文；冷缓存、启动恢复和历史 offset 重试仍验证文件记录。每次访问检查 inode、长度和修改时间，防止沿用被替换文件的缓存。RangeRead 验证读取帧的 CRC。Stat 不能代替磁盘巡检。
 - FHA 将已排队请求聚合为最多 128 条的一批，最多 16 批同时向五个位置发送；固定三个成功且所有前批已提交后才能推进提交前缀。FServer 等待乱序 offset 的缺口，连续写入。Paxos Prepare/Accept 保留即时 CAS，见 [流水写与单副本追尾](fha-pipeline.md)。
 - 异步请求、请求/响应对象、日志缓冲和队列节点由固定 FHA owner 创建和销毁；完成回调只发布完成标志并唤醒 owner，不执行 delete。销毁会 Join 剩余 RPC，避免回调访问失效内存。
-- follower 保存已验证 Manifest 前缀及各 Log 的接收位置、已提交位置和待 apply 后缀。V5 日志正常只读一个副本，仅取新尾部，按显式 commit_lsn 提交；apply 失败、Manifest 变更和读取失败会重建游标。若读取过程中日志刚被 GC，下次追尾重新读取当前 Manifest 并恢复新快照。
+- follower 保存已验证 Manifest 前缀及各 Log 的接收位置、已提交位置和待 apply 后缀。日志正常只读一个副本，仅取新尾部，按显式 commit_lsn 提交；apply 失败、Manifest 变更和读取失败会重建游标。若读取过程中日志刚被 GC，下次追尾重新读取当前 Manifest 并恢复新快照。
 - 近期成功的业务日志写代替重复心跳。默认从最近一次成功确认起 100 ms 内没有成功写才追加 Heartbeat。用户记录和心跳携带之前已完成 quorum 的 commit_lsn；批内后一个 LSN 不能证明前一个已经提交。读 Lease 仍从发出写请求时计时，不使用收到响应时刻延长窗口。
 
 ## Chunk ID 元数据分桶
@@ -42,7 +42,7 @@ Scan 对各桶执行 lower_bound/upper_bound，以最多 64 个栈上游标作�
 
 发布顺序：公布最终 commit_lsn → 封存旧 Log → Manifest Checkpoint 控制命令及提交 marker → 新建从 `checkpoint_lsn + 1` 开始的 Log → StagingRef 预登记各段 ID → 各段写入并封存 quorum → CheckpointDigest → CheckpointSet 发布完整段列表、长度和 LSN。主备各自在指定 LSN 生成本地快照并比较摘要，见 [Manifest 控制命令](fha-manifest-controls.md)。最后的引用达到 quorum 后，旧日志和旧快照才能进入回收。后台分段写失败保留当前 FSM 与 WAL，允许后续重试快照；Manifest 不确定写失败仍停止本世代服务。后继从已提交日志或完整快照恢复，未发布的分段不会被当成快照。StagingRef 让后继能够回收中途失败的快照段。
 
-新操作号：CheckpointSet=15、BaseCheckpointSet=16、StagingRef=17。旧版本遇到新操作会拒绝解析；启用前应升级 FHA 读写端和 FServer/FMaster 的回收协议，不能将生成新格式的数据降级给旧版本读取。
+CheckpointSet=15、BaseCheckpointSet=16、StagingRef=17。单段快照和多段快照使用同一套清单和校验流程。
 
 序列化和分段之间检查续约时机，必要时写递增日志 LSN 的心跳（不增加业务 apply_lsn），不让纯 CPU 序列化持续占住 owner 而不续约。存储自身无法及时取得 quorum 时仍然不能保证读 Lease 可用。
 
@@ -64,7 +64,7 @@ Inventory 会暴露回收标记。普通 ChunkScrubber 遇到部分副本已回�
 
 Blob 和 Pool KV 的默认去重有效期为 **24 小时**。首次提交结果、到期时间和按时间排序的索引作为同一 WriteBatch 进入 FHA；期限内相同请求返回原结果，不同请求使用同一 ID 报冲突。到期后同一 ID 可以作为新请求使用，业务自身的名称唯一性、游标等约束仍有效。
 
-`dedup_retention_ms` 在 FHA Config 或 Topology.metadata 配置，默认 86400000，0 表示新记录永久保留。修改配置不追溯延长或缩短已经持久化的到期时间。旧版本没有到期字段的记录，在有界后台扫描发现后获得一整个配置保留期，再通过 FHA 发布到期信息。
+`dedup_retention_ms` 在 FHA Config 或 Topology.metadata 配置，默认 86400000，0 表示新记录永久保留。修改配置不追溯延长或缩短已经持久化的到期时间。永久记录不补录过期时间。
 
 维护每轮最多处理 64 个到期条目，通过 FHA Delete 批次删除结果和索引；follower 只 apply 复制的命令，不根据本机时钟独立删除。批次未提交时本机 FSM 不提前变化。到期使用系统时间；运维应保持节点时钟正常。只清理去重数据，不删除 Blob、Chunk 清单或用户 KV。单个用户 KV 批次最多 4090 次操作，为内部去重和布局字段预留编码空间。
 

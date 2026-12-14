@@ -31,7 +31,6 @@ vecdb 接入：支持 C ABI/Go SDK、route_key 同分片条件批写、范围/�
 
 开发与本地运维流程已整理为 [仓库 Skills](docs/skills.md)，从 [AGENTS.md](AGENTS.md) 按任务选择：本地 onebox、开发设计、故障测试、异步内存、性能定位、vecdb 联调和提交合并。
 
-
 ## 编译与启动
 
 需要 C++20 编译器、CMake 3.20+、pkg-config、Protobuf（包括 `protoc`）和已安装的 Apache bRPC 共享库。若 bRPC 安装在自定义目录，将其 `brpc.pc` 所在目录加入 `PKG_CONFIG_PATH`，并让动态链接器能找到 bRPC 及其依赖库。
@@ -169,19 +168,19 @@ FMaster 通过 `src/kv/replicated_kv.hpp` 的 `kv::DB` 调用 `Put/Get/Delete/Wr
 
 FHA 通过系统 metaspace 的五副本 PaxosChunk 选定 Manifest ID，Manifest 可追加引用日志和 checkpoint。分离模式由 FMeta 从 FConfigSync 接收 Blob 分桶和 shard 配置；legacy FMaster 用 `--fha-config=PATH` 启用相同目录能力：leader 的 `Propose` 先取得日志 3/5 持久化确认，再 apply 到 FSM 后回复；follower 只读追尾日志并顺序 apply。`CreateBlob`、`AllocateBlobs`、`AllocateChunks` 已通过原子 Batch Set 保存序号游标、Blob 元数据和准确 Chunk ID，支持 follower 追尾、checkpoint、重启与主备切换恢复。
 
-主节点默认每 100 ms 追加日志心跳，连续 1 s 无进度后 follower 触发自动选主。Prepare/Accept 由普通条件写实现；接管通过多数派封存旧 Manifest 和日志隔离旧主，完成恢复与 FSM apply 后才能提交。旧的任意字节日志模式须显式设置 `kv_fsm: false`，同一 shard 的所有节点配置一致，没有自动数据迁移。配置、C++ FSM 接口及故障语义见 [FHA 说明](docs/fha.md)。
+主节点在连续 100 ms 没有业务写入时追加日志心跳，连续 1 s 无进度后 follower 触发自动选主。Prepare/Accept 由普通条件写实现；接管通过多数派封存旧 Manifest 和日志隔离旧主，完成恢复与 FSM apply 后才能提交。旧的任意字节日志模式须显式设置 `kv_fsm: false`，同一 shard 的所有节点配置一致，没有自动数据迁移。配置、C++ FSM 接口及故障语义见 [FHA 说明](docs/fha.md)。
 
 `fmeta_cli` 提供 `blob-get` 和 `blob-chunks`（legacy 部署使用 `fmaster_cli`），默认在读 FSM 前检查 leader 和有效读 Lease；`--stale` 可查看 follower 已应用的数据。分配支持稳定 `--request-id` 去重，创建可指定 `--shard`。`fha_cli set/get/snapshot` 在 FMeta/legacy 仍提供通用 KV 控制，分离模式 FMaster 拒绝通用 set，其中 `get` 始终是允许陈旧结果的本地读取。CLI/SDK 没有自动主节点发现、重定向或重试。
 
 FMaster 可通过 `scheduler-set` 开启 FMeta Shard 自动调度：副本补齐/故障迁出、Shard 数量均衡、Leader 数量均衡，支持 draining、持久化迁移任务和超时保护。默认保留手工放置；详见 [Shard 自动调度](docs/fmeta.md#shard-自动调度)。
 
-**Space/PG、FServer/磁盘拓扑及恢复进度默认通过 KV/FHA 复制。** 本地 `configuration.pb` 只备份已提交配置；配置写发往 `configuration_shard_id` 的主节点，备节点及空目录重启从 FHA 重建，主备无需分别创建 Space。配置查询读取可落后的本地投影，FHA 不可用时不回退文件独立写。已有旧式 Blob 预留不能直接迁移；`FSPACE06` 标记防止回退，当前仍禁止 PG 解绑。完整配置 value 仍受单个最大 8 MiB Chunk 限制；Checkpoint 已支持分段，日志和到期去重记录已有回收，在线布局迁移尚未实现。详见 [FHA 配置备份语义](docs/fha.md#配置以-kvfha-为准本地文件为备份)。
+**Space/PG、FServer/磁盘拓扑及恢复进度默认通过 KV/FHA 复制。** 本地 `configuration.pb` 只备份已提交配置；配置写发往 `configuration_shard_id` 的主节点，备节点及空目录重启从 FHA 重建，主备无需分别创建 Space。配置查询读取可落后的本地投影，FHA 不可用时不回退文件独立写。独立分配器与 FHA 目录互斥，`FSPACE07` 保存配置和分配器归属，当前仍禁止 PG 解绑。完整配置 value 仍受单个最大 8 MiB Chunk 限制；Checkpoint 已支持分段，日志和到期去重记录已有回收，在线布局迁移尚未实现。详见 [FHA 配置备份语义](docs/fha.md#配置以-kvfha-为准本地文件为备份)。
 
 ## Space 与 PG
 
 FMaster 为全集群管理固定的 10,000,000 个逻辑 PG。每个 PG 独占绑定一个 Space，Space 创建时自动领取 200 个全局空闲 PG，后续由运维通过绑定与解绑命令调整。Space 独立配置副本数、Chunk 大小和 `placement_policy`。
 
-Chunk ID 为 `seq_id:48 | space_id:8 | index:64`，共 120 位。PG 由固定的 `hash(index) % 10,000,000` 决定，副本路由必须与 Space 的 PG 绑定一致。
+普通 Chunk 和全部 FHA 内部 Chunk 使用 [128 位 Chunk ID](docs/spaces.md#chunk-id)，布局为 `shard_id:20 | seq:44 | space_id:8 | index:56`。普通 Chunk 以 `hash_index56(index) % 10,000,000` 路由到 Space 的 PG。FHA 使用 Space 255 的 200 个系统 PG。
 
 ```sh
 ./build/fmaster_cli 10.0.0.10:8090 space-create logs 3 67108864 --placement=single-dc
@@ -206,7 +205,7 @@ FServer 启动时扫描活动 Chunk 文件，重建内存中的 `PG → Chunk` �
 
 恢复状态、故障处理、SDK 路由刷新及当前限制见 [PG 故障恢复](docs/pg-recovery.md)。
 
-用户 `FreezeChunk` 产生 `Frozen / USER_FREEZE`，后台 `SealChunk`、`SealPG` 产生 `Sealed / PG_REPAIR`，首次关闭原因随文件持久化、复制和回收站恢复保留。两者都永久禁止追加；`FencePG` 是独立的 PG 临时写隔离。`chunk_cli ENDPOINT state ID [--pg-epoch=N]` 可以查看细分状态，PG 清单也返回 `close_reason`。协议旧 `frozen` 字段对两种只读状态都为 true，以兼容旧 SDK。
+用户 `FreezeChunk` 产生 `Frozen / USER_FREEZE`，后台 `SealChunk`、`SealPG` 产生 `Sealed / PG_REPAIR`，首次关闭原因随文件持久化、复制和回收站恢复保留。两者都永久禁止追加；`FencePG` 是独立的 PG 临时写隔离。`chunk_cli ENDPOINT state ID [--pg-epoch=N]` 可以查看细分状态，PG 清单也返回 `close_reason`。SDK 从关闭原因推导只读标志。
 
 ## Onebox 与测试
 
@@ -285,11 +284,11 @@ client.freeze_chunk(id, offset + length);
 
 多副本 SDK 提供两种读取语义，都按 `offset` 和 `length` 指定范围。
 
-整体读接口 `client.read_chunk(id, offset, length)` 返回一份 Chunk 数据，CLI 支持 `chunk_cli "$replicas" read "$id" OFFSET LENGTH`。先读取配置中的第一个副本，成功响应带 frozen 时直接返回。首个副本未冻结或读取失败时，并发读取其余副本。任意成功响应带 frozen 即可返回该数据，否则请求范围内完全相同的数据达到多数派 `floor(N/2) + 1` 即可返回，N 是配置中的副本总数。未达多数派时抛出 `ReplicaCommitError`，错误信息包括各副本的失败原因或相同内容的票数。旧服务端缺少冻结状态字段时按未冻结处理。
+整体读接口 `client.read_chunk(id, offset, length)` 返回一份 Chunk 数据，CLI 支持 `chunk_cli "$replicas" read "$id" OFFSET LENGTH`。先读取配置中的第一个副本，成功响应为只读状态时直接返回。首个副本未冻结或读取失败时，并发读取其余副本。任意成功响应为只读状态即可返回该数据，否则请求范围内完全相同的数据达到多数派 `floor(N/2) + 1` 即可返回，N 是配置中的副本总数。未达多数派时抛出 `ReplicaCommitError`，错误信息包括各副本的失败原因或相同内容的票数。缺少状态或状态非法视为该副本读取失败。
 
-已收到的只读响应优先于未关闭数据的票数。这里的协议 `frozen=true` 同时涵盖用户 Frozen 和后台 Sealed。满足只读或 quorum 条件后会取消其余 RPC 并返回，多数派结果无需等待慢副本。该规则信任单个副本的不可追加状态，即使其他副本尚未完成关闭也可返回。
+已收到的只读响应优先于未关闭数据的票数。只读状态涵盖用户 Frozen 和后台 Sealed。满足只读或 quorum 条件后会取消其余 RPC 并返回，多数派结果无需等待慢副本。该规则信任单个副本的不可追加状态，即使其他副本尚未完成关闭也可返回。
 
-逐副本读接口 `client.read_replicas(id, offset, length)` 并发读取所有副本，等待各自成功、失败或超时后，按配置地址顺序返回 `std::vector<ReplicaReadResult>`。每项包含 `endpoint`、`data`、`frozen`、`state` 和 `error`，不同副本的数据和状态逐条保留。成功时 `data` 是原始 `butil::IOBuf`，`frozen` 是兼容的只读标志，`state` 是 `std::optional<State>`，区分 Open、Frozen 和 Sealed；旧服务端缺少状态字段时为空。失败时 `error` 保存该副本的异常，数据和状态为空，其他副本的成功结果仍然返回。可用 `std::rethrow_exception(reply.error)` 获取 `RpcError` 或 `RemoteChunkError`。单节点 `read_with_state()` 也返回数据和细分状态。超时使用 `ClientOptions`，超过 8 MiB 的读取长度会直接抛出 `std::length_error`。
+逐副本读接口 `client.read_replicas(id, offset, length)` 并发读取所有副本，等待各自成功、失败或超时后，按配置地址顺序返回 `std::vector<ReplicaReadResult>`。每项包含 `endpoint`、`data`、`frozen`、`state` 和 `error`，不同副本的数据和状态逐条保留。成功时 `data` 是原始 `butil::IOBuf`，`frozen` 是从关闭原因推导的只读标志，`state` 是 `std::optional<State>`，区分 Open、Frozen 和 Sealed。失败时 `error` 保存该副本的异常，数据和状态为空，其他副本的成功结果仍然返回。可用 `std::rethrow_exception(reply.error)` 获取 `RpcError` 或 `RemoteChunkError`。单节点 `read_with_state()` 也返回数据和细分状态。超时使用 `ClientOptions`，超过 8 MiB 的读取长度会直接抛出 `std::length_error`。
 
 ```cpp
 const auto data = client.read_chunk(id, offset, length);
@@ -313,11 +312,11 @@ const auto replicas = client.read_replicas(id, offset, length);
 | `DeleteChunk` | Chunk ID | 本次删除的 Unix 纳秒时间戳，用于恢复 |
 | `RestoreChunk` | Chunk ID、删除时间戳 | 恢复后的 Open、Frozen 或 Sealed 状态 |
 
-协议定义见 `proto/chunk.proto`。Chunk ID 为 120 位（`seq_id:48 | space_id:8 | index:64`），使用 30 位小写十六进制字符串。仅 index 的固定哈希决定全局 PG，同一 Blob 共用序号；底层接口兼容已有的 24/32 位十六进制 ID。单次追加、读取各限 8 MiB。小记录可以用 `butil::IOBuf` 拼成一个请求。默认追加在同步成功后才返回；`--append-sync=none` 在写入内核页缓存后返回，见启动参数说明。客户端用 `RpcError` 表示 RPC 调用失败，用 `RemoteChunkError` 表示服务端业务错误。
+协议定义见 `proto/chunk.proto`。所有 Chunk ID 均为 128 位，使用 32 个小写十六进制字符。布局为 `shard_id:20 | seq:44 | space_id:8 | index:56`，同一 Blob 共用前 72 位。单次追加、读取各限 8 MiB。小记录可以用 `butil::IOBuf` 拼成一个请求。默认追加在同步成功后才返回；`--append-sync=none` 在写入内核页缓存后返回，见启动参数说明。客户端用 `RpcError` 表示 RPC 调用失败，用 `RemoteChunkError` 表示服务端业务错误。
 
 容量必须为正数，创建后固定。容量保存在 Chunk 文件的 Linux 扩展属性中，存储文件系统必须支持 `user.*` 扩展属性。文件长度随写入增长。恰好写满时追加成功，超过剩余容量的请求整批返回 `CHUNK_FULL`。同 ID 使用不同容量创建会返回 `CAPACITY_MISMATCH`。
 
-旧文件可以继续读取。旧 Chunk 首次追加前，用原 ID 调用 `CreateChunk` 补登记容量，容量至少要等于当前文件长度。升级后，旧客户端需要传入容量才能调用创建接口。
+创建时必须持久化容量。读取缺少容量属性的文件会报错，冻结文件还必须包含关闭原因。
 
 ### 乱序追加
 
@@ -366,7 +365,7 @@ const auto replicas = client.read_replicas(id, offset, length);
 
 同一 Chunk 的修改保留写锁，默认追加在 `fdatasync` 成功后发布长度并确认；`--append-sync=none` 则在完整写入页缓存后发布。文件系统、bRPC 内部和空闲等待也有各自的同步机制。
 
-120 位 Chunk 的数据操作还持有 PG 级共享隔离锁，使恢复切换能等待已经进入存储层的操作完成。每线程缓存最近访问的 PG，命中时避开 PG 目录桶锁；心跳中的 Chunk 总数通过原子计数读取。PG 成员清单只在成员或冻结状态改变时更新，普通追加和读取不修改清单。本实现不是全链路无锁。 PG 目录和成员索引均分为 64 桶，冷加载按完整 Chunk ID 分为 256 桶；PG 分页保留一致的列表、计数和 generation，见 [FServer 元数据分桶](docs/fserver-metadata.md)。
+128 位 Chunk 的数据操作还持有 PG 级共享隔离锁，使恢复切换能等待已经进入存储层的操作完成。每线程缓存最近访问的 PG，命中时避开 PG 目录桶锁；心跳中的 Chunk 总数通过原子计数读取。PG 成员清单只在成员或冻结状态改变时更新，普通追加和读取不修改清单。本实现不是全链路无锁。 PG 目录和成员索引均分为 64 桶，冷加载按完整 Chunk ID 分为 256 桶；PG 分页保留一致的列表、计数和 generation，见 [FServer 元数据分桶](docs/fserver-metadata.md)。
 
 仓库附带使用长连接 C++ SDK 的压测工具。使用临时数据目录启动 server，每轮追加测量都会创建新 Chunk。下面依次测量 16 并发热点读、16 并发单副本追加和 8 并发三副本追加。参数为操作、并发线程数、每线程操作数、每次请求字节数和服务地址。
 

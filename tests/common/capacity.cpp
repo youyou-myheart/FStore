@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "common/disk_capacity.hpp"
 #include "fserver/chunk_store.hpp"
 #include "fha/fha_instance.hpp"
@@ -63,7 +64,7 @@ struct Cluster {
     void release() { for (unsigned i = 0; i < 5; ++i) { peer(i).paused = false; for (auto* call : peer(i).calls) if (!call->done) call->release(false); } }
 };
 void pending_reservations_and_lsn() {
-    Cluster c; Instance leader(c.replicas, "root", "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    Cluster c; Instance leader(c.replicas, chunkstore::metaspace::root(1), "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
     leader.configure_capacity({260, 1 << 20}); leader.bootstrap(); leader.campaign(); c.pause();
     auto a = leader.propose_async(encode_set("a", "v"));
     auto b = leader.propose_async(encode_set("b", "v"));
@@ -80,7 +81,7 @@ void pending_reservations_and_lsn() {
     check(leader.status().capacity_rejections == 2, "capacity rejection counter wrong");
 }
 void overlapping_delete_cannot_lend_space() {
-    Cluster c; Instance leader(c.replicas, "root", "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    Cluster c; Instance leader(c.replicas, chunkstore::metaspace::root(1), "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign(); leader.propose(encode_set("k", "v")); leader.configure_capacity({130, 1 << 20}); c.pause();
     auto removal = leader.propose_async(encode_write_batch({{KvOperation::Delete, "k", ""}}));
     struct Drain { Cluster& c; ~Drain() { c.release(); } } drain{c};
@@ -89,9 +90,9 @@ void overlapping_delete_cannot_lend_space() {
     leader.propose(encode_set("k", "v")); check(leader.status().kv.estimated_bytes == 130, "released delete did not permit Put");
 }
 void recovery_bypasses_user_budget() {
-    Cluster c; Instance leader(c.replicas, "root", "a", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    Cluster c; Instance leader(c.replicas, chunkstore::metaspace::root(1), "a", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign(); leader.propose(encode_set("persisted", std::string(1000, 'x'))); leader.snapshot(); leader.step_down();
-    Instance next(c.replicas, "root", "b", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    Instance next(c.replicas, chunkstore::metaspace::root(1), "b", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
     next.configure_capacity({1, 1 << 20}); next.campaign();
     check(next.get("persisted") == std::string(1000, 'x'), "capacity limit blocked committed recovery");
     check(next.status().recovery_checkpoint_bytes > 1000, "checkpoint restore size not observable");
@@ -104,7 +105,7 @@ void recovery_bypasses_user_budget() {
     check(next.status().last_applied == before && next.status().pending_proposals == 0, "byte rejection mutated shard");
 }
 void atomic_delete_can_record_a_receipt_at_limit() {
-    Cluster c; Instance leader(c.replicas, "root", "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    Cluster c; Instance leader(c.replicas, chunkstore::metaspace::root(1), "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign(); leader.propose(encode_set("large", std::string(1000, 'x')));
     leader.configure_capacity({leader.status().kv.estimated_bytes, 1 << 20});
     leader.propose(encode_write_batch({{KvOperation::Delete,"large",""},
@@ -112,7 +113,7 @@ void atomic_delete_can_record_a_receipt_at_limit() {
     check(!leader.get("large") && leader.get("fmaster/request/deletion") == "receipt", "delete receipt prevented capacity reclamation");
 }
 void minority_full_disks_preserve_quorum() {
-    Cluster c; Instance leader(c.replicas, "root", "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    Cluster c; Instance leader(c.replicas, chunkstore::metaspace::root(1), "leader", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign();
     auto full = std::make_shared<DiskCapacity>("unused", DiskCapacity::Options{10000,0,0},
         [] { return DiskCapacity::Sample{100000,1000,true}; }, false);
@@ -175,20 +176,20 @@ void storage_rejects_before_mutating() {
     DiskCapacity::Sample sample{1000000, 900000, true};
     auto disk = std::make_shared<DiskCapacity>(d.path, DiskCapacity::Options{100000,0,0}, [&] { return sample; }, false);
     ChunkStore chunks(d.path); chunks.configure_capacity(disk);
-    const std::string id(30, '1'); chunks.create_chunk(id, 10000); chunks.append(id, "data");
-    FileReplica metadata(d.path / "meta"); metadata.configure_capacity(disk); metadata.create("m", 1024); metadata.write("m", 0, "hello");
+    const std::string id(32, '1'); chunks.create_chunk(id, 10000); chunks.append(id, "data");
+    FileReplica metadata(d.path / "meta"); metadata.configure_capacity(disk); metadata.create(test::part("m"), 1024); metadata.write(test::part("m"), 0, "hello");
     sample.available = 100000; disk->refresh();
     unit::expect<ResourceExhausted>([&] { chunks.append(id, "more"); });
     check(chunks.read_chunk(id, 0, 4) == "data", "capacity rejection poisoned normal reads");
-    unit::expect<ResourceExhausted>([&] { chunks.create_chunk(std::string(30, '2'), 10000); });
-    unit::expect<ResourceExhausted>([&] { metadata.write("m", 5, "more"); });
-    check(metadata.read("m").data == "hello", "capacity rejection latched metadata store");
-    metadata.write("m", 0, "hello"); // Idempotent retries do not consume space.
-    metadata.write("m", 5, {}, true); chunks.freeze_chunk(id);
+    unit::expect<ResourceExhausted>([&] { chunks.create_chunk(std::string(32, '2'), 10000); });
+    unit::expect<ResourceExhausted>([&] { metadata.write(test::part("m"), 5, "more"); });
+    check(metadata.read(test::part("m")).data == "hello", "capacity rejection latched metadata store");
+    metadata.write(test::part("m"), 0, "hello"); // Idempotent retries do not consume space.
+    metadata.write(test::part("m"), 5, {}, true); chunks.freeze_chunk(id);
     chunks.delete_chunk(id); // Trash retention is unaffected.
     sample.available = 900000; disk->refresh();
-    metadata.create("next", 1024); metadata.write("next", 0, "resumed");
-    check(metadata.read("next").data == "resumed", "disk budget recovery failed");
+    metadata.create(test::part("next"), 1024); metadata.write(test::part("next"), 0, "resumed");
+    check(metadata.read(test::part("next")).data == "resumed", "disk budget recovery failed");
 }
 }
 int main() { return unit::run({

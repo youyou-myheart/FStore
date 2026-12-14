@@ -23,13 +23,13 @@ def verify(root):
                               f'--node-id=m{i}', '--cluster-id=schedule-test', '--config-timeout-ms=5000'], addresses[7+i], root / f'meta-{i}.log'))
     lines += ['metadata { bucket_count: 4 capacity: 1048576', *(f'voter_endpoints: "{a}"' for a in addresses[:5])]
     for shard in range(1, 5):
-        lines.append(f'shards {{ id: {shard} root_chunk_id: "shard-{shard}" buckets {{ begin: {shard-1} end: {shard} }} fmeta_ids: "m0" fmeta_ids: "m1" }}')
+        lines.append(f'shards {{ id: {shard} root_chunk_id: "{shard:05x}00000000000ff{shard:014x}" buckets {{ begin: {shard-1} end: {shard} }} fmeta_ids: "m0" fmeta_ids: "m1" }}')
     config.write_text('\n'.join(lines + ['}']))
     for i in range(2):
         fha = root / f'master-{i}.pbtxt'
         fha.write_text('\n'.join([f'node_id: "master-{i}"', 'bucket_count: 1', 'capacity: 1048576', 'rpc_timeout_ms: 100',
             'heartbeat_interval_ms: 100', 'election_timeout_ms: 1000',
-            *(f'meta_endpoints: "{a}"' for a in addresses[:5]), 'shards { id: 0 root_chunk_id: "master-root" buckets { begin: 0 end: 1 } }']))
+            *(f'meta_endpoints: "{a}"' for a in addresses[:5]), 'shards { id: 0 root_chunk_id: "0000000000000000ff00000000000000" buckets { begin: 0 end: 1 } }']))
         masters.append(Process([BUILD / 'fmaster', f'--data-dir={root / f"master-{i}"}', f'--listen={addresses[5+i]}',
             f'--config={config}', f'--fha-config={fha}', '--heartbeat-interval-ms=100', '--heartbeat-timeout-ms=3000',
             '--probe-timeout-ms=200', '--recovery-interval-ms=60000'], addresses[5+i], root / f'master-{i}.log'))

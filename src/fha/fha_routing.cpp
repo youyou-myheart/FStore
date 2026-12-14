@@ -184,10 +184,6 @@ const StorageRoute& RoutedStorage::destination(std::uint32_t avoid) const {
     if (!best) throw Unavailable("no normal metadata PG for relocation");
     return *best;
 }
-std::string RoutedStorage::allocate_root(std::string prefix, std::uint32_t pg) const {
-    for (unsigned i = 0; i < 100000; ++i) { auto id = prefix + "-" + std::to_string(i); if (metaspace::pg(id) == pg) return id; }
-    throw Unavailable("cannot allocate Root in requested PG");
-}
 void RoutedStorage::refresh(const std::string& id) { refresh_async(id).get(); }
 async::Task<void> RoutedStorage::refresh_async(std::string id) {
     // All five background positions were captured in one owner turn. Let a

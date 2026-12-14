@@ -109,41 +109,31 @@ DecodedCommand decode_command(std::string_view command) {
     DecodedCommand decoded;
     if (operation == 1) {
         decoded.single = take_set(bytes);
-    } else if (operation == 2 || operation == 3) {
+    } else if (operation == 3) {
         decoded.is_batch = true;
         const auto count = take32(bytes);
-        if (!count || count > max_set_batch_entries || count > bytes.size() / 8) {
+        if (!count || count > max_set_batch_entries || count > bytes.size() / 9) {
             throw Corrupt("invalid FSM Set batch size");
         }
         decoded.batch.reserve(count);
         for (std::uint32_t i = 0; i != count; ++i) {
-            unsigned kind = 1;
-            if (operation == 3) {
-                kind = static_cast<unsigned char>(take_bytes(bytes, 1).front());
-                if (kind != 1 && kind != 2) throw Corrupt("unknown FSM batch operation");
-            }
+            const auto kind = static_cast<unsigned char>(take_bytes(bytes, 1).front());
+            if (kind != 1 && kind != 2) throw Corrupt("unknown FSM batch operation");
             auto entry = take_set(bytes);
             entry.deleted = kind == 2;
             if (entry.deleted && !entry.value.empty()) throw Corrupt("FSM Delete contains a value");
             decoded.batch.push_back(entry);
         }
         const auto order = [](const auto& a, const auto& b) { return a.key < b.key; };
-        if (operation == 2) {
-            std::sort(decoded.batch.begin(), decoded.batch.end(), order);
-            for (std::size_t i = 1; i != decoded.batch.size(); ++i) {
-                if (decoded.batch[i - 1].key == decoded.batch[i].key) throw Corrupt("duplicate key in FSM Set batch");
-            }
-        } else {
-            std::stable_sort(decoded.batch.begin(), decoded.batch.end(), order);
-            std::size_t kept = 0;
-            for (std::size_t begin = 0; begin < decoded.batch.size();) {
-                auto end = begin + 1;
-                while (end < decoded.batch.size() && decoded.batch[end].key == decoded.batch[begin].key) ++end;
-                decoded.batch[kept++] = decoded.batch[end - 1];
-                begin = end;
-            }
-            decoded.batch.resize(kept);
+        std::stable_sort(decoded.batch.begin(), decoded.batch.end(), order);
+        std::size_t kept = 0;
+        for (std::size_t begin = 0; begin < decoded.batch.size();) {
+            auto end = begin + 1;
+            while (end < decoded.batch.size() && decoded.batch[end].key == decoded.batch[begin].key) ++end;
+            decoded.batch[kept++] = decoded.batch[end - 1];
+            begin = end;
         }
+        decoded.batch.resize(kept);
     } else throw Corrupt("unknown FSM operation");
     if (!bytes.empty()) throw Corrupt("trailing bytes in FSM Set command");
     return decoded;
@@ -194,54 +184,19 @@ std::string encode_set(std::string_view key, std::string_view value) {
     return result;
 }
 
-std::string encode_set_batch(const std::vector<SetEntry>& entries) {
-    if (entries.empty() || entries.size() > max_set_batch_entries) throw std::invalid_argument("FSM Set batch requires 1..4096 entries");
+namespace {
+template<class Entry, class Operation>
+std::string encode_batch(const std::vector<Entry>& entries, Operation operation) {
+    if (entries.empty() || entries.size() > max_set_batch_entries)
+        throw std::invalid_argument("KV batch requires 1..4096 operations");
     std::size_t total = 13;
-    std::vector<std::string_view> keys;
-    keys.reserve(entries.size());
+    constexpr std::size_t overhead = 9;
     for (const auto& entry : entries) {
-        if (max_payload - total < 8 || entry.key.size() > max_payload - total - 8 ||
-            entry.value.size() > max_payload - total - 8 - entry.key.size()) {
-            throw std::invalid_argument("FSM Set batch exceeds metadata Chunk capacity");
-        }
-        total += 8 + entry.key.size() + entry.value.size();
-        keys.push_back(entry.key);
-    }
-    std::sort(keys.begin(), keys.end());
-    if (std::adjacent_find(keys.begin(), keys.end()) != keys.end()) throw std::invalid_argument("duplicate key in FSM Set batch");
-    std::string result;
-    result.reserve(total);
-    result.append(command_magic); result.push_back(2);
-    put32(result, static_cast<std::uint32_t>(entries.size()));
-    for (const auto& entry : entries) {
-        put32(result, static_cast<std::uint32_t>(entry.key.size()));
-        put32(result, static_cast<std::uint32_t>(entry.value.size()));
-        result.append(entry.key); result.append(entry.value);
-    }
-    put32(result, crc32(result));
-    return result;
-}
-
-std::string encode_write_batch(const std::vector<KvMutation>& entries) {
-    if (entries.empty() || entries.size() > max_set_batch_entries) throw std::invalid_argument("KV batch requires 1..4096 operations");
-    bool legacy = true;
-    std::vector<std::string_view> keys;
-    keys.reserve(entries.size());
-    for (const auto& entry : entries) {
-        if (entry.operation != KvOperation::Put && entry.operation != KvOperation::Delete) {
+        const auto kind = operation(entry);
+        if (kind != KvOperation::Put && kind != KvOperation::Delete)
             throw std::invalid_argument("unknown KV batch operation");
-        }
-        if (entry.operation == KvOperation::Delete) {
-            if (!entry.value.empty()) throw std::invalid_argument("KV Delete contains a value");
-            legacy = false;
-        }
-        keys.push_back(entry.key);
-    }
-    std::sort(keys.begin(), keys.end());
-    if (std::adjacent_find(keys.begin(), keys.end()) != keys.end()) legacy = false;
-    std::size_t total = 13;
-    const std::size_t overhead = legacy ? 8 : 9;
-    for (const auto& entry : entries) {
+        if (kind == KvOperation::Delete && !entry.value.empty())
+            throw std::invalid_argument("KV Delete contains a value");
         if (max_payload - total < overhead || entry.key.size() > max_payload - total - overhead ||
             entry.value.size() > max_payload - total - overhead - entry.key.size()) {
             throw std::invalid_argument("KV batch exceeds metadata Chunk capacity");
@@ -250,16 +205,32 @@ std::string encode_write_batch(const std::vector<KvMutation>& entries) {
     }
     std::string result;
     result.reserve(total);
-    result.append(command_magic); result.push_back(legacy ? 2 : 3);
+    result.append(command_magic); result.push_back(3);
     put32(result, static_cast<std::uint32_t>(entries.size()));
     for (const auto& entry : entries) {
-        if (!legacy) result.push_back(static_cast<char>(entry.operation));
+        result.push_back(static_cast<char>(operation(entry)));
         put32(result, static_cast<std::uint32_t>(entry.key.size()));
         put32(result, static_cast<std::uint32_t>(entry.value.size()));
         result.append(entry.key); result.append(entry.value);
     }
     put32(result, crc32(result));
     return result;
+}
+
+} // namespace
+
+std::string encode_set_batch(const std::vector<SetEntry>& entries) {
+    if (entries.size() > max_set_batch_entries) throw std::invalid_argument("too many Set entries");
+    std::vector<std::string_view> keys;
+    keys.reserve(entries.size());
+    for (const auto& entry : entries) keys.push_back(entry.key);
+    std::sort(keys.begin(), keys.end());
+    if (std::adjacent_find(keys.begin(), keys.end()) != keys.end()) throw std::invalid_argument("duplicate key in FSM Set batch");
+    return encode_batch(entries, [](const auto&) { return KvOperation::Put; });
+}
+
+std::string encode_write_batch(const std::vector<KvMutation>& entries) {
+    return encode_batch(entries, [](const auto& entry) { return entry.operation; });
 }
 
 void validate_set(std::string_view command) { (void)decode_command(command); }
@@ -272,7 +243,7 @@ std::size_t KvFsm::bucket_index(std::string_view key) noexcept {
 }
 
 // Merge one iterator per bucket without constructing a second, global map or
-// copying keys. Both Scan and legacy FKV1 snapshots retain global byte order.
+// copying keys. Both Scan and FKV1 snapshots retain global byte order.
 struct KvFsm::OrderedCursor {
     struct Entry { Values::const_iterator current, begin, end; std::string_view key; };
     static constexpr std::size_t none=bucket_count;

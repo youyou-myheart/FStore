@@ -20,10 +20,6 @@ template<class Response> State response_state(const Response& response) {
     try { return detail::wire_state(response); }
     catch (const std::invalid_argument& error) { throw RpcError(EPROTO, error.what()); }
 }
-std::optional<State> read_state(const rpc::v1::ReadResponse& response) {
-    if (!response.has_frozen() && !response.has_close_reason()) return std::nullopt;
-    return response_state(response);
-}
 namespace wire = rpc::v1;
 
 void check_size(std::size_t size) {
@@ -235,7 +231,8 @@ async::Task<ChunkClient::ReadResult> ChunkClient::read_with_state_async(std::str
     check_read_response(controller, response, length);
     butil::IOBuf result;
     result.swap(controller.response_attachment());
-    co_return {std::move(result), read_state(response), response.has_frozen() ? std::optional(response.frozen()) : std::nullopt};
+    const auto state = response_state(response);
+    co_return {std::move(result), state, is_closed(state)};
 }
 
 std::uint64_t ChunkClient::delete_chunk(std::string_view id, bool permanent) const { return delete_chunk_async(std::string(id),permanent).get(); }

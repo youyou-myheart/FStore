@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "support/lease_clock.hpp"
 #include "kv/replicated_kv.hpp"
 #include "fha/fha_instance.hpp"
@@ -34,7 +35,7 @@ public:
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) override {
         available(); file.write(id, offset, data, seal); ++writes;
         if (after_write) after_write();
-        if (lose_reply && !seal && id.find("-l") != id.npos) throw fha::Unavailable("lost durable reply");
+        if (lose_reply && !seal && test::journal_data(id)) throw fha::Unavailable("lost durable reply");
     }
 private:
     fha::FileReplica file;
@@ -56,7 +57,7 @@ struct Fixture {
         db = std::make_unique<kv::DB>(*shard);
     }
     std::unique_ptr<fha::Instance> peer(const std::string& name) {
-        return std::make_unique<fha::Instance>(replicas, "kv-root", name, fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), &clock);
+        return std::make_unique<fha::Instance>(replicas, chunkstore::metaspace::root(1), name, fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), &clock);
     }
     unsigned reads() const { unsigned count = 0; for (const auto& voter : voters) count += voter->reads; return count; }
     unsigned writes() const { unsigned count = 0; for (const auto& voter : voters) count += voter->writes; return count; }
@@ -170,7 +171,7 @@ void validation_and_capacity_preserve_state() {
     for (unsigned i = 0; i < 4096; ++i) batch.Delete(std::to_string(i));
     unit::expect<std::invalid_argument>([&] { batch.Put("too-many", "v"); });
     check(batch.Count() == 4096 && f.db->Write(batch) == 1, "operation count limit incorrect");
-    fha::Instance opaque(f.replicas, "opaque", "opaque");
+    fha::Instance opaque(f.replicas, chunkstore::metaspace::root(2), "opaque");
     unit::expect<kv::Conflict>([&] { kv::DB incompatible(opaque); });
 }
 

@@ -41,11 +41,9 @@ term 是 `(config_epoch, slot)`。成员变更后新 PaxosRoot 的 slot 可以�
 
 时钟使用 Linux `CLOCK_BOOTTIME`，计入进程暂停和宿主休眠，不使用墙上时间。协议要求各节点时钟速率误差在 ±10% 以内：新主等待的最短真实时间 `1000 / 1.1 ms` 大于旧主 Lease 的最长真实时间 `500 / 0.9 ms`。不要求节点间时间戳对齐。新主封存以后旧日志无法再取得新的写多数派；此前在途确认的 Lease 也从更早的发送时刻计算，所以等待可以覆盖它。无法满足时钟速率和休眠计时条件的运行环境不能使用本协议保证线性一致读。
 
-## 格式兼容
+## 记录格式
 
-当前新 Manifest 使用 `HeaderV5`（外层 operation = 22），同时承载 Manifest 控制协议和已有 V3 读 Lease 规则；保留前驱 ID payload 和 FJM1 帧结构。新版本兼容旧 Header / HeaderV2 / HeaderV3 / HeaderV4，接管时生成 V5；日志提交水位见 [流水写协议](fha-pipeline.md)。
-
-版本头是安全边界：旧 FHA 不认识新版本头，会拒绝恢复，不能绕过接管等待继续成为可服务的新主。启用前应升级所有承载同一 shard 的 FHA 进程；生成 V5 后不支持直接降级旧二进制。FServer 仍存储 opaque 帧；V5 流水写需要先升级支持 wait_timeout_ms 的 FServer，读 Lease 检查本身不发存储 RPC。
+Manifest 头部操作码为 27，日志通过显式提交水位标识可以应用的记录。
 
 ## 验证
 

@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "shard/fha_control.hpp"
 #include "fha/fha_storage_rpc.hpp"
 #include "support/fmaster_fixture.hpp"
@@ -64,7 +65,7 @@ public:
     }
     void Write(google::protobuf::RpcController* c, const wire::WriteRequest* q,
                wire::WriteResponse* r, google::protobuf::Closure* d) override {
-        { std::lock_guard lock(mutex_); if (held_ && (!checkpoint_only_ || q->chunk_id().find("-s") != std::string::npos)) { waiting_.push_back({c,q,r,d}); changed_.notify_all(); return; } }
+        { std::lock_guard lock(mutex_); if (held_ && (!checkpoint_only_ || q->data().starts_with("FJM1") && q->data().size() > 4 && q->data()[4] == 5)) { waiting_.push_back({c,q,r,d}); changed_.notify_all(); return; } }
         service_.Write(c,q,r,d);
     }
 #define FORWARD(name, request, response) \
@@ -205,7 +206,7 @@ struct Cluster {
         config.set_heartbeat_interval_ms(heartbeat_ms); config.set_election_timeout_ms(std::max(1000u, 3 * heartbeat_ms));
         for (const auto& voter : nodes) config.add_meta_endpoints(voter->endpoint);
         for (unsigned i = 0; i < 2; ++i) {
-            auto* shard = config.add_shards(); shard->set_id(i + 1); shard->set_root_chunk_id("root-" + std::to_string(i + 1));
+            auto* shard = config.add_shards(); shard->set_id(i + 1); shard->set_root_chunk_id(chunkstore::metaspace::root(shard->id()));
             auto* range = shard->add_buckets(); range->set_begin(i * 8); range->set_end((i + 1) * 8);
         }
         return std::make_unique<Master>(directory.path / (node + ".pbtxt"), config, store);
@@ -373,7 +374,7 @@ void membership_rpc_redirect_and_takeover() {
     const auto before = primary->status().shard();
     control::ChangeMemberRequest request;
     request.set_shard_id(1); request.set_change_id("replace-voter-e"); request.set_epoch(1);
-    request.set_old_root(before.root_chunk_id()); request.set_new_root("root-1-config-1");
+    request.set_old_root(before.root_chunk_id()); request.set_new_root(chunkstore::metaspace::transfer_root(before.root_chunk_id(), 1, 9999802));
     request.set_manifest_id(before.manifest_id()); request.set_excluded(16);
     for (unsigned i = 0; i < 5; ++i) {
         request.add_old_members(cluster.nodes[i]->endpoint);
@@ -416,7 +417,7 @@ void membership_rpc_with_unavailable_retained_voter() {
     const auto before = primary->status().shard();
     control::ChangeMemberRequest request;
     request.set_shard_id(1); request.set_change_id("replace-offline-e"); request.set_epoch(1);
-    request.set_old_root(before.root_chunk_id()); request.set_new_root("root-1-degraded");
+    request.set_old_root(before.root_chunk_id()); request.set_new_root(chunkstore::metaspace::transfer_root(before.root_chunk_id(), 1, 9999802));
     request.set_manifest_id(before.manifest_id()); request.set_excluded(16);
     for (unsigned i = 0; i < 5; ++i) {
         request.add_old_members(cluster.nodes[i]->endpoint);
@@ -463,11 +464,11 @@ void startup_routing_and_error_contract() {
     master->call(&control::FhaService_Stub::Campaign, missing, wire::NOT_FOUND);
     master->get("key", 99, wire::NOT_FOUND); master->set("key", "value", 99, wire::NOT_FOUND);
     master->snapshot(99, wire::NOT_FOUND);
-    for (const auto seq : {std::uint64_t{0}, chunkstore::ChunkId::max_sequence + 1, UINT64_MAX}) {
+    for (const auto seq : {std::uint64_t{0}, chunkstore::ChunkId::max_local_sequence + 1, chunkstore::ChunkId::sequence(chunkstore::ChunkId::max_shard, 0)}) {
         control::RouteBlobRequest request; request.set_seq_id(seq);
         master->call(&control::FhaService_Stub::RouteBlob, request, wire::INVALID_ARGUMENT);
     }
-    for (const auto seq : {std::uint64_t{1}, std::uint64_t{42}, chunkstore::ChunkId::max_sequence}) {
+    for (const auto seq : {std::uint64_t{1}, std::uint64_t{42}, chunkstore::ChunkId::max_local_sequence}) {
         control::RouteBlobRequest request; request.set_seq_id(seq);
         const auto response = master->call(&control::FhaService_Stub::RouteBlob, request);
         const auto bucket = chunkstore::hash_chunk_index(seq) % 16;

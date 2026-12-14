@@ -52,7 +52,7 @@ void backup_restart_and_fresh_follower() {
         check(store.configuration_update(0)->SerializeAsString() == replication.committed.SerializeAsString(), "changed sync snapshot differs");
         wire::SpaceResponse response; store.create_space(creation("logs", wire::PlacementPolicy::SINGLE_DATACENTER), response);
         check(replication.committed.catalog().spaces_size() == 1, "Space not committed to FHA");
-        check(file(root.path / "primary/spaces.pb").substr(0, 8) == "FSPACE06", "old binaries can reuse configuration");
+        check(file(root.path / "primary/spaces.pb").substr(0, 8) == "FSPACE07", "old binaries can reuse configuration");
         const auto old_file = file(root.path / "primary/configuration.pb");
         replication.during_commit = [&] { check(file(root.path / "primary/configuration.pb") == old_file, "backup changed before quorum commit"); };
         store.set_server_state(disabled("s1")); replication.during_commit = {};
@@ -156,6 +156,7 @@ void heartbeat_and_recovery_progress() {
                 auto* d = report.add_disks(); d->set_id(disk.id()); d->set_path(disk.path()); d->set_healthy(true);
                 d->set_total_bytes(1000000); d->set_free_bytes(900000); d->set_available_bytes(800000);
             }
+            fmaster_test::admit_writes(report);
             store.record_heartbeat(report);
         }
     }

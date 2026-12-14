@@ -45,13 +45,13 @@ FMaster 主动调用每台 FServer 的状态接口。集成测试同时运行两
 
 `fmaster_probe_test` 由 Python 集成测试调用，直接检查真实 FServer 的 bRPC 状态接口，包括错误身份、重复盘 ID、重复路径、相对路径和空盘列表。
 
-`chunk_id` 验证 120 位 ID（48 位 Blob 序号、8 位 Space、64 位索引）、固定 index 哈希和逆函数。`fmaster_spaces` 验证全局 1,000 万 PG 的紧凑存储、默认绑定 200 PG、独占与非连续绑定、运维解绑、255 个用户 Space 上限、48 位序号与 64 位游标边界。`space_integration` 运行真实多节点集群，验证管理命令、SDK 路由读写、大小限制、修复/恢复及 SIGKILL 后重启。回收站测试覆盖新旧长度 ID 的过期清理。
+`chunk_id` 验证 128 位 ID（20 位 Shard、44 位序号、8 位 Space、56 位索引）、固定 index 哈希和逆函数。`fmaster_spaces` 验证全局 1,000 万 PG 的紧凑存储、默认绑定 200 PG、独占与非连续绑定、运维解绑、255 个用户 Space 上限、44 位本地序号与 56 位游标边界。`space_integration` 运行真实多节点集群，验证管理命令、SDK 路由读写、大小限制、修复/恢复及 SIGKILL 后重启。回收站测试覆盖 128 位 ID 的过期清理。
 
 ## 存储与多副本
 
 `append_sync` UT 在真实文件操作周围记录同步调用，验证默认批量同步、`none` 追加不调用同步、立即可读、容量拒绝、写入/同步失败不确认，以及关闭、创建、修复安装和目录变更仍然同步。还覆盖显式 SyncChunk 必须调用 fdatasync、可继续追加、重复同步、精确长度检查、Frozen/Sealed 状态保留、epoch/PG fence、同步失败阻止后续修改，以及并发追加不能越过正在执行的同步。`append_sync_rpc` 验证默认和显式两种启动策略、非法/重复参数、乱序追加、容量检查、Freeze 和节点间修复，并覆盖单节点/多副本 sync 命令、返回长度不一致、部分副本缺失、补齐后重试和缺口未填时的同步范围。`chunk_closure_rpc` 检查 SyncChunk 的 SDK 请求字段及错误响应，`space_integration` 覆盖 SpaceChunk.sync。这些测试不模拟整机掉电，也不把进程重启当作页缓存数据的持久性证明。
 
-`chunk_closure` UT 覆盖 USER_FREEZE / PG_REPAIR 区分、首次关闭原因不被交叉调用覆盖、并发 Freeze/Seal、缺失或错误 token、长度校验、重启扫描、删除恢复、修复原子替换原因、旧文件兼容、rename 前残留属性和损坏原因拒绝。`chunk_closure_rpc` 通过受控 bRPC 回复验证单节点及逐副本 SDK 的细分状态、Sealed 的只读快速读取、旧回复兼容与非法枚举/矛盾字段拒绝。
+`chunk_closure` UT 覆盖 USER_FREEZE / PG_REPAIR 区分、首次关闭原因不被交叉调用覆盖、并发 Freeze/Seal、缺失或错误 token、长度校验、重启扫描、删除恢复、修复原子替换原因、缺失关闭属性拒绝、rename 前残留属性和损坏原因拒绝。`chunk_closure_rpc` 通过受控 bRPC 回复验证单节点及逐副本 SDK 的细分状态、Sealed 的只读快速读取、拒绝缺少关闭状态或枚举值非法的响应。
 
 `pg_recovery` 还检查 33 个真实 Chunk 的两种关闭原因，在存活源和新目标上的文件属性均一致；覆盖 SOURCE fence 下单 Chunk Seal RPC 的 token 校验、源和目标 SIGKILL 后重启、Sealed 的追加错误码、删除恢复和 SDK 细分状态。
 
@@ -109,7 +109,7 @@ ctest --test-dir build -R '^(fmaster_placement|fmaster_batch|replica_client_pool
 
 四组包含 24 个具名场景，失败时输出场景名与断言原因。缓存测试使用可控构造工厂和 barrier/promise 协调并发，不依靠 sleep 制造竞态；真实 bRPC、进程恢复与数据 I/O 仍由原集成测试覆盖。新 UT 发现并固定了 SDK 接受同批混合 Space ID/规格的缺口，SDK 在整批校验通过后才填充缓存和建立句柄。
 
-`named_space_kv` 验证 Space 只绑定 PG、Pool 原子分配 Shard、多个 Pool 共用 Space 时的 Blob/KV/去重隔离、旧 v2 Space 元数据可读以及失败/丢回复重试。`named_space_onebox` 验证 Pool 自动启动、缓存 SDK、FMeta/FMaster 切主、系统 metaspace 自动建立和 FHA 按 PG 保存、FServer 重启恢复。
+`named_space_kv` 验证 Space 只绑定 PG、Pool 原子分配 Shard、多个 Pool 共用 Space 时的 Blob/KV/去重隔离、FHA 组和业务 Shard 编号唯一以及失败/丢回复重试。`named_space_onebox` 验证 Pool 自动启动、缓存 SDK、FMeta/FMaster 切主、系统 metaspace 自动建立和 FHA 按 PG 保存、FServer 重启恢复。
 
 `fmaster_configuration` 还覆盖 metaspace 初始化幂等、用户接口隔离、错误投票配置/占用冲突拒绝、备节点恢复及普通修复不调度系统 PG；`fha_storage` 覆盖旧文件迁入 PG、混合布局重启、错误 PG/重复文件拒绝和不完整尾记录恢复；`fha_storage_rpc` 校验 metaspace PG 参数；`chunk_closure` 验证普通 Chunk 接口拒绝系统 Space ID。默认 onebox 部署测试使用 5 个 FServer、2 个 FMeta、1 个 FMaster，自动初始化系统空间。
 

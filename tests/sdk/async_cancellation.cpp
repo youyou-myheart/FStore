@@ -33,7 +33,7 @@ public:
         std::lock_guard lock(mutex_);
         while (released_ < arrived_) {
             auto call = calls_[released_++];
-            call.response->mutable_status()->set_code(wire::OK); call.response->set_frozen(true);
+            call.response->mutable_status()->set_code(wire::OK); call.response->set_close_reason(wire::USER_FREEZE);
             call.controller->response_attachment().append("x"); call.done->Run();
         }
     }
@@ -67,7 +67,7 @@ void completed_rpc_allows_immediate_owner_exit() {
     struct QuickRead final : wire::ChunkService {
         void ReadChunk(google::protobuf::RpcController* controller, const wire::ReadRequest*, wire::ReadResponse* response,
                        google::protobuf::Closure* done) override {
-            response->mutable_status()->set_code(wire::OK); response->set_frozen(true);
+            response->mutable_status()->set_code(wire::OK); response->set_close_reason(wire::USER_FREEZE);
             static_cast<brpc::Controller*>(controller)->response_attachment().append("x"); done->Run();
         }
     } service;

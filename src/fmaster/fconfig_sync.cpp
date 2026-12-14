@@ -17,7 +17,7 @@ struct FConfigSync::Impl {
     master::Store& store;
     ShardService& fha;
     const std::chrono::milliseconds interval;
-    struct Target { bool supports_delta = false; std::weak_ptr<const config_sync::Image> acknowledged; std::string id; std::chrono::steady_clock::time_point configured; brpc::Channel channel; ::fstore::meta::v1::FConfigSyncService_Stub stub{&channel}; };
+    struct Target { std::weak_ptr<const config_sync::Image> acknowledged; std::string id; std::chrono::steady_clock::time_point configured; brpc::Channel channel; ::fstore::meta::v1::FConfigSyncService_Stub stub{&channel}; };
     struct Pending { std::shared_ptr<const ::fstore::meta::v1::PushConfigurationRequest> request; brpc::Controller call; ::fstore::meta::v1::MetaStatus response; bool started = false; ~Pending() { if (started) brpc::Join(call.call_id()); } };
     std::jthread worker;
     Impl(master::Store& s, ShardService& f, std::chrono::milliseconds i) : store(s), fha(f), interval(i), worker([this](std::stop_token stop) { run(stop); }) {}
@@ -49,7 +49,7 @@ struct FConfigSync::Impl {
                             targets.emplace(node.endpoint(), std::move(target));
                         }
                         auto& target = *targets.at(node.endpoint());
-                        if (target.id != node.id()) { target.acknowledged.reset(); target.supports_delta = false; }
+                        if (target.id != node.id()) { target.acknowledged.reset(); }
                         target.id = node.id(); target.configured = now;
                     }
                     for (auto it = targets.begin(); it != targets.end();) {
@@ -58,16 +58,16 @@ struct FConfigSync::Impl {
                     }
                     // Nodes with the same acknowledged base share the encoded
                     // request. Diff each base once, not once per FMeta.
-                    std::map<std::pair<std::uint64_t, bool>, std::shared_ptr<const ::fstore::meta::v1::PushConfigurationRequest>> requests;
+                    std::map<std::uint64_t, std::shared_ptr<const ::fstore::meta::v1::PushConfigurationRequest>> requests;
                     std::vector<std::unique_ptr<Pending>> pending; pending.reserve(targets.size());
                     for (const auto& [endpoint, target] : targets) {
                         (void)endpoint;
                         auto item = std::make_unique<Pending>(); pending.push_back(std::move(item));
                         auto base = target->acknowledged.lock();
-                        const auto key = std::make_pair(base ? base->snapshot.revision() : 0, target->supports_delta);
+                        const auto key = base ? base->snapshot.revision() : 0;
                         auto& prepared = requests[key];
                         if (!prepared) prepared = std::make_shared<const ::fstore::meta::v1::PushConfigurationRequest>(
-                            config_sync::prepare(*current, base.get(), target->supports_delta, observations));
+                            config_sync::prepare(*current, base.get(), observations));
                         auto& call = *pending.back(); call.request = prepared; call.started = true;
                         target->stub.PushConfiguration(&call.call, call.request.get(), &call.response, brpc::DoNothing());
                     }
@@ -104,7 +104,6 @@ struct FConfigSync::Impl {
                         else if (call.response.status().code() != ::fstore::master::v1::OK) observation.set_error(call.response.status().message());
                         else if (call.response.node_id() != target->id) observation.set_error("FMeta node identity mismatch");
                         else {
-                            target->supports_delta = call.response.supports_delta();
                             if (config_sync::acknowledged(*current, call.response)) {
                                 target->acknowledged = current;
                                 observation.set_topology_revision(current->snapshot.topology().revision());

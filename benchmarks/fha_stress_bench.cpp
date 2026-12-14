@@ -1,3 +1,4 @@
+#include "common/metaspace.hpp"
 #include "fha/fha_instance.hpp"
 #include "fha/fha_storage_rpc.hpp"
 #include "kv/replicated_kv.hpp"
@@ -22,7 +23,7 @@ int main(int argc, char** argv) try {
         throw std::invalid_argument("invalid stress bounds");
     std::vector<std::shared_ptr<fha::Replica>> replicas;
     for (unsigned i = 7; i < 12; ++i) replicas.push_back(std::make_shared<fha::RpcReplica>(argv[i], timeout));
-    const auto root = "stress-root-" + std::to_string(getpid());
+    const auto root = chunkstore::metaspace::root(getpid() % chunkstore::ChunkId::max_shard + 1);
     fha::Instance leader(replicas, root, "leader", fha::max_chunk_bytes, std::make_unique<fha::KvFsm>());
     fha::Instance follower(replicas, root, "follower", fha::max_chunk_bytes, std::make_unique<fha::KvFsm>());
     leader.bootstrap(); leader.campaign(); kv::DB db(leader);

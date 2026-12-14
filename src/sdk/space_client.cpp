@@ -94,7 +94,7 @@ SpaceClient::ChunkBatch SpaceClient::allocate_chunks_impl(std::uint64_t seq_id, 
                                                         std::uint32_t count, std::string_view request_id) const { return allocate_chunks_impl_async(seq_id, start_cursor, count, std::string(request_id)).get(); }
 async::Task<SpaceClient::ChunkBatch> SpaceClient::allocate_chunks_impl_async(std::uint64_t seq_id, std::optional<std::uint64_t> start_cursor, std::uint32_t count, std::string request_id) const {
     if (!count || count > 1024) throw std::invalid_argument("allocation count must be in 1..1024");
-    if (!seq_id || seq_id > ChunkId::max_sequence) throw std::invalid_argument("invalid Blob sequence");
+    if (!ChunkId::valid_sequence(seq_id)) throw std::invalid_argument("invalid Blob sequence");
     master::wire::AllocateChunksRequest request;
     request.set_name(space_); request.set_count(count); request.set_seq_id(seq_id);
     request.set_request_id(std::string(request_id));
@@ -114,7 +114,7 @@ async::Task<SpaceClient::ChunkBatch> SpaceClient::allocate_chunks_impl_async(std
 
 master::wire::GetBlobResponse SpaceClient::get_blob(std::uint64_t seq_id, bool allow_stale) const { return get_blob_async(seq_id, allow_stale).get(); }
 async::Task<master::wire::GetBlobResponse> SpaceClient::get_blob_async(std::uint64_t seq_id, bool allow_stale) const {
-    if (!seq_id || seq_id > ChunkId::max_sequence) throw std::invalid_argument("invalid Blob sequence");
+    if (!ChunkId::valid_sequence(seq_id)) throw std::invalid_argument("invalid Blob sequence");
     master::wire::GetBlobRequest request;
     request.set_space(space_); request.set_seq_id(seq_id); request.set_allow_stale(allow_stale);
     auto response = co_await (meta_ ? meta_->get_blob_async(request) : master_.get_blob_async(request));
@@ -125,7 +125,7 @@ async::Task<master::wire::GetBlobResponse> SpaceClient::get_blob_async(std::uint
 master::wire::ListBlobChunksResponse SpaceClient::list_blob_chunks(std::uint64_t seq_id,
     std::optional<std::uint64_t> after_cursor, std::uint32_t limit, bool allow_stale) const { return list_blob_chunks_async(seq_id, after_cursor, limit, allow_stale).get(); }
 async::Task<master::wire::ListBlobChunksResponse> SpaceClient::list_blob_chunks_async(std::uint64_t seq_id, std::optional<std::uint64_t> after_cursor, std::uint32_t limit, bool allow_stale) const {
-    if (!seq_id || seq_id > ChunkId::max_sequence) throw std::invalid_argument("invalid Blob sequence");
+    if (!ChunkId::valid_sequence(seq_id)) throw std::invalid_argument("invalid Blob sequence");
     if (!limit || limit > 1024) throw std::invalid_argument("page limit must be in 1..1024");
     master::wire::ListBlobChunksRequest request;
     request.set_space(space_); request.set_seq_id(seq_id); request.set_limit(limit); request.set_allow_stale(allow_stale);

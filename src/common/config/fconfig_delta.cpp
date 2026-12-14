@@ -144,21 +144,20 @@ master::ConfigurationSnapshot apply(const Image& base, const wire::Configuration
     require(result.layout_identity() == base.snapshot.layout_identity() && result.topology().cluster_id() == base.snapshot.topology().cluster_id(), "configuration identity changed");
     return result;
 }
-wire::PushConfigurationRequest prepare(const Image& target, const Image* base, bool supported, const master::ListResponse& observations) {
+wire::PushConfigurationRequest prepare(const Image& target, const Image* base, const master::ListResponse& observations) {
     wire::PushConfigurationRequest request; request.set_protocol_version(1);
     request.set_configuration_revision(target.snapshot.revision()); request.set_configuration_checksum(target.checksum);
     *request.mutable_observations()->mutable_servers() = observations.servers();
-    if (supported && base && base->snapshot.revision() == target.snapshot.revision() && base->bytes == target.bytes) return request;
-    if (supported && base) {
+    if (base && base->snapshot.revision() == target.snapshot.revision() && base->bytes == target.bytes) return request;
+    if (base) {
         auto delta = difference(*base, target);
         if (delta && delta->ByteSizeLong() < target.bytes.size()) { *request.mutable_delta() = std::move(*delta); return request; }
     }
     *request.mutable_snapshot() = target.snapshot;
-    if (!supported) *request.mutable_observations()->mutable_topology() = target.snapshot.topology(); // Old FMeta compatibility.
     return request;
 }
 bool acknowledged(const Image& target, const wire::MetaStatus& response) {
-    return response.has_status() && response.status().code() == master::OK && !response.need_snapshot() && response.supports_delta() &&
+    return response.has_status() && response.status().code() == master::OK && !response.need_snapshot() &&
         response.configuration_revision() == target.snapshot.revision() && response.configuration_checksum() == target.checksum;
 }
 }

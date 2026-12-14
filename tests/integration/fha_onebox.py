@@ -42,8 +42,8 @@ def verify(root):
             f"node_id: {json.dumps(name)}", "bucket_count: 16", "capacity: 8388608", "rpc_timeout_ms: 100",
             "automatic_election: false", "kv_fsm: false",
             *(f"meta_endpoints: {json.dumps(address)}" for address in addresses[:5]),
-            'shards { id: 1 root_chunk_id: "root.1" buckets { begin: 0 end: 8 } }',
-            'shards { id: 2 root_chunk_id: "root.2" buckets { begin: 8 end: 16 } }',
+            'shards { id: 1 root_chunk_id: "0000100000000000ff00000000000001" buckets { begin: 0 end: 8 } }',
+            'shards { id: 2 root_chunk_id: "0000200000000000ff00000000000002" buckets { begin: 8 end: 16 } }',
         ]))
         masters.append(Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={directory}", f"--listen={addresses[5 + i]}",
                                 f"--fha-config={config}"], addresses[5 + i], root / f"{name}.log"))

@@ -15,7 +15,7 @@ struct Directory {
     Directory() { char name[] = "/tmp/fstore-pg-inventory-XXXXXX"; if (!::mkdtemp(name)) throw std::runtime_error("mkdtemp"); path = name; }
     ~Directory() { fs::remove_all(path); }
 };
-std::string id(unsigned sequence, unsigned pg = 37) { return ChunkId{sequence, 1, unhash_chunk_index(pg)}.str(); }
+std::string id(unsigned sequence, unsigned pg = 37) { return ChunkId{sequence, 1, unhash_index56(pg)}.str(); }
 
 void lifecycle() {
     Directory root;
@@ -37,13 +37,13 @@ void lifecycle() {
         check(::write(fd, "copy", 4) == 4, "staging write");
         store.install_replica(c, fd, {4, 4096, State::Frozen}); ::close(fd);
         check(store.inventory().page(38, "", 10).chunks[0].state == State::Frozen, "repair installation index");
-        store.create_chunk(std::string(32, 'a'), 4096);
+        unit::expect<std::invalid_argument>([&] { store.create_chunk(std::string(30, 'a'), 4096); });
         store.delete_chunk(b);
         std::ofstream(root.path / a.substr(0, 2) / (b + ".creating")) << "ignored";
     }
     {
         ChunkStore store(root.path);
-        check(store.inventory().chunk_count() == 2 && store.inventory().legacy_count() == 1, "scan excludes trash/staging/legacy");
+        check(store.inventory().chunk_count() == 2, "scan excludes trash/staging");
         const auto pgs = store.inventory().list(37, 1);
         check(pgs.size() == 1 && pgs[0].id == 37 && pgs[0].count == 1 && pgs[0].open_count == 0, "PG list");
         check(store.read_chunk(a, 0, 4) == "data" && store.read_chunk(c, 0, 4) == "copy", "scan preserved contents");
@@ -116,6 +116,21 @@ void inflight_barrier() {
     guard.reset(); fence.get();
     unit::expect<WriteUnavailable>([&] { inventory.guard(id(1), 0, PGAccess::Namespace); });
 }
+void reject_invalid_storage_ids() {
+    for (const auto& key : {std::string(24, 'a'), std::string(30, 'a'), std::string(32, 'f')}) {
+        Directory root;
+        {
+            ChunkStore store(root.path);
+            unit::expect<std::invalid_argument>([&] { store.create_chunk(key, 100); });
+        }
+        const auto shard = root.path / key.substr(0, 2);
+        fs::create_directories(shard);
+        const auto path = shard / (key + ".open");
+        std::ofstream(path) << "reject";
+        unit::expect<std::runtime_error>([&] { ChunkStore store(root.path); });
+        check(fs::file_size(path) == 6, "startup modified rejected Chunk file");
+    }
+}
 void malformed_scan() {
     Directory root;
     { ChunkStore store(root.path); store.create_chunk(id(1), 100); store.inventory().fence(37, 1, 0, PGMode::Source); }
@@ -129,4 +144,4 @@ void malformed_scan() {
 }
 }
 int main() { return unit::run({{"retired volume trash", retired_volume_trash}, {"inventory lifecycle and restart", lifecycle}, {"durable PG fences", fences},
-                              {"in-flight namespace barrier", inflight_barrier}, {"reject corrupt scan", malformed_scan}}); }
+                              {"in-flight namespace barrier", inflight_barrier}, {"reject unsupported IDs", reject_invalid_storage_ids}, {"reject corrupt scan", malformed_scan}}); }

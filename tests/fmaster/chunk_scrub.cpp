@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "fserver/chunk_service.hpp"
 #include "fserver/chunk_store.hpp"
 #include "fha/fha_storage_rpc.hpp"
@@ -58,12 +59,14 @@ struct Fixture {
             const auto revision = store->set_disk(disk);
             control::HeartbeatReport report; report.set_server_id(r.id()); report.set_endpoint(r.endpoint()); report.set_config_revision(revision);
             auto* d = report.add_disks(); d->set_id("d"); d->set_path(disk.disk().path()); d->set_healthy(true); d->set_total_bytes(100000000); d->set_free_bytes(90000000); d->set_available_bytes(90000000);
-            report.set_pg_recovery_capable(true); store->record_heartbeat(report);
+            report.set_pg_recovery_capable(true);
+            fmaster_test::admit_writes(report);
+            store->record_heartbeat(report);
         }
         auto request = fmaster_test::creation("data", control::PlacementPolicy::SINGLE_DATACENTER); request.set_initial_pg_count(1);
         control::SpaceResponse response; store->create_space(request, response);
     }
-    std::string id(unsigned n) { return chunkstore::ChunkId{n, 0, chunkstore::unhash_chunk_index(0)}.str(); }
+    std::string id(unsigned n) { return chunkstore::ChunkId{n, 0, chunkstore::unhash_index56(0)}.str(); }
     void write(int node, const std::string& id, std::string_view data, bool closed = true) {
         auto& s = nodes[node]->store; s.create_chunk(id, 131072); s.append(id, data); if (closed) s.freeze_chunk(id);
     }
@@ -207,22 +210,25 @@ void metadata_uses_same_monitor_and_transport() {
     std::vector<std::shared_ptr<chunkstore::fha::Replica>> replicas;
     std::vector<std::shared_ptr<JournalPeer>> peers;
     for (auto& n : f.nodes) { auto p = std::make_shared<JournalPeer>(n->metadata.store()); peers.push_back(p); replicas.push_back(p); }
-    chunkstore::fha::Instance leader(replicas, "paxos-root", "leader", 8192, std::make_unique<chunkstore::fha::KvFsm>());
+    chunkstore::fha::Instance leader(replicas, chunkstore::metaspace::root(1), "leader", 8192, std::make_unique<chunkstore::fha::KvFsm>());
     leader.bootstrap(); leader.campaign(); leader.propose(chunkstore::fha::encode_set("key", "value"));
-    const auto checkpoint = leader.status().manifest_id + "-c0-s0";
+    auto part = chunkstore::ChunkId::parse(leader.status().manifest_id);
+    // Log, post-barrier Log, then the first checkpoint part.
+    part.index = (part.index + 2) & (chunkstore::metaspace::manifest_bit - 1);
+    const auto checkpoint = part.str();
     peers[4]->fail_id = checkpoint;
     leader.snapshot(); leader.heartbeat(); // Checkpoint itself already has a sealed quorum.
     peers[4]->fail_id.clear();
     check(!f.nodes[4]->metadata.store().journal_head(checkpoint), "fault did not leave a missing metadata Chunk");
     const auto expected = f.nodes[0]->metadata.store().journal_snapshot(checkpoint);
-    const auto root_before = f.nodes[0]->metadata.store().read("paxos-root").data;
+    const auto root_before = f.nodes[0]->metadata.store().read(chunkstore::metaspace::root(1)).data;
     {
         master::ChunkScrubber scrubber(*f.store, std::chrono::milliseconds(10), std::chrono::milliseconds(2000));
         until([&] { return f.nodes[4]->metadata.store().journal_head(checkpoint).has_value(); });
         until([&] { return f.store->chunk_repairs().empty(); });
         check(f.nodes[4]->metadata.store().journal_snapshot(checkpoint).data == expected.data, "metadata repair bytes differ");
-        check(f.nodes[0]->metadata.store().read("paxos-root").data == root_before, "ordinary repair modified Paxos history");
-        check(!f.nodes[0]->metadata.store().journal_head("paxos-root"), "Paxos entered ordinary inventory");
+        check(f.nodes[0]->metadata.store().read(chunkstore::metaspace::root(1)).data == root_before, "ordinary repair modified Paxos history");
+        check(!f.nodes[0]->metadata.store().journal_head(chunkstore::metaspace::root(1)), "Paxos entered ordinary inventory");
         leader.snapshot(); // A replacement snapshot now covers the first one.
         f.nodes[0]->metadata.store().retire_journal(checkpoint);
         until([&] { return std::all_of(f.nodes.begin(), f.nodes.end(), [&](const auto& n) { return n->metadata.store().journal_retired(checkpoint); }); });
@@ -243,7 +249,7 @@ void active_metadata_waits_for_writer_rollover() {
     std::vector<std::shared_ptr<chunkstore::fha::Replica>> replicas;
     std::vector<std::shared_ptr<JournalPeer>> peers;
     for (auto& n : f.nodes) { auto p = std::make_shared<JournalPeer>(n->metadata.store()); peers.push_back(p); replicas.push_back(p); }
-    chunkstore::fha::Instance leader(replicas, "paxos-root", "leader", 8192, std::make_unique<chunkstore::fha::KvFsm>());
+    chunkstore::fha::Instance leader(replicas, chunkstore::metaspace::root(1), "leader", 8192, std::make_unique<chunkstore::fha::KvFsm>());
     leader.bootstrap(); leader.campaign(); const auto log = leader.observe()->log_id;
     peers[4]->fail_id = log;
     leader.propose(chunkstore::fha::encode_set("key", "quorum-committed"));

@@ -2,7 +2,7 @@
 
 FMeta 的每组业务 Shard 同时提供 Blob/Chunk 目录和用户 KV，复用 `Shard → KV → FHA → LOG/FSM`。用户 KV 与内部 Blob 元数据使用独立 key 前缀，同名不互相覆盖；例如用户写 `fmaster/layout` 只会写入用户命名空间。通用 FHA 控制接口禁止修改这些保留前缀。
 
-每个 Shard 的 KvFsm 内部再按完整 key 哈希划分 64 个有序 map，由同一固定 owner 线程维护；这是本地数据结构分桶，不改变 Pool 到 Shard 的路由。跨桶 WriteBatch 仍原子提交，Scan 保持全局字节序，原有 Checkpoint 格式兼容。快照时切为新可写层和旧只读层，删除保留墓碑，后台序列化旧层，完成后由 owner 分批合并；详见 [两层快照](checkpoint-io.md#两层-kv-与精确-lsn)。实现与取舍见 [FSM 分桶说明](fha-performance.md#fsm-按-key-分桶)。
+每个 Shard 的 KvFsm 内部再按完整 key 哈希划分 64 个有序 map，由同一固定 owner 线程维护；这是本地数据结构分桶，不改变 Pool 到 Shard 的路由。跨桶 WriteBatch 仍原子提交，Scan 保持全局字节序。快照时切为新可写层和旧只读层，删除保留墓碑，后台序列化旧层，完成后由 owner 分批合并；详见 [两层快照](checkpoint-io.md#两层-kv-与精确-lsn)。实现与取舍见 [FSM 分桶说明](fha-performance.md#fsm-按-key-分桶)。
 
 ## 创建 Space、Pool 并启动 Shard
 
@@ -42,9 +42,9 @@ Pool 必须指定已有的用户 Space 和 `--shards=N`，允许多个 Pool 引�
 
 Space 按名称、规格和初始 PG 数幂等；Pool 按名称、绑定 Space 和 Shard 数幂等，参数变化返回冲突。新增 Pool 只新增相应 workers，保留已有 Shard。第一版 Pool 的 Space 引用和有序 Shard 清单不可变，不支持删除、重绑定或调整 Shard 数。
 
-路由规则：`pool.shard_ids[hash_name(name_or_key) % shard_count]`。`hash_name` 是固定的 FNV-1a 字节哈希再经过 `hash_chunk_index`，版本随配置持久化。Blob 名称在 Pool 内唯一，大小写敏感，允许 1..1024 字节，不允许 NUL。用户 KV 的 key/value 支持二进制和空字节。新布局的 48-bit seq_id 使用高 40-bit 本 Shard 计数器、低 8-bit `(全局 shard_id - 1)`，因此仅凭 seq_id/Chunk ID 也能路由，完整 Chunk ID 的位宽没有变化。全局最多 256 个 Shard，ID 为 1..256、不复用。
+路由规则：`pool.shard_ids[hash_name(name_or_key) % shard_count]`。`hash_name` 是固定的 FNV-1a 字节哈希再经过 `hash_chunk_index`，版本随配置持久化。Blob 名称在 Pool 内唯一，大小写敏感，允许 1..1024 字节，不允许 NUL。用户 KV 的 key/value 支持二进制和空字节。Blob 序号 使用高 20 位全局 Shard ID、低 44 位本地递增计数器。FMaster 保留 0，Pool 与外部 FHA 共享 1 到 1,048,575。详见 [Chunk ID](spaces.md#chunk-id)。
 
-已有全局桶布局保留原语义，不能通过修改 routing_version 混入新序号空间；本次没有提供在线数据迁移工具。新模式不支持旧的无名称 `AllocateBlobs`。已有 v2 Space→Shard 目录也保持旧 `space` 请求和 key 前缀；不会自动改成 Pool。新 Pool 请求必须带 `pool`，即使只有一个 Pool 也不会按 Space 自动猜测。新 `DistributedClient` 第二个参数明确为 Pool 名称。
+固定桶和无 Pool 的命名 Space 可独立使用。Pool 模式下 Blob 需要名称，通过名称哈希路由到所属 Shard。
 
 ## SDK 与 bRPC 接口
 
@@ -82,7 +82,7 @@ for (auto shard : db.Shards()) {
 
 SDK 与服务端都会拒绝跨 Shard 的原子批次，拒绝前不修改数据；不提供跨 Shard 事务或全局一致快照。分页之间可以发生写入，游标不持有快照。Blob 目录 SDK 还提供按名称或 seq_id 查询、继续分配 Chunk、列出 Chunk ID、定位 Chunk。创建 Blob 只提交目录分配，物理 Chunk 的创建和数据读写仍由 FServer 接口负责。
 
-写入通过 `Shard → KV → FHA → LOG 3/5 持久化 → FSM apply` 返回。request_id 可选，最多 128 个安全 ASCII 字符；在该 Pool 的目标 Shard 内对完整批次去重，重复相同请求返回原 LSN，同 token 不同内容返回冲突。token 不提供跨 Shard 去重，默认保留 24 小时，过期后同一 ID 可作为新请求使用；到期清理通过 FHA 复制。单批最多 4090 次操作；实际编码（含命名空间、去重记录）受单条日志容量限制，过大请求在提交前拒绝。Checkpoint 已支持分段写入，配套日志、快照及去重记录回收；已增加 ConditionalWriteKV 条件批写，用户 KV 的通用 TTL API 仍未提供。参数、恢复内存限制与升级要求见 [FHA 性能与回收](fha-performance.md)。
+写入通过 `Shard → KV → FHA → LOG 3/5 持久化 → FSM apply` 返回。request_id 可选，最多 128 个安全 ASCII 字符；在该 Pool 的目标 Shard 内对完整批次去重，重复相同请求返回原 LSN，同 token 不同内容返回冲突。token 不提供跨 Shard 去重，默认保留 24 小时，过期后同一 ID 可作为新请求使用；到期清理通过 FHA 复制。单批最多 4090 次操作；实际编码（含命名空间、去重记录）受单条日志容量限制，过大请求在提交前拒绝。Checkpoint 已支持分段写入，配套日志、快照及去重记录回收；已增加 ConditionalWriteKV 条件批写，用户 KV 的通用 TTL API 仍未提供。参数与恢复内存限制见 [FHA 性能与回收](fha-performance.md)。
 
 SDK 在明确的 `NOT_LEADER/WRONG_SHARD` 提交前拒绝时尝试其他承载节点，并最多刷新一次路由；读请求还会尝试跳过不可达节点。写请求遇到网络错误或其他结果不确定错误直接返回，不自行重发；调用方可等待恢复、`Refresh()` 后携带相同 request_id 和参数重试。FMaster 地址由调用方提供，目前不自动发现 FMaster 主节点。
 
@@ -108,7 +108,7 @@ FSTORE_NAMED_ARTIFACT_DIR=/tmp/fstore-named-run \
   python3 -B tests/integration/named_space_onebox.py build
 ```
 
-`named_space_kv` 单测覆盖Space/Pool 分离、共享 Space 的 Blob/KV/去重隔离、旧 v2 目录读取、资源原子分配、丢回复重试、均衡放置、路由、二进制 KV、去重、跨 Shard 拒绝、分页、备节点追尾、切主、checkpoint 恢复和 quorum 不足不提前 apply。
+`named_space_kv` 单测覆盖Space/Pool 分离、共享 Space 的 Blob/KV/去重隔离、新目录重启恢复、资源原子分配、丢回复重试、均衡放置、路由、二进制 KV、去重、跨 Shard 拒绝、分页、备节点追尾、切主、checkpoint 恢复和 quorum 不足不提前 apply。
 
 `named_space_onebox` 启动 5 个 FServer、2 个 FMaster、4 个 FMeta，不手工 bootstrap 业务 Shard；验证缺少一个投票节点时等待、自动初始化和选主、真实 SDK 二进制 KV/批次/Blob、增加共享 Space 的 Pool 不重启旧 Leader、缓存客户端读写、FMeta 故障和空目录恢复、FMaster 在创建过程中故障后续做任务。
 
@@ -116,10 +116,9 @@ Pool 的元数据使用 `fmaster/pool-name/<pool-id>/...`、`fuser/pool/<pool-id
 
 ## 本地 Lease 强读
 
-Get/Scan 不再为每次查询追加 quorum 日志。读前获取 `(config_epoch, slot)`，读后再次检查角色、Lease 和完整 term，检查失败不发布 value、entries 或分页游标。后台日志心跳仍每 100 ms 续约；Lease 期限从发送日志的时刻计算，当前协议为 500 ms。Scan 每一页独立检查，没有 MVCC 跨页快照；带 route_key 的扫描用组 revision 校验整个分页过程，变化时拒绝继续并要求重试。Blob 元数据读按约定只做读前检查。接管等待、时钟假设和 HeaderV3 升级要求见 [FHA 读 Lease](fha-read-lease.md)。
+Get/Scan 不再为每次查询追加 quorum 日志。读前获取 `(config_epoch, slot)`，读后再次检查角色、Lease 和完整 term，检查失败不发布 value、entries 或分页游标。100 ms 内没有业务日志时才追加心跳；Lease 期限从发送日志的时刻计算，当前协议为 500 ms。Scan 每一页独立检查，没有 MVCC 跨页快照；带 route_key 的扫描用组 revision 校验整个分页过程，变化时拒绝继续并要求重试。Blob 元数据读按约定只做读前检查。接管等待、时钟假设和 Manifest 格式见 [FHA 读 Lease](fha-read-lease.md)。
 
 通用 Watch、会话 Lease 和 NotifyBarrier 的接口、恢复语义及 SDK 示例见 [KV 协调模块](kv-coordination.md)。
-
 
 ## vecdb 路由组、条件写与范围扫描
 

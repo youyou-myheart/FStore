@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "fserver/chunk_service.hpp"
 #include "fserver/chunk_store.hpp"
 #include "fserver/chunk_repair.hpp"
@@ -201,7 +202,7 @@ void partial_repair_expires_on_owner() {
     trace.add(node.dir.path, "/#", owner);
     RepairReceiver receiver(node.store, &node.meta.store(), 20ms);
     rpc::v1::RepairBlock block; block.set_chunk_id(id); block.set_transfer_id("partial");
-    block.set_total_length(2); block.set_capacity(8); block.set_frozen(true); block.set_close_reason(rpc::v1::USER_FREEZE);
+    block.set_total_length(2); block.set_capacity(8); block.set_close_reason(rpc::v1::USER_FREEZE);
     block.set_crc32c(butil::crc32c::Value("a", 1));
     butil::IOBuf data; data.append("a", 1);
     check(receiver.receive(block, data) == 1, "partial repair offset");
@@ -221,7 +222,7 @@ void partial_repair_expires_on_owner() {
 void metadata_rpc_repair_inventory_gc() {
     Node a, b;
     Tracing tracing;
-    const std::string id = "owner-journal";
+    const std::string id = test::part("owner-journal");
     a.track(id, true); b.track(id, true);
     fha::RpcReplica peer(a.endpoint()), target(b.endpoint());
     peer.create_journal(id, 8192);

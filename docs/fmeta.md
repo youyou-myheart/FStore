@@ -61,12 +61,12 @@ metadata {
   voter_endpoints: "127.0.0.1:8103"
   voter_endpoints: "127.0.0.1:8104"
   shards {
-    id: 1 root_chunk_id: "metadata-root-1"
+    id: 1 root_chunk_id: "0000100000000000ff00000000000001"
     buckets { begin: 0 end: 8 }
     fmeta_ids: "meta-a" fmeta_ids: "meta-b"
   }
   shards {
-    id: 2 root_chunk_id: "metadata-root-2"
+    id: 2 root_chunk_id: "0000200000000000ff00000000000002"
     buckets { begin: 8 end: 16 }
     fmeta_ids: "meta-a" fmeta_ids: "meta-b"
   }
@@ -86,7 +86,7 @@ meta_endpoints: "127.0.0.1:8101"
 meta_endpoints: "127.0.0.1:8102"
 meta_endpoints: "127.0.0.1:8103"
 meta_endpoints: "127.0.0.1:8104"
-shards { id: 0 root_chunk_id: "topology-root" buckets { begin: 0 end: 1 } }
+shards { id: 0 root_chunk_id: "0000000000000000ff00000000000000" buckets { begin: 0 end: 1 } }
 ```
 
 ```sh
@@ -161,11 +161,11 @@ FMaster 的配置变更先在独立 FHA/KV 达到 3/5 持久化并 apply，然�
 
 只有返回的节点身份、版本和校验值都匹配，发送端才推进 ACK。超时不代表失败或成功，不提前推进；已经应用的同一增量可重复 ACK，不再次应用。乱序或缺失基线返回 `need_snapshot`，不修改配置、不刷新配置有效期，下轮发送全量。接收进程重启后不从本地备份接受增量或轻量刷新，必须先全量确认；FMaster 重启/切主后也先建立全量基线。版本落后、同版本不同内容、集群 ID 不符的全量快照被拒绝。
 
-发送端默认缓存最近 16 个配置镜像，额外以编码快照总大小 64 MiB 限制（至少保留最新一份；内存另有 protobuf 对象开销）。节点只持有弱引用，不会因失联长期占住旧镜像。基线淘汰、未知 schema 字段、增量大于或等于全量时均发送全量。相同基线的节点复用本轮请求和增量计算。旧 FMeta 不声明 `supports_delta` 时保留旧式全量格式，新 FMeta 同样兼容旧 FMaster 的全量推送。
+发送端默认缓存最近 16 个配置镜像，额外以编码快照总大小 64 MiB 限制（至少保留最新一份；内存另有 protobuf 对象开销）。节点只持有弱引用，不会因失联长期占住旧镜像。基线淘汰、未知 schema 字段、增量大于或等于全量时均发送全量。相同基线的节点复用本轮请求和增量计算。。
 
 健康观测仍按轮发送完整 FServer 状态列表，避免未变状态因本地 TTL 过期；增量/刷新消息不再夹带重复的拓扑和 FMeta 状态。配置变化走增量，但本地 `configuration.pb` 仍保存完整的已提交快照，FHA 配置 KV 的编码和持久化格式不变。成功的管理命令表示配置已提交，并不表示所有 FMeta 已 ACK。
 
-`fmeta_cli ENDPOINT status` 可查看 `supports_delta`、`configuration_checksum`、`full_pushes`、`delta_pushes`、`refresh_pushes`、`sync_bytes`。计数从进程启动开始，统计已接受的请求（含幂等重试），字节数不含 bRPC 封装；失败或请求补全量的消息不计入。
+`fmeta_cli ENDPOINT status` 可查看 `configuration_checksum`、`full_pushes`、`delta_pushes`、`refresh_pushes`、`sync_bytes`。计数从进程启动开始，统计已接受的请求（含幂等重试），字节数不含 bRPC 封装；失败或请求补全量的消息不计入。
 
 FMeta 的 `configuration.pb` 只是接收投影的备份。重启、空目录重建都须收到有效推送后才开放目录服务；Blob/Chunk 状态从各自 shard 的 FHA checkpoint/日志恢复。FMeta 不主动探测 FServer，分配使用推送的健康视图。配置推送与 Blob 分配不构成跨 shard 原子事务，PG 变更最终由 FServer 的 epoch/修复状态隔离旧路由。
 
@@ -173,9 +173,9 @@ FMeta 的 `configuration.pb` 只是接收投影的备份。重启、空目录重
 
 改变承载关系会先阻止新调用、排空当前调用，再仅增删受影响的 shard workers；未变更 worker 保留 FHA/FSM 和 Leader 状态。排空期间仍可能短暂延迟该进程的新 RPC。相同配置或纯 Space/PG/健康变化不重建 workers。禁用/移除节点会撤销承载；旧地址短期内也会收到撤销快照，不可达时依靠超时停止服务。相同 root 的接管沿用 FHA 的多数派封存与代际隔离。
 
-第一版限制：最多 256 个 FMeta、256 组元数据 shard；初始桶范围必须完整覆盖且不重叠。创建布局后禁止直接修改桶、root、容量和五个存储投票成员，只允许调整 shard 的 FMeta 承载节点。新增节点不等于新增桶；在线扩 shard/重分桶和存储成员迁移尚未实现。FMaster root 不能与元数据 shard root 重复。全量配置仍受 FHA 单 Chunk 最大 8 MiB 的限制。FConfigSync 不含认证机制，沿用当前可信集群网络假设。
+集群最多 256 个 FMeta，每个进程最多承载 256 组本地 Shard。Pool 与外部 FHA 共享 20 位编号。固定桶布局最多 256 组元数据 Shard。初始桶范围必须完整覆盖且不重叠。创建布局后禁止直接修改桶、root、容量和五个存储投票成员，只允许调整 shard 的 FMeta 承载节点。新增节点不等于新增桶；在线扩 shard/重分桶和存储成员迁移尚未实现。FMaster root 不能与元数据 shard root 重复。全量配置仍受 FHA 单 Chunk 最大 8 MiB 的限制。FConfigSync 不含认证机制，沿用当前可信集群网络假设。
 
-已有合并模式目录不能仅通过替换进程名迁移。拓扑和 Blob 原来可能共用 root，布局身份也已持久化；这次未提供数据拆分迁移工具，旧集群应保持 `--role=legacy` 直至执行专门迁移。
+分离部署的拓扑 FHA 与 FMeta Shard 使用各自独立的 Root。
 
 ## Shard 自动调度
 
@@ -229,7 +229,7 @@ FMaster 在修改前使用拓扑 revision CAS 和 FHA leader 读 Lease 检查，
 
 第一版全局最多一个 Operator，故障检查优先，任务间有 cooldown；数量均衡不等同于字节数、QPS、CPU 或内存均衡。尚未实现热点调度、权重/机房标签约束、抢占和并发 Operator。数量相差不超过 1 是健康且放置可行时的目标，主备组合限制可能使 Leader 均衡停在局部最优。故障开始时间是当前 FMaster 的观测状态，切主后重新累计宽限期；已创建的迁移任务不会丢失。持续高写入使 follower 无法追平时，迁移等待或超时，不降低检查条件。
 
-旧布局的新 root 仍需显式 bootstrap；v2 Space 创建的 root 由 FMaster 自动初始化，承载迁移不重建丢失的投票历史。旧的固定端点 SDK 仍须访问当前 Shard Leader；v2 的 `DistributedClient` 提供缓存路由、Leader 探测及明确拒绝时的重试，详见分布式 KV 文档。
+固定桶部署需要显式 bootstrap。Pool 创建的 Root 由 FMaster 自动初始化，承载迁移不重建丢失的投票历史。旧的固定端点 SDK 仍须访问当前 Shard Leader；v2 的 `DistributedClient` 提供缓存路由、Leader 探测及明确拒绝时的重试，详见分布式 KV 文档。
 
 ## 验证
 

@@ -13,7 +13,7 @@ def verify(root, mode):
     try:
         target = Node(root / "target", "--append-sync=none")
         try:
-            key = "00000000000101" + "0" * 16
+            key = "000000000000000101" + "0" * 14
             source.cli("create", key, 8)
             assert source.cli("sync", key, 0) == b"0\n"
             with ThreadPoolExecutor(max_workers=8) as pool:
@@ -47,7 +47,7 @@ def verify(root, mode):
                 return result.stdout
             assert replicated("sync", key, 8) == b"8\n"
             assert replicated("sync", key) == b"8\n"
-            fresh = "00000000000201" + "0" * 16
+            fresh = "000000000000000201" + "0" * 14
             source.cli("sync", fresh, error=b"chunk error (2)")
             for node in (source, target):
                 node.cli("create", fresh, 16)

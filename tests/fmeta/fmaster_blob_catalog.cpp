@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "support/lease_clock.hpp"
 #include "fmeta/fmeta_shard.hpp"
 #include "kv/replicated_kv.hpp"
@@ -37,7 +38,7 @@ public:
     fha::Head head(const std::string& id) override { available(); return file_.head(id); }
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) override {
         available(); file_.write(id, offset, data, seal);
-        if (lose_log_reply && !seal && id.find("-l") != id.npos) throw fha::Unavailable("durable log acknowledgement lost");
+        if (lose_log_reply && !seal && test::journal_data(id)) throw fha::Unavailable("durable log acknowledgement lost");
     }
 private:
     fha::FileReplica file_;
@@ -76,7 +77,7 @@ struct Fixture {
         db = std::make_unique<chunkstore::kv::DB>(*primary);
         catalog = std::make_unique<chunkstore::meta::Shard>(*db, store, 0, 16, std::move(ranges), std::move(layout));
     }
-    std::unique_ptr<fha::Instance> make_shard(const std::string& node, const std::string& root = "blob-root-0") {
+    std::unique_ptr<fha::Instance> make_shard(const std::string& node, const std::string& root = chunkstore::metaspace::root(0)) {
         return std::make_unique<fha::Instance>(replicas, root, node, fha::max_chunk_bytes, std::make_unique<fha::KvFsm>(), &clock);
     }
     void heal() { for (auto& voter : voters) { voter->online = true; voter->lose_log_reply = false; } }
@@ -109,7 +110,7 @@ std::vector<std::string> ids(const google::protobuf::RepeatedPtrField<wire::Chun
     for (const auto& route : routes) result.push_back(route.chunk_id());
     return result;
 }
-std::uint64_t cursor(const std::string& id) { return chunkstore::hash_chunk_index(chunkstore::ChunkId::parse(id).index); }
+std::uint64_t cursor(const std::string& id) { return chunkstore::hash_index56(chunkstore::ChunkId::parse(id).index); }
 template<class Response, class Operation> void rejected(Response& response, wire::Code code, Operation&& operation) {
     const auto before = response.SerializeAsString();
     check(unit::expect<master::Error>(operation).code() == code, "unexpected catalog rejection code");
@@ -299,19 +300,19 @@ void locate_rejects_unissued_ids_inside_valid_namespace() {
     wire::LocateChunkRequest request; request.set_name("logs"); request.set_chunk_id(created.chunks(0).chunk_id());
     wire::LocateChunkResponse located; f.catalog->locate_chunk(request, located);
     check(located.chunk().chunk_id() == created.chunks(0).chunk_id(), "issued ID cannot be located");
-    const auto forged = chunkstore::ChunkId{created.blob().seq_id(), static_cast<std::uint8_t>(created.blob().space_id()),
-        chunkstore::unhash_chunk_index(created.next_cursor())}.str();
+    const auto forged = chunkstore::ChunkId(created.blob().seq_id(), static_cast<std::uint8_t>(created.blob().space_id()),
+        chunkstore::unhash_index56(created.next_cursor())).str();
     request.set_chunk_id(forged);
     rejected(located, wire::NOT_FOUND, [&] { f.catalog->locate_chunk(request, located); });
-    const auto unknown_blob = chunkstore::ChunkId{created.blob().seq_id() + 10000,
-        static_cast<std::uint8_t>(created.blob().space_id()), chunkstore::ChunkId::parse(created.chunks(0).chunk_id()).index}.str();
+    const auto unknown_blob = chunkstore::ChunkId(created.blob().seq_id() + 10000,
+        static_cast<std::uint8_t>(created.blob().space_id()), chunkstore::ChunkId::parse(created.chunks(0).chunk_id()).index).str();
     request.set_chunk_id(unknown_blob);
     rejected(located, wire::NOT_FOUND, [&] { f.catalog->locate_chunk(request, located); });
 }
 
 void shards_allocate_globally_unique_hash_owned_sequences() {
     Fixture f({{0, 8}}, "catalog-layout-split-v1");
-    auto second = f.make_shard("second", "blob-root-1"); second->bootstrap(); second->campaign();
+    auto second = f.make_shard("second", chunkstore::metaspace::root(1)); second->bootstrap(); second->campaign();
     chunkstore::kv::DB database(*second);
     chunkstore::meta::Shard catalog(database, f.store, 1, 16, {{8, 16}}, "catalog-layout-split-v1");
     std::set<std::uint64_t> sequences; std::set<std::string> chunks;
@@ -387,7 +388,7 @@ void finalized_lengths_survive_checkpoint_and_takeover() {
     rejected(response, wire::CONFLICT, [&] { f.catalog->finalize_chunk(invalid, response); });
     invalid = request; invalid.set_length(65537);
     rejected(response, wire::INVALID_ARGUMENT, [&] { f.catalog->finalize_chunk(invalid, response); });
-    invalid = request; invalid.set_chunk_id(chunkstore::ChunkId{created.blob().seq_id(), static_cast<std::uint8_t>(created.blob().space_id()), chunkstore::unhash_chunk_index(9999999)}.str());
+    invalid = request; invalid.set_chunk_id(chunkstore::ChunkId(created.blob().seq_id(), static_cast<std::uint8_t>(created.blob().space_id()), chunkstore::unhash_index56(9999999)).str());
     rejected(response, wire::NOT_FOUND, [&] { f.catalog->finalize_chunk(invalid, response); });
     auto replay = create(*f.catalog, 2, "finalize-create");
     check(replay.chunks(0).has_closed() && replay.chunks(0).closed().length() == 7, "allocation retry reopened a finalized Chunk");

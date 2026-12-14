@@ -11,7 +11,7 @@
 
 namespace chunkstore::fha {
 
-// HeaderV3 protocol constants. Every candidate fences the predecessor and
+// Lease protocol constants. Every candidate fences the predecessor and
 // waits takeover_grace before serving. Clock rates must stay within +/-10%:
 // 1000/1.1 ms > 500/0.9 ms. Wall-clock offsets do not participate.
 inline constexpr auto read_lease_duration = std::chrono::milliseconds(500);
@@ -28,6 +28,11 @@ public:
     virtual Time now() const = 0;
     virtual void wait_until(Time deadline) = 0;
     static LeaseClock& system(); // Linux CLOCK_BOOTTIME includes host suspend.
+};
+
+struct ReadLeaseWindow {
+    ReadTerm term;
+    LeaseClock::Time sent, deadline;
 };
 
 // Owner-thread local read authorization. Follower progress remains separate.
@@ -52,6 +57,9 @@ public:
     ReadTerm check(LeaseClock::Time now) const {
         if (!valid(now)) throw Conflict("leader read lease expired; wait for a successful log renewal");
         return term_;
+    }
+    ReadLeaseWindow window(LeaseClock::Time now) const {
+        return {check(now), sent_, deadline_};
     }
 private:
     ReadTerm term_;

@@ -174,32 +174,32 @@ void verify_limits(const fs::path& root) {
               "global pool limit or compact metadata failed");
         rejected([&] { store.create_space(creation("no-room", wire::PlacementPolicy::SINGLE_DATACENTER), response); });
         const auto seq = blob(store, "all");
-        auto last = chunks(store, "all", seq, UINT64_MAX, 1);
-        check(!last.has_next_cursor() && chunkstore::hash_chunk_index(chunkstore::ChunkId::parse(last.chunks(0).chunk_id()).index) == UINT64_MAX,
-              "64-bit cursor boundary failed");
-        rejected([&] { chunks(store, "all", seq, UINT64_MAX, 2); });
+        auto last = chunks(store, "all", seq, chunkstore::ChunkId::max_index, 1);
+        check(!last.has_next_cursor() && chunkstore::hash_index56(chunkstore::ChunkId::parse(last.chunks(0).chunk_id()).index) == chunkstore::ChunkId::max_index,
+              "56-bit cursor boundary failed");
+        rejected([&] { chunks(store, "all", seq, chunkstore::ChunkId::max_index, 2); });
         bind.set_start(10000000); bind.set_count(1);
         rejected([&] { store.bind_pgs(bind, response); });
     }
-    // Exercise the final two 48-bit Blob sequences without wrapping.
+    // Exercise the final two 44-bit Blob sequences without wrapping.
     const auto file = root / "pool-limit" / "spaces.pb";
     std::ifstream saved(file, std::ios::binary);
     const std::string bytes((std::istreambuf_iterator<char>(saved)), {});
     wire::SpaceCatalog near_limit;
     check(near_limit.ParseFromString(bytes.substr(16)), "fixture decode failed");
-    near_limit.set_reserved_blob_sequence(chunkstore::ChunkId::max_sequence - 2);
-    near_limit.mutable_spaces(0)->mutable_blob_sequences(0)->set_end(chunkstore::ChunkId::max_sequence - 2);
-    write_catalog(root / "pool-limit", near_limit, "FSPACE03");
+    near_limit.set_reserved_blob_sequence(chunkstore::ChunkId::max_local_sequence - 2);
+    near_limit.mutable_spaces(0)->mutable_blob_sequences(0)->set_end(chunkstore::ChunkId::max_local_sequence - 2);
+    write_catalog(root / "pool-limit", near_limit, "FSPACE07");
     {
         master::Store store(root / "pool-limit");
         node(store, 1, "a"); node(store, 2, "a"); node(store, 3, "a");
         wire::CreateBlobRequest create; create.set_space("all"); create.set_preallocate_chunks(2);
         wire::CreateBlobResponse created; store.create_blob(create, created);
-        check(created.blob().seq_id() == chunkstore::ChunkId::max_sequence - 1 && created.chunks_size() == 2,
-              "CreateBlob truncated the 48-bit sequence boundary");
+        check(created.blob().seq_id() == chunkstore::ChunkId::max_local_sequence - 1 && created.chunks_size() == 2,
+              "CreateBlob truncated the 44-bit sequence boundary");
         wire::AllocateBlobsRequest request; request.set_name("all"); request.set_count(1);
         wire::AllocateBlobsResponse response; store.allocate_blobs(request, response);
-        check(response.blobs(0).seq_id() == chunkstore::ChunkId::max_sequence, "48-bit sequence boundary truncated");
+        check(response.blobs(0).seq_id() == chunkstore::ChunkId::max_local_sequence, "44-bit sequence boundary truncated");
         rejected([&] { store.allocate_blobs(request, response); });
         const auto before = created.SerializeAsString();
         rejected([&] { store.create_blob(create, created); });
@@ -207,10 +207,7 @@ void verify_limits(const fs::path& root) {
     }
     wire::SpaceCatalog legacy; legacy.set_revision(1); legacy.set_next_space_id(1);
     write_catalog(root / "empty-legacy", legacy, "FSPACE02");
-    { master::Store upgraded(root / "empty-legacy"); }
-    std::ifstream input(root / "empty-legacy" / "spaces.pb", std::ios::binary);
-    char magic[8]; input.read(magic, 8);
-    check(std::string(magic, 8) == "FSPACE04", "empty legacy catalog not upgraded");
+    rejected([&] { master::Store unsupported(root / "empty-legacy"); });
     legacy.add_spaces()->mutable_space()->set_name("old-space");
     write_catalog(root / "allocated-legacy", legacy, "FSPACE02");
     rejected([&] { master::Store unsupported(root / "allocated-legacy"); });

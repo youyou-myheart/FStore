@@ -64,7 +64,7 @@ struct Directory {
     Directory() { char name[] = "/tmp/fserver-buckets-XXXXXX"; if (!mkdtemp(name)) throw std::runtime_error("mkdtemp"); path = name; }
     ~Directory() { std::error_code ignored; fs::remove_all(path, ignored); }
 };
-std::string id(unsigned sequence, unsigned pg = 37) { return ChunkId{sequence, 1, unhash_chunk_index(pg)}.str(); }
+std::string id(unsigned sequence, unsigned pg = 37) { return ChunkId{sequence, 1, unhash_index56(pg)}.str(); }
 std::string other_bucket(const std::string& a, bool same) {
     for (unsigned sequence = 1; sequence < 10000; ++sequence) {
         const auto b = id(sequence);

@@ -8,7 +8,6 @@ namespace chunkstore {
 namespace {
 State decode(ssize_t count, const char* data) {
     if (count < 0) {
-        if (errno == ENODATA) return State::Frozen;
         throw std::system_error(errno, std::generic_category(), "read chunk close reason");
     }
     const std::string_view reason(data, count);

@@ -54,7 +54,7 @@ void initial_routes_and_continuation() {
     check(result.has_status() && result.has_blob() && result.blob().seq_id() == 1 && result.chunks_size() == 1024,
           "missing Blob or initial batch");
     check(result.blob().space_id() == space.space().id() && result.revision() == space.revision(), "wrong Space or revision");
-    check(chunkstore::hash_chunk_index(chunkstore::ChunkId::parse(result.chunks(0).chunk_id()).index) == result.blob().start_cursor(),
+    check(chunkstore::hash_index56(chunkstore::ChunkId::parse(result.chunks(0).chunk_id()).index) == result.blob().start_cursor(),
           "initial cursor does not match first Chunk");
     std::set<std::string> ids;
     for (const auto& chunk : result.chunks()) {

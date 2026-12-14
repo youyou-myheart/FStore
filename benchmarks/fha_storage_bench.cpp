@@ -1,3 +1,4 @@
+#include "common/metaspace.hpp"
 // Append+Stat cost as a journal grows. Real FileReplica fsyncs remain enabled.
 #include "fha/fha_storage.hpp"
 #include <algorithm>
@@ -12,12 +13,13 @@ int main() {
     try {
         std::vector<double> latency; latency.reserve(1024);
         {
-            chunkstore::fha::FileReplica file(name); file.create("journal", 8 * 1024 * 1024);
+            const auto id = chunkstore::ChunkId{1, 255, 0}.str();
+            chunkstore::fha::FileReplica file(name); file.create(id, 8 * 1024 * 1024);
             const std::string data(4096, 'v');
             for (unsigned i = 0; i < 1024; ++i) {
                 const auto start = std::chrono::steady_clock::now();
-                file.write("journal", std::uint64_t(i) * data.size(), data);
-                if (file.head("journal").length != (i + 1) * data.size()) return 2;
+                file.write(id, std::uint64_t(i) * data.size(), data);
+                if (file.head(id).length != (i + 1) * data.size()) return 2;
                 latency.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
             }
         }

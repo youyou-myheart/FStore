@@ -181,7 +181,7 @@ void snapshot_order_and_size_checks() {
     check(source.get("large") == large && source.last_applied() == 3, "oversize snapshot changed live state");
 }
 
-void atomic_batch_mixes_insert_overwrite_and_legacy_set() {
+void atomic_batch_mixes_insert_overwrite_and_single_set() {
     KvFsm fsm;
     fsm.apply(1, encode_set("existing", "old"));
     const std::string binary_key("a\0\xff", 3), binary_value("\xff\0z", 3);
@@ -195,9 +195,9 @@ void atomic_batch_mixes_insert_overwrite_and_legacy_set() {
     fsm.apply(2, command);
     check(fsm.snapshot() == snapshot, "identical batch retry changed state");
     unit::expect<Conflict>([&] { fsm.apply(2, encode_set_batch({{"new", "different"}})); });
-    fsm.apply(3, encode_set("new", "legacy after batch"));
-    check(fsm.get("new") == "legacy after batch" && fsm.get("existing") == "updated",
-          "legacy Set did not interoperate with batch state");
+    fsm.apply(3, encode_set("new", "single after batch"));
+    check(fsm.get("new") == "single after batch" && fsm.get("existing") == "updated",
+          "single Set did not interoperate with batch state");
 }
 
 void malformed_batches_never_partially_apply() {
@@ -211,7 +211,7 @@ void malformed_batches_never_partially_apply() {
     };
     for (std::size_t size = 0; size < valid.size(); ++size) rejected(std::string_view(valid).substr(0, size));
     auto bad = valid;
-    bad.at(27) = 'a'; // Second key duplicates the first, with a valid checksum.
+    bad.at(4) = 2; // Untyped batches are not valid, even with a matching checksum.
     checksum(bad); rejected(bad);
     bad = valid;
     replace32(bad, 5, 0); checksum(bad); rejected(bad);
@@ -355,7 +355,7 @@ void ordered_put_delete_batches_and_snapshot() {
     fsm.restore(3, restored.snapshot()); fsm.apply(3, erase);
     check(fsm.size() == 0 && fsm.last_applied() == 3, "empty map with nonzero LSN failed restore");
     check(encode_write_batch({{KvOperation::Put, "a", "1"}, {KvOperation::Put, "b", "2"}}) ==
-          encode_set_batch({{"a", "1"}, {"b", "2"}}), "Put-only encoding changed legacy wire bytes");
+          encode_set_batch({{"a", "1"}, {"b", "2"}}), "Set and Write must share the typed batch format");
 }
 
 void malformed_ordered_commands_and_deleted_snapshot_keys() {
@@ -421,7 +421,7 @@ std::array<std::string, KvFsm::bucket_count> bucket_keys() {
 void append_integer(std::string& output, std::uint64_t value, unsigned bytes) {
     for (int shift = (bytes - 1) * 8; shift >= 0; shift -= 8) output.push_back(static_cast<char>(value >> shift));
 }
-std::string legacy_image(std::uint64_t lsn, const std::string& command, const std::vector<SetEntry>& ordered) {
+std::string reference_image(std::uint64_t lsn, const std::string& command, const std::vector<SetEntry>& ordered) {
     // Encode the pre-bucket FKV1 format independently from KvFsm::snapshot().
     std::string bytes = "FKV1";
     append_integer(bytes, lsn, 8); append_integer(bytes, ordered.size(), 8);
@@ -551,23 +551,23 @@ void cross_bucket_scans_match_ordered_reference() {
     }
     check(paginated == entries, "pagination lost or duplicated keys across buckets");
 }
-void bucket_snapshots_are_legacy_compatible_and_globally_ordered() {
+void bucket_snapshots_are_canonical_and_globally_ordered() {
     auto keys = bucket_keys(); std::vector<SetEntry> entries;
     for (const auto& key : keys) entries.push_back({key, "value"});
     const auto command = encode_set_batch(entries);
     std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
-    const auto image = legacy_image(1, command, entries);
+    const auto image = reference_image(1, command, entries);
     KvFsm fsm; fsm.restore(1, image);
-    check(fsm.snapshot() == image, "bucket snapshot changed legacy FKV1 bytes");
+    check(fsm.snapshot() == image, "bucket snapshot changed canonical FKV1 bytes");
     KvFsm applied; applied.apply(1, command);
     check(applied.snapshot() == image, "snapshot depends on bucket iteration or insertion order");
     std::string streamed;
     fsm.snapshot_to([&](std::string_view part) { check(part.size() <= 64 * 1024, "snapshot part exceeds stream bound"); streamed += part; });
     check(streamed == image, "streaming snapshot differs from canonical FKV1");
     // All these keys belong to different buckets. Per-bucket order validation
-    // alone must not accept a globally reordered legacy checkpoint.
+    // alone must not accept a globally reordered checkpoint.
     std::swap(entries[0], entries[1]);
-    unit::expect<Corrupt>([&] { fsm.restore(1, legacy_image(1, command, entries)); });
+    unit::expect<Corrupt>([&] { fsm.restore(1, reference_image(1, command, entries)); });
     check(fsm.snapshot() == image, "failed global-order validation changed buckets");
     unsigned emitted = 0;
     unit::expect<std::runtime_error>([&] { fsm.snapshot_to([&](std::string_view) { if (++emitted == 10) throw std::runtime_error("sink failed"); }); });
@@ -605,7 +605,7 @@ void restore_allocation_failure_keeps_all_live_buckets() {
     for (const auto& key : keys) { initial.push_back({key, "keep"}); incoming.push_back({key, std::string(80, 'r')}); }
     const auto command = encode_set_batch(incoming);
     std::sort(incoming.begin(), incoming.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
-    const auto image = legacy_image(2, command, incoming);
+    const auto image = reference_image(2, command, incoming);
     unsigned failures = 0; bool completed = false;
     KvFsm target; target.apply(1, encode_set_batch(initial)); const auto before = target.snapshot();
     for (std::ptrdiff_t budget = 0; budget < 512; ++budget) {
@@ -722,7 +722,7 @@ int main() {
         {"snapshot_roundtrip_and_replay", snapshot_roundtrip_and_replay},
         {"invalid_snapshots_restore_atomically", invalid_snapshots_restore_atomically},
         {"snapshot_order_and_size_checks", snapshot_order_and_size_checks},
-        {"atomic_batch_mixes_insert_overwrite_and_legacy_set", atomic_batch_mixes_insert_overwrite_and_legacy_set},
+        {"atomic_batch_mixes_insert_overwrite_and_single_set", atomic_batch_mixes_insert_overwrite_and_single_set},
         {"malformed_batches_never_partially_apply", malformed_batches_never_partially_apply},
         {"batch_checkpoint_roundtrip_and_last_command_validation", batch_checkpoint_roundtrip_and_last_command_validation},
         {"allocation_failure_cannot_partially_commit_batch", allocation_failure_cannot_partially_commit_batch},
@@ -736,7 +736,7 @@ int main() {
         {"collisions_and_binary_keys_remain_distinct", collisions_and_binary_keys_remain_distinct},
         {"cross_bucket_scans_match_ordered_reference", cross_bucket_scans_match_ordered_reference},
         {"bounded_reverse_scan_matches_reference",bounded_reverse_scan_matches_reference},
-        {"bucket_snapshots_are_legacy_compatible_and_globally_ordered", bucket_snapshots_are_legacy_compatible_and_globally_ordered},
+        {"bucket_snapshots_are_canonical_and_globally_ordered", bucket_snapshots_are_canonical_and_globally_ordered},
         {"cross_bucket_batch_allocation_failure_is_atomic", cross_bucket_batch_allocation_failure_is_atomic},
         {"restore_allocation_failure_keeps_all_live_buckets", restore_allocation_failure_keeps_all_live_buckets},
         {"snapshot_generations_tombstones_and_bounded_merge", snapshot_generations_tombstones_and_bounded_merge},

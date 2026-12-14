@@ -15,7 +15,7 @@ struct Directory {
     Directory() { char name[] = "/tmp/fstore-master-recovery-XXXXXX"; if (!::mkdtemp(name)) throw std::runtime_error("mkdtemp"); path = name; }
     ~Directory() { fs::remove_all(path); }
 };
-void healthy(master::Store& store, const std::string& id, bool capable = true, std::optional<bool> writable = {}) {
+void healthy(master::Store& store, const std::string& id, bool capable = true, std::optional<bool> writable = true) {
     wire::ListResponse state; store.list(state, id);
     const auto& server = state.topology().servers(0);
     wire::HeartbeatReport heartbeat; heartbeat.set_server_id(id); heartbeat.set_endpoint(server.endpoint());
@@ -124,8 +124,11 @@ void healthy_resets_and_no_source() {
 }
 void full_disk_is_source_but_not_destination() {
     Directory root; master::Store store(root.path); configure(store);
-    healthy(store, "s4", true, false);
+    healthy(store, "s4", true, std::nullopt);
     const auto since = fail(store, "s1");
+    store.plan_recoveries(since + 600000);
+    check(jobs(store).recoveries().empty(), "selected spare without capacity admission");
+    healthy(store, "s4", true, false);
     store.plan_recoveries(since + 600000);
     check(jobs(store).recoveries().empty(), "selected full spare as repair destination");
     healthy(store, "s2", true, false); // A surviving full disk is still readable.
@@ -139,7 +142,7 @@ void reject_inconsistent_metadata() {
     const auto since = fail(store, "s1"); store.plan_recoveries(since + 600000);
     std::ifstream input(root.path / "spaces.pb", std::ios::binary);
     const std::string bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-    check(bytes.substr(0, 8) == "FSPACE04", "recovery uses downgrade-compatible snapshot format");
+    check(bytes.substr(0, 8) == "FSPACE07", "recovery uses downgrade-compatible snapshot format");
     wire::SpaceCatalog original;
     check(original.ParseFromString(bytes.substr(16)), "snapshot parse");
     master::placement::validate_catalog(original);

@@ -14,6 +14,11 @@ void leader_read_deadline_and_term() {
     lease.begin(first);
     unit::expect<Conflict>([&] { lease.check(10s); });
     check(lease.renew(first, 10s, 10s + 100ms), "successful append did not grant lease");
+    const auto window = lease.window(10s + 150ms);
+    check(window.term == first && window.sent == 10s && window.deadline == 10s + 500ms,
+          "published lease must not add the quorum round trip to its lifetime");
+    unit::expect<Conflict>([&] { lease.window(10s - 1ns); });
+    unit::expect<Conflict>([&] { lease.window(window.deadline); });
     check(lease.check(10s + 499ms) == first, "lease lost its term");
     check(lease.recently_renewed(10s + 199ms, 100ms), "heartbeat coalescing used send time instead of successful ACK time");
     check(!lease.recently_renewed(10s + 200ms, 100ms), "idle heartbeat missed its confirmation deadline");
@@ -23,6 +28,7 @@ void leader_read_deadline_and_term() {
     check(!lease.renew(first, 12s, 12s), "old term ACK renewed new membership");
     check(lease.renew(next, 12s, 12s) && lease.check(12s) == next, "config epoch/slot reset confused lease");
     lease.revoke(); unit::expect<Conflict>([&] { lease.check(12s); });
+    unit::expect<Conflict>([&] { lease.window(12s); });
     unit::expect<Conflict>([&] { lease.renew(next, LeaseClock::Time::max(), LeaseClock::Time::max()); });
     unit::expect<Conflict>([&] { lease.renew(next, 14s, 13s); });
 }

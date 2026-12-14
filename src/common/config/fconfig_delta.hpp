@@ -27,6 +27,6 @@ private:
 std::optional<wire::ConfigurationDelta> difference(const Image& base, const Image& target);
 master::ConfigurationSnapshot apply(const Image& base, const wire::ConfigurationDelta& delta);
 wire::PushConfigurationRequest prepare(const Image& target, const Image* base,
-                                       bool supports_delta, const master::ListResponse& observations);
+                                       const master::ListResponse& observations);
 bool acknowledged(const Image& target, const wire::MetaStatus& response);
 }

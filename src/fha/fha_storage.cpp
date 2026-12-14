@@ -43,7 +43,7 @@ struct File {
 };
 void valid_id(const std::string& id) {
     if (!metaspace::valid_chunk_id(id)) {
-        throw std::invalid_argument("metadata Chunk ID must be 1..128 safe ASCII characters");
+        throw std::invalid_argument("expected a 128-bit metaspace ID");
     }
 }
 void valid_capacity(std::uint64_t capacity) {
@@ -267,7 +267,7 @@ struct FileReplica::Impl {
         File file;
         Head head;
         std::uint64_t disk_end = file_header_size;
-        std::array<char, 4> magic{};
+        FileKind kind = FileKind::Raw;
         Anchors anchors{};
         struct stat stamp{};
         std::uint64_t used = 0;
@@ -407,11 +407,11 @@ struct FileReplica::Impl {
         item->id[0] = 0; item->range_size = 0;
         if (item->file.fd >= 0) ::close(item->file.fd);
         item->file.fd = -1;
-        item->file.fd = open(id); item->anchors = {}; item->magic = {};
+        item->file.fd = open(id); item->anchors = {};
         try {
             const auto state = scan(item->file.fd, nullptr, true, &item->anchors);
             item->head = {state.view.capacity, state.view.sealed, state.logical_length}; item->disk_end = state.disk_end;
-            if (state.logical_length >= 4) read_all(item->file.fd, file_header_size + frame_header_size, item->magic.data(), 4);
+            item->kind = file_kind(item->file.fd);
             if (::fstat(item->file.fd, &item->stamp) < 0) io_error("stat metadata cache");
         } catch (...) { failed = true; throw; }
         std::copy(id.begin(), id.end(), item->id.begin()); item->id[id.size()] = 0; item->used = ++cache_tick;
@@ -419,12 +419,11 @@ struct FileReplica::Impl {
     }
 
 
-    void index(const std::string& id, const View& value, bool marked = false) {
-        // Paxos has a different framing magic (FHP1). Unknown and empty files
-        // are never promoted to ordinary repairable metadata by name alone.
-        if (value.data.starts_with("FHP1")) bucket(id).roots[metaspace::pg(id)][id] = {value.capacity, value.sealed, value.data.size()};
-        if (value.data.starts_with("FJM1") || (marked && value.data.empty()))
-            bucket(id).journals[metaspace::pg(id)][id] = {value.capacity, value.sealed, value.data.size()};
+    static FileKind file_kind(int fd) {
+        const bool paxos = kind_mark(fd, "user.fha.paxos");
+        const bool journal = journal_mark(fd);
+        if (paxos && journal) throw Corrupt("conflicting metadata Chunk kinds");
+        return paxos ? FileKind::Paxos : journal ? FileKind::Journal : FileKind::Raw;
     }
 
     explicit Impl(const fs::path& path, bool layout) : directory(fs::absolute(path).lexically_normal()), directory_fd(-1), lock_fd(-1), pg_layout(layout) {
@@ -437,8 +436,6 @@ struct FileReplica::Impl {
         regular(lock_fd.fd);
         if (::flock(lock_fd.fd, LOCK_EX | LOCK_NB) < 0) io_error("lock metadata directory");
         load_retirements();
-        // Recover both layouts first. A process crash during migration leaves
-        // a mixture of flat files and PG directories, which is safe to resume.
         for (const auto& entry : fs::directory_iterator(directory)) {
             const auto name = entry.path().filename().string();
             if (name == ".lock" || name == "retirements") continue;
@@ -517,6 +514,7 @@ struct FileReplica::Impl {
         return true;
     }
     void recover(int directory, const std::string& name, std::optional<std::uint32_t> pg) {
+        if (pg_layout && !pg) throw Corrupt("flat file in PG metadata directory");
         if (name.ends_with(".trash")) {
             const auto id = name.substr(0, name.size() - 6); valid_id(id);
             if (!is_retired(id) || (pg && metaspace::pg(id) != *pg)) throw Corrupt("untracked metadata trash");
@@ -529,15 +527,12 @@ struct FileReplica::Impl {
             if (is_retired(id)) { trash(id, directory); return; }
         }
         if (name.ends_with(".paxos")) {
-            valid_id(name.substr(0, name.size() - 6));
+            const auto id = name.substr(0, name.size() - 6);
+            valid_id(id);
+            if (pg && metaspace::pg(id) != *pg) throw Corrupt("misplaced Paxos guard");
             File marker(::openat(directory, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
             if (marker.fd < 0) io_error("open Paxos creation guard");
             regular(marker.fd);
-            if (pg_layout && !pg) {
-                const auto target = chunk_directory(name.substr(0, name.size() - 6));
-                if (::renameat(directory, name.c_str(), target, name.c_str()) < 0) io_error("migrate Paxos creation guard");
-                sync(target); sync(directory);
-            }
             return;
         }
         const bool temporary = name.ends_with(".creating");
@@ -551,23 +546,18 @@ struct FileReplica::Impl {
             if (::unlinkat(directory, name.c_str(), 0) < 0) io_error("remove incomplete metadata create");
         } else {
             const auto recovered = scan(file.fd); sync(file.fd);
-            const bool paxos = kind_mark(file.fd, "user.fha.paxos");
-            if (paxos) {
-                if (journal_mark(file.fd) || (!recovered.view.data.empty() && !recovered.view.data.starts_with("FHP1")))
+            const auto kind = file_kind(file.fd);
+            if (kind == FileKind::Paxos) {
+                if (!metaspace::is_root(id) || (!recovered.view.data.empty() && !recovered.view.data.starts_with("FHP1")))
                     throw Corrupt("invalid typed Paxos file");
                 // Creation could crash after publishing the typed empty file,
                 // before its guard was synced. Repair before exposing any IO.
                 mark_paxos(id);
             }
-            index(id, recovered.view, journal_mark(file.fd));
-            if (paxos) bucket(id).roots[metaspace::pg(id)][id] = {recovered.view.capacity, recovered.view.sealed, recovered.view.data.size()};
-            if (pg_layout && !pg) {
-                const auto target = chunk_directory(id);
-                struct stat info{};
-                if (::fstatat(target, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0) throw Corrupt("duplicate metadata Chunk during PG migration");
-                if (errno != ENOENT) io_error("inspect metadata migration target");
-                if (::renameat(directory, name.c_str(), target, name.c_str()) < 0) io_error("migrate metadata Chunk to PG");
-                sync(target); sync(directory);
+            if (kind == FileKind::Journal && metaspace::is_root(id)) throw Corrupt("journal uses a Paxos ID");
+            if (kind != FileKind::Raw) {
+                auto& index = kind == FileKind::Paxos ? bucket(id).roots : bucket(id).journals;
+                index[metaspace::pg(id)][id] = {recovered.view.capacity, recovered.view.sealed, recovered.view.data.size()};
             }
         }
     }
@@ -604,23 +594,25 @@ DiskCapacity::Reservation FileReplica::reserve_disk(std::uint64_t bytes) {
     return impl_->capacity ? impl_->capacity->reserve(bytes) : DiskCapacity::Reservation{};
 }
 
-void FileReplica::create(const std::string& id, std::uint64_t capacity) { create_impl(id, capacity, false); }
-void FileReplica::create_paxos(const std::string& id, std::uint64_t capacity) { create_impl(id, capacity, true); }
+void FileReplica::create(const std::string& id, std::uint64_t capacity) { create_impl(id, capacity, FileKind::Raw); }
+void FileReplica::create_paxos(const std::string& id, std::uint64_t capacity) { create_impl(id, capacity, FileKind::Paxos); }
 
-void FileReplica::create_impl(const std::string& id, std::uint64_t capacity, bool paxos) {
-    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return create_impl(id, capacity, paxos); });
+void FileReplica::create_impl(const std::string& id, std::uint64_t capacity, FileKind kind) {
+    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return create_impl(id, capacity, kind); });
     valid_id(id); valid_capacity(capacity);
+    const bool paxos = kind == FileKind::Paxos;
+    if (kind != FileKind::Raw && paxos != metaspace::is_root(id)) throw Conflict("metadata kind does not match Chunk ID");
     Impl::ChunkGuard lock(*impl_, id); impl_->available();
     if (impl_->is_retired(id)) throw Conflict("retired journal cannot be recreated");
     try {
         File existing(impl_->open(id));
         const auto value = impl_->load(existing.fd, nullptr, !paxos).view;
         if (value.capacity != capacity) throw Conflict("metadata Chunk capacity differs");
-        if (paxos) {
-            if (journal_mark(existing.fd) || (!value.data.empty() && !value.data.starts_with("FHP1"))) throw Conflict("cannot register journal as Paxos root");
+        if (Impl::file_kind(existing.fd) != kind) throw Conflict("metadata Chunk kind differs");
+        if (paxos && !impl_->paxos_guard(id)) {
             Impl::Mutation mutation(*impl_);
-            if (::fsetxattr(existing.fd, "user.fha.paxos", "1", 1, 0) < 0) io_error("persist Paxos kind");
-            sync(existing.fd); impl_->mark_paxos(id); mutation.commit();
+            impl_->mark_paxos(id);
+            mutation.commit();
         }
         return;
     } catch (const NotFound&) {}
@@ -634,11 +626,15 @@ void FileReplica::create_impl(const std::string& id, std::uint64_t capacity, boo
     Impl::Mutation mutation(*impl_);
     File file(::openat(directory, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (file.fd < 0) io_error("create metadata temporary file");
-    if (paxos && ::fsetxattr(file.fd, "user.fha.paxos", "1", 1, 0) < 0) io_error("persist Paxos kind");
+    // Publish kind and capacity together. Neither a raw payload prefix nor a
+    // later Create retry can promote an untyped file into a journal or voter.
+    if (kind != FileKind::Raw && ::fsetxattr(file.fd, paxos ? "user.fha.paxos" : "user.fha.journal", "1", 1, 0) < 0)
+        io_error("persist metadata Chunk kind");
     write_all(file.fd, 0, view(header)); sync(file.fd);
     if (::renameat(directory, temporary.c_str(), directory, destination.c_str()) < 0) io_error("publish metadata Chunk");
     sync(directory);
     if (paxos) { impl_->mark_paxos(id); impl_->bucket(id).roots[metaspace::pg(id)][id] = {capacity, false, 0}; }
+    if (kind == FileKind::Journal) impl_->bucket(id).journals[metaspace::pg(id)][id] = {capacity, false, 0};
     mutation.commit();
 }
 
@@ -650,19 +646,7 @@ View FileReplica::read(const std::string& id) {
 }
 
 void FileReplica::create_journal(const std::string& id, std::uint64_t capacity) {
-    if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return create_journal(id, capacity); });
-    valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
-    create(id, capacity);
-    if (impl_->paxos_guard(id)) throw Conflict("Paxos root cannot be registered as a journal");
-    File file(impl_->open(id)); const auto value = impl_->load(file.fd).view;
-    if (!value.data.empty() && !value.data.starts_with("FJM1")) throw Conflict("cannot register Paxos or unknown history as a journal");
-    Impl::Mutation mutation(*impl_);
-    if (!journal_mark(file.fd)) {
-        if (::fsetxattr(file.fd, "user.fha.journal", "1", 1, 0) < 0) io_error("persist journal kind");
-        sync(file.fd);
-    }
-    impl_->index(id, value, true);
-    mutation.commit();
+    create_impl(id, capacity, FileKind::Journal);
 }
 
 Head FileReplica::head(const std::string& id) {
@@ -778,12 +762,9 @@ void FileReplica::write(const std::string& id, std::uint64_t offset, std::string
     index_frame(cached.anchors, offset, data.size(), cached.disk_end);
     cached.disk_end += header.size() + data.size() + trailer.size();
     cached.head.length = offset + data.size(); cached.head.sealed = seal;
-    if (offset == 0 && data.size() >= 4) std::copy_n(data.begin(), 4, cached.magic.begin());
     if (::fstat(cached.file.fd, &cached.stamp) < 0) io_error("stat durable metadata append");
-    const auto magic = std::string_view(cached.magic.data(), cached.magic.size());
-    if (magic == "FJM1" || (offset == 0 && data.empty() && journal_mark(cached.file.fd)))
-        impl_->bucket(id).journals[metaspace::pg(id)][id] = cached.head;
-    if (magic == "FHP1") impl_->bucket(id).roots[metaspace::pg(id)][id] = cached.head;
+    if (cached.kind == FileKind::Journal) impl_->bucket(id).journals[metaspace::pg(id)][id] = cached.head;
+    if (cached.kind == FileKind::Paxos) impl_->bucket(id).roots[metaspace::pg(id)][id] = cached.head;
     mutation.commit();
 }
 
@@ -793,8 +774,7 @@ void FileReplica::append_batch(const std::string& id, std::span<const Append> re
     if (requests.empty() || requests.size() > 128) throw std::invalid_argument("journal group requires 1..128 requests");
     Impl::ChunkGuard lock(*impl_, id); impl_->available();
     auto& cached = impl_->cached(id);
-    if (cached.head.sealed ||
-        (std::string_view(cached.magic.data(), cached.magic.size()) != "FJM1" && !journal_mark(cached.file.fd)) || impl_->paxos_guard(id))
+    if (cached.head.sealed || cached.kind != FileKind::Journal)
         throw Conflict("group append requires an open registered journal");
     auto end = cached.head.length;
     for (const auto& request : requests) {
@@ -824,7 +804,6 @@ void FileReplica::append_batch(const std::string& id, std::span<const Append> re
         index_frame(cached.anchors, r.offset, r.data.size(), cached.disk_end);
         cached.disk_end += frame_header_size + r.data.size() + frame_trailer_size;
     }
-    if (!cached.head.length && requests.front().data.size() >= 4) std::copy_n(requests.front().data.begin(), 4, cached.magic.begin());
     cached.head.length = end;
     if (::fstat(cached.file.fd, &cached.stamp) < 0) io_error("stat durable journal group");
     impl_->bucket(id).journals[metaspace::pg(id)][id] = cached.head;
@@ -863,7 +842,7 @@ View FileReplica::journal_snapshot(const std::string& id) {
     if (off_owner(id)) [[unlikely]] return on_owner(id, [&] { return journal_snapshot(id); });
     valid_id(id); Impl::ChunkGuard lock(*impl_, id); impl_->available();
     auto value = read(id);
-    if (!value.sealed || (!value.data.starts_with("FJM1") && (!value.data.empty() || !journal_head(id)))) throw Conflict("repair source must be a sealed FHA journal, never a Paxos root");
+    if (!value.sealed || !journal_head(id) || (!value.data.empty() && !value.data.starts_with("FJM1"))) throw Conflict("repair source must be a sealed FHA journal, never a Paxos root");
     return value;
 }
 
@@ -907,7 +886,7 @@ void FileReplica::install_closed(const std::string& id, std::uint64_t capacity, 
         if (terminal) {
             if (journal_mark(old.fd) || (!existing.data.empty() && !existing.data.starts_with("FHP1")) || existing.capacity != capacity)
                 throw Conflict("terminal repair conflicts with another Chunk type");
-        } else if (!existing.sealed || (!existing.data.starts_with("FJM1") && (!existing.data.empty() || !journal_mark(old.fd))) || existing.capacity != capacity ||
+        } else if (!existing.sealed || !journal_mark(old.fd) || (!existing.data.empty() && !existing.data.starts_with("FJM1")) || existing.capacity != capacity ||
             !bytes.starts_with(existing.data)) throw Conflict("journal repair would replace open, Paxos, longer or divergent history");
         if (existing.data == bytes && existing.sealed) {
             if (terminal) {
@@ -1051,11 +1030,8 @@ void FileReplica::retire_journal(const std::string& id) {
     if (impl_->paxos_guard(id)) throw Conflict("Paxos history cannot be garbage collected");
     try {
         File file(impl_->open(id));
-        const auto head = impl_->load(file.fd, nullptr, true);
-        std::array<char, 4> magic{};
-        if (head.logical_length >= 4) read_all(file.fd, file_header_size + frame_header_size, magic.data(), 4);
-        if (!journal_mark(file.fd) && std::string_view(magic.data(), 4) != "FJM1") throw Conflict("only FHA journals may be retired");
-        if (kind_mark(file.fd, "user.fha.paxos")) throw Conflict("Paxos history cannot be retired");
+        if (Impl::file_kind(file.fd) != FileKind::Journal) throw Conflict("only FHA journals may be retired");
+        (void)impl_->load(file.fd, nullptr, true);
     } catch (const NotFound&) {} // Persist absence too, preventing late recreation/repair.
     const auto stamp = std::max<std::uint64_t>(1, std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     std::array<char, 16> header{}; std::memcpy(header.data(), "FGC1", 4); put32(header.data() + 4, id.size()); put64(header.data() + 8, stamp);

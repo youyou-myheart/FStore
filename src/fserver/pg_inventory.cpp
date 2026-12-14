@@ -144,7 +144,7 @@ PGInventory::PGInventory(const fs::path& root) : impl_(std::make_shared<Impl>())
             throw std::runtime_error("invalid deletion bucket");
         for(const auto& entry:fs::directory_iterator(bucket)) {
             const auto id=entry.path().filename().string();
-            if(id.size()!=30 || !valid_storage_chunk_id(id) || !id.starts_with(prefix) ||
+            if(!valid_storage_chunk_id(id) || !id.starts_with(prefix) ||
                !fs::is_regular_file(entry.symlink_status()) || fs::file_size(entry.path())!=0 || ChunkId::parse(id).space_id==255)
                 throw std::runtime_error("invalid permanent Chunk tombstone");
             group(ChunkId::parse(id).pg())->deleted.insert(id);
@@ -163,8 +163,9 @@ PGInventory::PGInventory(const fs::path& root) : impl_(std::make_shared<Impl>())
             if (!valid_storage_chunk_id(id) || !id.starts_with(name) || !fs::is_regular_file(entry.symlink_status())) {
                 throw std::runtime_error("invalid active Chunk path during PG scan");
             }
-            if (id.size() != 30) { ++legacy_; continue; }
-            const auto pg = ChunkId::parse(id).pg();
+            const auto parsed = ChunkId::parse(id);
+            if (parsed.space_id == 255) throw std::runtime_error("metaspace file in ordinary Chunk directory");
+            const auto pg = parsed.pg();
             auto& groups = impl_->index[chunk_bucket(id)].groups;
             const auto found = groups.find(pg);
             if (found != groups.end() && found->second.contains(id)) throw std::runtime_error("conflicting active Chunk files during PG scan");
@@ -177,12 +178,9 @@ PGInventory::PGInventory(const fs::path& root) : impl_(std::make_shared<Impl>())
 PGInventory::Guard PGInventory::guard(std::string_view id, std::uint64_t epoch, PGAccess access, std::uint64_t token) {
     Guard result;
     if (access == PGAccess::Seal && !token) throw WriteUnavailable("SealChunk requires a PG recovery token");
-    if (!valid_storage_chunk_id(id)) throw std::invalid_argument("invalid Chunk ID");
-    if (id.size() != 30) {
-        if (epoch || token) throw WriteUnavailable("legacy Chunk has no PG epoch");
-        return result;
-    }
-    result.group_ = group(ChunkId::parse(id).pg());
+    const auto parsed = ChunkId::parse(id);
+    if (parsed.space_id == 255) throw std::invalid_argument("metaspace requires FHA storage");
+    result.group_ = group(parsed.pg());
     auto& g = *result.group_;
     result.lock_ = std::shared_lock(g.gate);
     if(access==PGAccess::Purge)return result;
@@ -199,12 +197,11 @@ PGInventory::Guard PGInventory::guard(std::string_view id, std::uint64_t epoch, 
     return result;
 }
 bool PGInventory::deleted(std::string_view id) const {
-    if(id.size()!=30)return false;
     const auto g=group(ChunkId::parse(id).pg());std::shared_lock lock(g->gate);
     return g->deleted.contains(id);
 }
 void PGInventory::tombstone(std::string_view id) {
-    if(id.size()!=30 || !valid_storage_chunk_id(id) || ChunkId::parse(id).space_id==255)
+    if(!valid_storage_chunk_id(id) || ChunkId::parse(id).space_id==255)
         throw std::invalid_argument("permanent deletion requires a user Blob Chunk ID");
     auto g=group(ChunkId::parse(id).pg());std::unique_lock lock(g->gate);
     if(g->deleted.contains(id))return;
@@ -224,7 +221,6 @@ void PGInventory::tombstone(std::string_view id) {
     remove(id);
 }
 void PGInventory::update(std::string_view id, State state) {
-    if (id.size() != 30) return;
     try {
         const auto pg = ChunkId::parse(id).pg();
         auto g = group(pg); Group::Change change(*g);
@@ -246,7 +242,6 @@ void PGInventory::update(std::string_view id, State state) {
     } catch (...) { impl_->failed.store(true); throw; }
 }
 void PGInventory::remove(std::string_view id) {
-    if (id.size() != 30) return;
     const auto pg = ChunkId::parse(id).pg();
     auto g = group(pg); Group::Change change(*g);
     auto& bucket = impl_->index[chunk_bucket(id)]; std::unique_lock lock(bucket.mutex);

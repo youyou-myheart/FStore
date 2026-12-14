@@ -81,5 +81,5 @@ Go `NextSegment` 在完成旧段定长后创建新段。旧段没有业务确认
 `DeleteBlob(seq_id)` 持久化逻辑墓碑与 GC 清单，立即拒绝目录操作；`GetBlobDeletion` 查看后台进度。
 FMeta 在历史和当前 FServer/Volume 传播永久墓碑后，把数据移入已有 24 小时回收站。
 断连目标保留重试，墓碑不随回收站过期；后台修复/旧 Create/Restore 都不能复活 Chunk。
-新删除协议需要所有 FServer 支持，旧服务端未确认永久墓碑不会被计为成功。
+只有确认永久墓碑的 FServer 才会计入删除成功。
 详细语义与首次接入限制见 [vecdb 接入](vecdb-integration.md)。

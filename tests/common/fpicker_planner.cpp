@@ -31,10 +31,10 @@ void mixed_sizes_and_continuation() {
     };
     for (unsigned seq = 1; seq <= 100; ++seq) {
         auto first = f.create(seq, seq % 11 + 1); record(first.chunks());
-        check(chunkstore::hash_chunk_index(chunkstore::ChunkId::parse(first.chunks(0).chunk_id()).index) == first.blob().start_cursor(), "first ID and Blob start disagree");
+        check(chunkstore::hash_index56(chunkstore::ChunkId::parse(first.chunks(0).chunk_id()).index) == first.blob().start_cursor(), "first ID and Blob start disagree");
         wire::AllocateChunksRequest request; request.set_name("data"); request.set_seq_id(seq); request.set_start_cursor(first.next_cursor()); request.set_count(seq % 7 + 1);
         wire::AllocateChunksResponse more; f.store->plan_blob_chunks(request, first.blob().space_id(), more, master::PGSelection::Balanced); record(more.chunks());
-        check(chunkstore::hash_chunk_index(chunkstore::ChunkId::parse(more.chunks(0).chunk_id()).index) >= first.next_cursor(), "continuation moved backwards");
+        check(chunkstore::hash_index56(chunkstore::ChunkId::parse(more.chunks(0).chunk_id()).index) >= first.next_cursor(), "continuation moved backwards");
     }
     const auto low = ids.size() / 37;
     check(counts.size() == 37, "some PGs unused");
@@ -57,15 +57,34 @@ void changes_failures_and_partial_tail() {
     std::map<unsigned, unsigned> counts; for (const auto& r : rebound.chunks()) ++counts[r.pg().id()];
     check(counts.size() == 7, "changed PG set not picked");
     for (const auto& [pg, n] : counts) check(pg >= 7000000 && pg < 7000007 && n == 10, "stale PG selected after rebind");
-    constexpr auto last = static_cast<unsigned>(UINT64_MAX % chunkstore::global_pg_count);
+    constexpr auto last = static_cast<unsigned>(chunkstore::ChunkId::max_index % chunkstore::global_pg_count);
     change.set_start(7000000); change.set_count(7); f.store->unbind_pgs(change, space);
     change.set_start(last); change.set_count(2); f.store->bind_pgs(change, space);
-    wire::AllocateChunksRequest request; request.set_name("data"); request.set_seq_id(9); request.set_start_cursor(UINT64_MAX); request.set_count(2);
+    wire::AllocateChunksRequest request; request.set_name("data"); request.set_seq_id(9); request.set_start_cursor(chunkstore::ChunkId::max_index); request.set_count(2);
     wire::AllocateChunksResponse result; result.set_revision(88); const auto before = result.SerializeAsString();
     unit::expect<master::Error>([&] { f.store->plan_blob_chunks(request, 0, result, master::PGSelection::Balanced); });
     check(before == result.SerializeAsString(), "exhausted batch exposed partial result");
     request.set_count(1); f.store->plan_blob_chunks(request, 0, result, master::PGSelection::Balanced);
-    check(!result.has_next_cursor() && chunkstore::hash_chunk_index(chunkstore::ChunkId::parse(result.chunks(0).chunk_id()).index) == UINT64_MAX, "last reachable PG skipped");
+    check(!result.has_next_cursor() && chunkstore::hash_index56(chunkstore::ChunkId::parse(result.chunks(0).chunk_id()).index) == chunkstore::ChunkId::max_index, "last reachable PG skipped");
+}
+void bounded_cursor() {
+    using chunkstore::ChunkId;
+    Fixture f;
+    wire::BindPGsRequest change; change.set_name("data"); change.set_start(0); change.set_count(37);
+    wire::SpaceResponse space; f.store->unbind_pgs(change, space);
+    change.set_start(ChunkId::max_index % chunkstore::global_pg_count); change.set_count(1);
+    f.store->bind_pgs(change, space);
+    wire::AllocateChunksRequest request; request.set_name("data");
+    request.set_seq_id(UINT64_MAX); request.set_start_cursor(ChunkId::max_index); request.set_count(2);
+    wire::AllocateChunksResponse result; result.set_revision(88); const auto before = result.SerializeAsString();
+    const auto plan = [&] { f.store->plan_blob_chunks(request, 0, result, master::PGSelection::Balanced); };
+    unit::expect<master::Error>(plan);
+    check(before == result.SerializeAsString(), "partial batch exposed");
+    request.set_count(1); plan();
+    const auto id = ChunkId::parse(result.chunks(0).chunk_id());
+    check(!result.has_next_cursor() && id.cursor() == ChunkId::max_index &&
+          id.seq_id == UINT64_MAX && id.pg() == change.start(), "last 56-bit cursor lost");
+    request.set_start_cursor(ChunkId::max_index + 1); unit::expect<master::Error>(plan);
 }
 void unhealthy_pgs_are_skipped() {
     Fixture f; std::set<unsigned> usable;
@@ -88,6 +107,7 @@ void repair_pgs_are_skipped_after_health_returns() {
         r.set_config_revision(topology.topology().revision()); r.set_pg_recovery_capable(true);
         for (const auto& d : server.disks()) { auto* disk = r.add_disks(); disk->set_id(d.id()); disk->set_path(d.path()); disk->set_healthy(true);
             disk->set_total_bytes(1000000); disk->set_free_bytes(900000); disk->set_available_bytes(800000); }
+        fmaster_test::admit_writes(r);
         f.store->record_heartbeat(r);
     };
     for (const auto& server : topology.topology().servers()) heartbeat(server);
@@ -110,5 +130,6 @@ void repair_pgs_are_skipped_after_health_returns() {
 }
 }
 int main() { return unit::run({{"mixed Blob sizes and continuation", mixed_sizes_and_continuation},
+    {"bounded 56-bit cursor", bounded_cursor},
     {"configuration, failures and last cursor", changes_failures_and_partial_tail}, {"skip unavailable PGs", unhealthy_pgs_are_skipped},
     {"skip repair PGs after health returns", repair_pgs_are_skipped_after_health_returns}}); }

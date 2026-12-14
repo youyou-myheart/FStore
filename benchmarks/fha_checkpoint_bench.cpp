@@ -1,3 +1,4 @@
+#include "common/metaspace.hpp"
 #include "fha/fha_instance.hpp"
 #include "fha/fha_storage_rpc.hpp"
 #include "kv/replicated_kv.hpp"
@@ -21,7 +22,7 @@ int main(int argc, char** argv) try {
     char path[] = "/tmp/fha-checkpoint-bench-XXXXXX";
     if (!mkdtemp(path)) throw std::runtime_error("mkdtemp");
     struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code e; std::filesystem::remove_all(path, e); } } cleanup{path};
-    const auto root = "checkpoint-bench-" + std::to_string(getpid());
+    const auto root = chunkstore::metaspace::root(getpid() % chunkstore::ChunkId::max_shard + 1);
     fha::Instance leader(peers, root, "leader", fha::max_chunk_bytes, std::make_unique<fha::KvFsm>());
     leader.configure_local_checkpoints(path); leader.bootstrap(); leader.campaign(); kv::DB db(leader);
     std::map<std::string, std::string> expected;

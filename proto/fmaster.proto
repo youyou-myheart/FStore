@@ -25,7 +25,7 @@ message Disk {
   string id = 1;
   string path = 2;
   bool disabled = 3;
-  // Empty: legacy capacity-only monitor. Explicit endpoint: managed Volume.
+  // Empty: capacity-only monitor. Explicit endpoint: managed Volume.
   // A Volume at the existing DATA_DIR uses the FServer's primary endpoint.
   string data_endpoint = 4;
   StoragePolicy storage_policy = 5;
@@ -122,7 +122,7 @@ message MetadataShard {
   string root_chunk_id = 2;
   repeated MetadataBucketRange buckets = 3;
   repeated string fmeta_ids = 4;
-  optional uint32 space_id = 5; // Backing data Space; legacy named Space when pool_id is absent.
+  optional uint32 space_id = 5; // Backing data Space; named Space when pool_id is absent.
   optional uint64 pool_id = 7; // Exclusive metadata namespace owner.
   bool provisioning = 6; // FMaster must initialize the fresh root before elections.
 }
@@ -132,7 +132,7 @@ message MetadataLayout {
   repeated string voter_endpoints = 2;
   uint64 capacity = 3;
   repeated MetadataShard shards = 4;
-  uint32 routing_version = 5; // 0: legacy global buckets; 2: Pool/name hashing (legacy named Spaces remain readable).
+  uint32 routing_version = 5; // 0: fixed buckets; 2: hash the Pool key or Space name.
   optional uint32 checkpoint_interval_ms = 6; // Default 60000; zero disables automatic checkpoint.
   optional uint64 fsm_byte_limit = 8; // Per hosted shard; default 0 (unlimited).
   optional uint32 gc_chunks_per_round = 10; // Default 1, 0 pauses journal GC; max 1024.
@@ -355,6 +355,7 @@ service FMasterService {
   rpc UnbindPGs(BindPGsRequest) returns (SpaceResponse);
   rpc ListPGPool(ListPGPoolRequest) returns (ListPGPoolResponse);
   rpc ListSpaces(ListSpacesRequest) returns (ListSpacesResponse);
+  rpc ResolveFHA(ResolveFHARequest) returns (ResolveFHAResponse);
   rpc CreatePool(CreatePoolRequest) returns (PoolResponse);
   rpc ListPools(ListPoolsRequest) returns (ListPoolsResponse);
   rpc ListPGs(ListPGsRequest) returns (ListPGsResponse);
@@ -390,7 +391,7 @@ message Space {
   SpaceSpec spec = 3;
   uint32 total_pgs = 4; // Fixed GLOBAL namespace: 10,000,000 PGs.
   uint32 bound_pgs = 5; // Number of PGs bound to this Space, not a prefix length.
-  repeated uint32 shard_ids = 6; // Legacy named-Space layout; new Shards belong to Pool.
+  repeated uint32 shard_ids = 6; // Named Space without a Pool.
   uint32 routing_version = 7;
   uint32 initial_pgs = 8;
   bool system = 9; // Reserved internal Space, unavailable to user operations.
@@ -409,7 +410,7 @@ message PlacementGroup {
   uint64 epoch = 5;
 }
 message ChunkRoute {
-  string chunk_id = 1; // 30 hex digits: seq_id:48 | space_id:8 | index:64.
+  string chunk_id = 1; // shard:20 | seq:44 | space:8 | index:56 (32 hex).
   Space space = 2;
   PlacementGroup pg = 3;
   ChunkExtent closed = 4; // Logical Blob boundary, independent of physical repair length.
@@ -429,7 +430,6 @@ message CreateSpaceRequest {
   SpaceSpec spec = 2;
   reserved 3; // Never reuse the former PG field tag.
   optional uint64 expected_revision = 4; // Space catalog revision, not topology revision.
-  optional uint32 shard_count = 5; // Retained only to explicitly reject old create-Space requests.
   optional uint32 initial_pg_count = 6; // Default 200, allocated from globally free PGs.
 }
 message Pool {
@@ -440,6 +440,10 @@ message Pool {
   repeated uint32 shard_ids = 5; // Immutable ordered name/key hash destinations.
   uint32 routing_version = 6;
 }
+// A managed application FHA shares the cluster Shard namespace with Pools.
+message ApplicationFHA { string name = 1; uint32 shard_id = 2; repeated string voters = 3; }
+message ResolveFHARequest { string name = 1; repeated string voters = 2; bool create = 3; }
+message ResolveFHAResponse { Status status = 1; uint32 shard_id = 2; string root_chunk_id = 3; }
 message CreatePoolRequest {
   string name = 1;
   string space = 2;
@@ -505,7 +509,7 @@ message AllocateChunksResponse {
   Status status = 1;
   uint64 revision = 2;
   repeated ChunkRoute chunks = 3;
-  optional uint64 next_cursor = 4; // Missing means the uint64 hash space is exhausted.
+  optional uint64 next_cursor = 4; // Missing when the index space is exhausted (56 bits).
 }
 message Blob {
   uint64 seq_id = 1;
@@ -542,7 +546,7 @@ message CreateBlobRequest {
   optional uint32 preallocate_chunks = 2; // Default 1; explicit values must be 1..1024.
   optional uint32 shard_id = 3;
   string request_id = 4;
-  string blob_name = 5; // Unique within Pool; legacy named Space when pool is absent.
+  string blob_name = 5; // Unique within Pool; named Space when pool is absent.
   string pool = 6;
 }
 message CreateBlobResponse {
@@ -597,7 +601,6 @@ message PGRange {
 }
 message SpaceState {
   Space space = 1;
-  uint64 reserved_sequence = 2; // Version 1 only; never reinterpret old Chunk IDs.
   repeated PGRange ranges = 3;
   repeated BlobSequenceRange blob_sequences = 4;
   repeated PlacementGroup overrides = 5;
@@ -618,6 +621,7 @@ message SpaceCatalog {
   repeated Pool pools = 10;
   uint64 next_pool_id = 11;
   repeated VolumeFailure volume_failures = 12;
+  repeated ApplicationFHA applications = 13;
 }
 
 // One atomic KV value covers topology, placement and durable recovery progress.

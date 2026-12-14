@@ -1,3 +1,4 @@
+#include "common/metaspace.hpp"
 #include "fha/fha_instance.hpp"
 #include "fha/fha_storage_rpc.hpp"
 #include "kv/replicated_kv.hpp"
@@ -18,7 +19,7 @@ int main(int argc, char** argv) try {
         throw std::invalid_argument("invalid benchmark bounds");
     std::vector<std::shared_ptr<fha::Replica>> replicas;
     for (unsigned i = 4; i < 9; ++i) replicas.push_back(std::make_shared<fha::RpcReplica>(argv[i], 3000));
-    fha::Instance leader(std::move(replicas), "pipeline-root-" + std::to_string(getpid()), "bench",
+    fha::Instance leader(std::move(replicas), chunkstore::metaspace::root(getpid() % chunkstore::ChunkId::max_shard + 1), "bench",
                          fha::max_chunk_bytes, std::make_unique<fha::KvFsm>());
     leader.bootstrap(); leader.campaign(); kv::DB db(leader);
     const std::string value(bytes, 'x');

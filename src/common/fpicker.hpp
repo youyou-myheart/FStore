@@ -60,12 +60,12 @@ public:
     }
 
     // Encode a selected PG in the existing monotonically increasing hash
-    // cursor. unhash_chunk_index(result) is the actual 64-bit Chunk index.
+    // cursor. unhash_index56(result) is the 56-bit Chunk index.
     static std::optional<std::uint64_t> CursorAtOrAfter(std::uint64_t lower, std::uint32_t pg) {
         if (pg >= global_pg_count) throw std::invalid_argument("PG exceeds global pool");
         const auto current = static_cast<std::uint32_t>(lower % global_pg_count);
         const auto delta = pg >= current ? pg - current : global_pg_count - current + pg;
-        if (delta > UINT64_MAX - lower) return std::nullopt;
+        if (lower > ChunkId::max_index || delta > ChunkId::max_index - lower) return std::nullopt;
         return lower + delta;
     }
 

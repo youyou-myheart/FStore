@@ -142,9 +142,6 @@ std::uint64_t load_capacity(int fd) {
     std::array<char, 20> value;
     const auto count = ::fgetxattr(fd, capacity_attribute, value.data(), value.size());
     if (count < 0) {
-        if (errno == ENODATA) {
-            return 0; // Legacy chunk awaiting an explicit capacity.
-        }
         system_failure("read chunk capacity");
     }
     std::uint64_t capacity = 0;
@@ -196,14 +193,11 @@ struct Chunk {
         if (frozen_exists) state = load_closed_state(file.get());
         capacity = load_capacity(file.get());
         const auto size = static_cast<std::uint64_t>(frozen_exists ? frozen_info.st_size : open_info.st_size);
-        if (capacity != 0 && size > capacity) {
+        if (size > capacity) {
             system_failure("chunk length exceeds stored capacity", EIO);
         }
-        if (open_exists || capacity != 0) {
-            // A process restart can leave an earlier failed append in page cache.
-            // Sync the capacity too if a legacy registration was interrupted.
-            sync_file(file.get(), false);
-        }
+        // A restart can leave an earlier failed append in the page cache.
+        sync_file(file.get(), false);
         publish(std::move(next), size);
         return true;
     }
@@ -242,9 +236,6 @@ struct Chunk {
         }
         if (state == State::Sealed) {
             throw ChunkSealed("chunk was sealed for PG repair");
-        }
-        if (capacity == 0) {
-            throw WriteUnavailable("register a capacity with create_chunk before appending");
         }
     }
 
@@ -340,9 +331,9 @@ struct ChunkStore::Impl {
 
     std::shared_ptr<Chunk> find(std::string_view id, bool create = false, bool repair = false) {
         if (!valid_storage_chunk_id(id)) {
-            throw std::invalid_argument("chunk ID must be 30 lowercase hex digits (legacy 24/32-digit IDs are also accepted)");
+            throw std::invalid_argument("chunk ID must be 32 lowercase hex digits");
         }
-        if (id.size() == 30 && ChunkId::parse(id).space_id == metaspace::space_id)
+        if (ChunkId::parse(id).space_id == metaspace::space_id)
             throw std::invalid_argument("metaspace is reserved for FHA storage RPCs");
         auto& index = index_for(id);
         {
@@ -503,9 +494,6 @@ int ChunkStore::open_snapshot(std::string_view id, ReplicaInfo& info, std::uint6
     if (require_closed && !is_closed(chunk.state)) {
         throw RepairConflict("source chunk must be frozen or sealed before repair");
     }
-    if (chunk.capacity == 0) {
-        throw RepairConflict("register source capacity before repair");
-    }
     info = {chunk.version->length.load(), chunk.capacity, chunk.state};
     const int fd = ::fcntl(chunk.version->file.get(), F_DUPFD_CLOEXEC, 0);
     if (fd < 0) {
@@ -625,20 +613,7 @@ State ChunkStore::create_chunk(std::string_view id, std::uint64_t capacity, std:
     std::lock_guard lock(chunk.writer);
     chunk.check_writable();
     if (chunk.version) {
-        if (chunk.capacity != 0) {
-            if (chunk.capacity != capacity) {
-                throw CapacityMismatch("chunk already has a different capacity");
-            }
-            return chunk.state;
-        }
-        if (capacity < chunk.version->length.load(std::memory_order_relaxed)) {
-            throw CapacityMismatch("capacity is smaller than the existing chunk length");
-        }
-        chunk.write_failed = true;
-        save_capacity(chunk.version->file.get(), capacity);
-        sync_file(chunk.version->file.get(), false);
-        chunk.capacity = capacity;
-        chunk.write_failed = false;
+        if (chunk.capacity != capacity) throw CapacityMismatch("chunk already has a different capacity");
         return chunk.state;
     }
 

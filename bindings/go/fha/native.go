@@ -5,6 +5,14 @@ package fha
 #cgo LDFLAGS: -lfstore_c
 #include "fstore_fha.h"
 #include <stdlib.h>
+#include <time.h>
+
+// CLOCK_MONOTONIC can stop during host suspend. Use the native FHA clock.
+static int64_t fha_boottime_ns(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_BOOTTIME, &now)) return -1;
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
 void fha_set_callback(fstore_fha_options*);
 */
 import "C"
@@ -100,6 +108,18 @@ func newNative(o Options, fsm FSM) (*native, error) {
 	C.fha_set_callback(&cfg)
 	var e C.fstore_error
 	var ptr *C.fstore_fha
+	cfg.shard_id = C.uint32_t(o.ShardID)
+	if o.Provision {
+		cfg.provision = 1
+	}
+	if o.Master != "" {
+		if strings.IndexByte(o.Master, 0) >= 0 {
+			n.user.Delete()
+			return nil, ErrInvalid
+		}
+		cfg.master = C.CString(o.Master)
+		defer C.free(unsafe.Pointer(cfg.master))
+	}
 	if C.fstore_fha_open(&cfg, &ptr, &e) != 0 {
 		n.user.Delete()
 		return nil, failure(&e)
@@ -121,6 +141,16 @@ func (n *native) control(op int) error {
 	var e C.fstore_error
 	C.fstore_fha_control(n.handle, C.uint32_t(op), &e)
 	return failure(&e)
+}
+
+func bootTimeNS() int64 { return int64(C.fha_boottime_ns()) }
+
+func (n *native) window() *leaseWindow {
+	var w C.fstore_fha_window
+	if C.fstore_fha_read_window(n.handle, &w) != 1 {
+		return nil
+	}
+	return &leaseWindow{Term{uint64(w.term.config_epoch), uint64(w.term.slot)}, int64(w.sent_ns), int64(w.deadline_ns)}
 }
 
 func (n *native) status() (Status, error) {

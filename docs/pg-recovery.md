@@ -16,9 +16,9 @@
 
 整 PG 恢复中的 `SealChunk` 必须携带匹配本地 SOURCE fence 的非零 `recovery_token`。在线单 Chunk 巡检则使用 `online_repair=true` 和匹配的 ACTIVE PG epoch；它先关闭各副本当前尾部，再选择最长数据补齐，不填零或截断。`SealPG` 在完成数据核对后逐个调用恢复模式的存储操作。解除 PG Fence 后，原有 Sealed Chunk 仍拒绝追加，错误码为 `SEALED`；用户 Frozen Chunk 返回 `FROZEN`。旧的 `SetPGFence` RPC 保留为 `FencePG` 的兼容入口。
 
-仍然一个 Chunk 对应一个文件。`.open` 表示可追加，`.frozen` 是兼容的只读文件后缀，两种关闭原因通过同一文件的 `user.chunkstore.close_reason` 扩展属性区分，值为 `USER_FREEZE` 或 `PG_REPAIR`。关闭时先写属性并 fsync 文件，再 rename 和同步目录；rename 前遗留在 `.open` 文件上的属性不生效。修复先将数据和原因写入临时文件再一起原子安装，移入回收站和恢复时属性随 inode 保留。
+仍然一个 Chunk 对应一个文件。`.open` 表示可追加，`.frozen` 是只读文件后缀，两种关闭原因通过同一文件的 `user.chunkstore.close_reason` 扩展属性区分，值为 `USER_FREEZE` 或 `PG_REPAIR`。关闭时先写属性并 fsync 文件，再 rename 和同步目录；rename 前遗留在 `.open` 文件上的属性不生效。修复先将数据和原因写入临时文件再一起原子安装，移入回收站和恢复时属性随 inode 保留。
 
-旧 `.frozen` 文件没有该属性时解释为 USER_FREEZE；历史版本未记录关闭来源，无法追溯区分当时是否由后台关闭。未知或损坏的原因不会被默认为可写状态。备份和外部文件迁移需要保留扩展属性，与已有容量属性的要求相同。
+只读文件必须有有效的关闭原因属性。属性缺失、损坏或未知会导致启动扫描失败。备份和外部文件迁移需要保留扩展属性，与已有容量属性的要求相同。
 
 ## 故障检测与放置
 
@@ -55,9 +55,9 @@ FMaster 主动探测 FServer，维护配置拓扑、节点可用状态和各盘�
 
 ## FServer 内存索引
 
-启动获得数据目录独占锁后，扫描两位十六进制分片目录中的 `完整ID.open` 和 `完整ID.frozen`，读取只读文件的关闭原因属性。按 120 位 ID 中 index 的固定哈希计算 PG，建立有序 Chunk 清单，记录 Open/Frozen/Sealed 状态、总数、未关闭数和内存 generation。PG 目录和 Chunk 成员索引各按 64 桶组织，同一 PG 的 Chunk 可分散到不同桶；分页期间用 PG 成员快照门闩保持列表、计数和 generation 一致，详见 [FServer 元数据分桶](fserver-metadata.md)。完成扫描之后才启动网络服务，不扫描文件内容、不一次打开所有文件描述符。普通数据读写使用内存状态，不逐请求读取扩展属性。
+启动获得数据目录独占锁后，扫描两位十六进制分片目录中的 `完整ID.open` 和 `完整ID.frozen`，读取只读文件的关闭原因属性。按 128 位 ID 中 index 的固定哈希计算 PG，建立有序 Chunk 清单，记录 Open/Frozen/Sealed 状态、总数、未关闭数和内存 generation。PG 目录和 Chunk 成员索引各按 64 桶组织，同一 PG 的 Chunk 可分散到不同桶；分页期间用 PG 成员快照门闩保持列表、计数和 generation 一致，详见 [FServer 元数据分桶](fserver-metadata.md)。完成扫描之后才启动网络服务，不扫描文件内容、不一次打开所有文件描述符。普通数据读写使用内存状态，不逐请求读取扩展属性。
 
-`.trash`、创建/安装中的临时文件和未命名修复临时文件不属于活动清单。24/32 位旧 ID 继续支持原存储操作，但没有本版 PG 归属，不参与自动 PG 恢复。冲突的 open/frozen 文件、非普通活动文件或损坏的控制元数据使启动失败，避免携带不完整清单参与恢复。
+`.trash`、创建/安装中的临时文件和未命名修复临时文件不属于活动清单。活动文件使用 32 位小写十六进制 ID。冲突的 open/frozen 文件、非普通活动文件或损坏的控制元数据使启动失败，避免携带不完整清单参与恢复。
 
 创建、冻结、删除、回收站恢复、修复安装在文件名变更后更新索引；崩溃后以活动文件重新扫描重建。索引不是独立持久化数据库。`.pg_control/PG_ID` 仅保存恢复 token、epoch 和模式，有校验和，按临时文件写入、fsync、rename、目录 fsync 发布。它必须跨重启保留，不能在修复过程中手动删除。
 
@@ -78,7 +78,7 @@ PG 初始 epoch 为 0，每次完成恢复使用新的持久化恢复序号。�
 
 已持有的 `SpaceChunk` 不自动刷新路由。收到隔离/旧版本错误后，通过 `SpaceClient::open_chunk(id)` 获取新句柄；重试写入前仍需处理“原请求是否部分成功”的既有语义。直接使用 `ChunkClient` 时设置 `ClientOptions::pg_epoch`，命令行在数据命令末尾加 `--pg-epoch=N`。
 
-协议的旧 `frozen` 字段继续表示“只读”，对 Frozen 和 Sealed 都为 true，旧 SDK 因此保留原有单个只读副本即可返回的行为。新回复的 `close_reason` 区分 USER_FREEZE / PG_REPAIR / NOT_CLOSED；单节点 SDK 的 `read_with_state()` 和逐副本读取的 `ReplicaReadResult::state` 返回 `std::optional<State>`。旧服务器只有 frozen=true 时解释为 Frozen，两种状态字段都缺失时保留 unknown。未知枚举或相互矛盾的状态字段按协议错误处理。Frozen 和 Sealed 都可走整体读取的只读快速路径；Open 仍要求 quorum。
+协议统一用 `close_reason` 区分 USER_FREEZE、PG_REPAIR 和 NOT_CLOSED。成功回复必须携带有效状态，SDK 从状态推导只读标志。Frozen 和 Sealed 都可走整体读取的只读快速路径，Open 仍要求 quorum。
 
 旧故障节点重新出现后，FMaster 在心跳中要求它持久化 RETIRED，再接纳其成功报告。这个机制不是心跳租约：网络隔离的旧节点，以及重启后尚未收到新心跳的旧节点，不能即时获知新路由；不要把它理解成完整的网络分区强一致协议。旧客户端刷新路由后使用新成员和 epoch。
 

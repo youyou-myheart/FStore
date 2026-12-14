@@ -42,7 +42,7 @@ int main(int argc, char** argv) try {
                     if (encode) for (std::uint64_t n = 0; n < iterations; ++n) {
                         const auto chosen = chunkstore::FPicker::CursorAtOrAfter(cursor, picker.Pick(ranges));
                         if (!chosen) std::terminate();
-                        sum += chunkstore::unhash_chunk_index(*chosen); cursor = *chosen + 1;
+                        sum += chunkstore::unhash_index56(*chosen); cursor = *chosen + 1;
                     } else for (std::uint64_t n = 0; n < iterations; ++n) sum += picker.Pick(ranges);
                     sums[i].sum = sum;
                     boundary.arrive_and_wait();

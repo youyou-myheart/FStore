@@ -172,22 +172,22 @@ async::Task<data::LocateChunkResponse> DistributedClient::locate_chunk_async(std
 wire::DeleteBlobResponse DistributedClient::delete_blob(std::uint64_t seq) const {return delete_blob_async(seq).get();}
 async::Task<wire::DeleteBlobResponse> DistributedClient::delete_blob_async(std::uint64_t seq) const {
     wire::DeleteBlobRequest request;request.set_pool(impl_->pool);request.set_seq_id(seq);
-    co_return co_await impl_->invoke_async([&](const auto&){return sequence_shard(seq);},true,[&](const auto& c){return c.delete_blob_async(request);});
+    co_return co_await impl_->invoke_async([&](const auto&) { return sequence_shard(seq); },true,[&](const auto& c){return c.delete_blob_async(request);});
 }
 wire::FinalizeBlobResponse DistributedClient::finalize_blob(std::uint64_t seq) const {return finalize_blob_async(seq).get();}
 async::Task<wire::FinalizeBlobResponse> DistributedClient::finalize_blob_async(std::uint64_t seq) const {
     wire::DeleteBlobRequest request;request.set_pool(impl_->pool);request.set_seq_id(seq);
-    co_return co_await impl_->invoke_async([&](const auto&){return sequence_shard(seq);},true,[&](const auto& c){return c.finalize_blob_async(request);});
+    co_return co_await impl_->invoke_async([&](const auto&) { return sequence_shard(seq); },true,[&](const auto& c){return c.finalize_blob_async(request);});
 }
 wire::DeleteBlobResponse DistributedClient::get_blob_deletion(std::uint64_t seq) const {return get_blob_deletion_async(seq).get();}
 async::Task<wire::DeleteBlobResponse> DistributedClient::get_blob_deletion_async(std::uint64_t seq) const {
     wire::DeleteBlobRequest request;request.set_pool(impl_->pool);request.set_seq_id(seq);
-    co_return co_await impl_->invoke_async([&](const auto&){return sequence_shard(seq);},false,[&](const auto& c){return c.get_blob_deletion_async(request);});
+    co_return co_await impl_->invoke_async([&](const auto&) { return sequence_shard(seq); },false,[&](const auto& c){return c.get_blob_deletion_async(request);});
 }
 wire::FreezeBlobChunkResponse DistributedClient::freeze_blob_chunk(std::string_view chunk) const {return freeze_blob_chunk_async(std::string(chunk)).get();}
 async::Task<wire::FreezeBlobChunkResponse> DistributedClient::freeze_blob_chunk_async(std::string chunk) const {
     const auto id=ChunkId::parse(chunk);wire::FreezeBlobChunkRequest r;r.set_pool(impl_->pool);r.set_chunk_id(std::move(chunk));
-    co_return co_await impl_->invoke_async([&](const auto&){return sequence_shard(id.seq_id);},true,[&](const auto& c){return c.freeze_blob_chunk_async(r);});
+    co_return co_await impl_->invoke_async([&](const auto&) { return sequence_shard(id.seq_id); },true,[&](const auto& c){return c.freeze_blob_chunk_async(r);});
 }
 data::FinalizeChunkResponse DistributedClient::finalize_chunk(std::string_view chunk, std::uint64_t length, bool pending) const { return finalize_chunk_async(std::string(chunk), length, pending).get(); }
 async::Task<data::FinalizeChunkResponse> DistributedClient::finalize_chunk_async(std::string chunk, std::uint64_t length, bool pending) const {

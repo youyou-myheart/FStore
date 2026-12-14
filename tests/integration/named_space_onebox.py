@@ -32,7 +32,7 @@ def verify(root):
         fha = root / f'master-{i}.pbtxt'
         fha.write_text('\n'.join([f'node_id: "master-{i}"', 'bucket_count: 1', 'capacity: 1048576', 'rpc_timeout_ms: 100',
             'heartbeat_interval_ms: 100', 'election_timeout_ms: 1000',
-            *(f'meta_endpoints: "{a}"' for a in addresses[:5]), 'shards { id: 0 root_chunk_id: "master-root" buckets { begin: 0 end: 1 } }']))
+            *(f'meta_endpoints: "{a}"' for a in addresses[:5]), 'shards { id: 0 root_chunk_id: "0000000000000000ff00000000000000" buckets { begin: 0 end: 1 } }']))
         masters.append(Process([BUILD / 'fmaster', f'--data-dir={root / f"master-{i}"}', f'--listen={addresses[5+i]}',
             f'--config={topology}', f'--fha-config={fha}', '--heartbeat-interval-ms=100', '--heartbeat-timeout-ms=3000',
             '--probe-timeout-ms=200', '--recovery-interval-ms=60000'], addresses[5+i], root / f'master-{i}.log'))
@@ -129,7 +129,7 @@ def verify(root):
         assert not data['shard_ids'] and data['bound_pgs'] == 37
         assert not state()['topology']['metadata']['shards']
         space = master('pool-create', 'logs', 'data', '--shards=4')['pool']
-        assert space['space'] == 'data' and len(space['shard_ids']) == 4
+        assert space['space'] == 'data' and len(space['shard_ids']) == 4 and space['routing_version'] == 2
         assert master('pool-create', 'logs', 'data', '--shards=4')['pool'] == space
         time.sleep(.4)
         pending = state()['topology']['metadata']['shards']
@@ -140,6 +140,9 @@ def verify(root):
         call('fha_cli', addresses[6], 'campaign', 0)
         ready = eventually(lambda: serving(4), 'automatic root provisioning, assignment and election')
         for shard in ready['topology']['metadata']['shards']:
+            root_id = shard['root_chunk_id']
+            assert len(root_id) == 32 and int(root_id[:5], 16) == shard['id']
+            assert root_id[5:18] == '00000000000ff'
             for host in shard['fmeta_ids']:
                 status = call('fha_cli', addresses[7 + int(host[1:])], 'status', shard['id'])['shard']
                 assert int(status['fsm_byte_limit']) == 33554432 and int(status['proposal_byte_limit']) == 2097152, status
@@ -203,8 +206,16 @@ def verify(root):
             metadata = root / f'disk-{i}' / '.meta_space'
             files = list(metadata.glob('pg-*/*.meta'))
             assert files and not list(metadata.glob('*.meta'))
-            assert any(p.name == 'master-root.meta' for p in files)
-            assert any(p.name.startswith('pool-') for p in files)
+            assert any(p.stem == '0000000000000000ff00000000000000' for p in files)
+            assert all(len(p.stem) == 32 and p.stem[16:18] == 'ff' for p in files)
+            for p in files:
+                index = int(p.stem[18:], 16)
+                mask = (1 << 56) - 1
+                x = ((index ^ (index >> 30)) * 0xbf58476d1ce4e5b9) & mask
+                x = ((x ^ (x >> 27)) * 0x94d049bb133111eb) & mask
+                assert int(p.parent.name[3:]) == 9999800 + (x ^ (x >> 31)) % 200
+            assert all(any(p.stem == shard['root_chunk_id'] for p in files)
+                       for shard in ready['topology']['metadata']['shards'])
             assert all(9999800 <= int(p.parent.name[3:]) < 10000000 for p in files)
         servers[0].stop(kill=True); servers[0].start()
         eventually(lambda: all(s['online'] for s in state()['servers']), 'metaspace PG files restart')

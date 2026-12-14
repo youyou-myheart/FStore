@@ -48,7 +48,7 @@ struct Catalog {
     std::string endpoint;
     data::ChunkRoute route(std::uint64_t cursor) const {
         data::ChunkRoute r;
-        r.set_chunk_id(chunkstore::ChunkId{256, 1, chunkstore::unhash_chunk_index(cursor)}.str());
+        r.set_chunk_id(chunkstore::ChunkId(chunkstore::ChunkId::sequence(1, 1), 1, chunkstore::unhash_index56(cursor)).str());
         auto* s = r.mutable_space(); s->set_id(1); s->set_name("data"); s->set_total_pgs(chunkstore::global_pg_count); s->set_bound_pgs(200);
         s->mutable_spec()->set_replicas(endpoints.size()); s->mutable_spec()->set_chunk_size(capacity);
         r.mutable_pg()->set_id(cursor % chunkstore::global_pg_count); r.mutable_pg()->set_active(true);
@@ -81,7 +81,7 @@ struct Metadata : meta::FMetaService {
     void CreateBlob(google::protobuf::RpcController*, const data::CreateBlobRequest* request,
                     data::CreateBlobResponse* response, google::protobuf::Closure* done) override {
         brpc::ClosureGuard guard(done); std::lock_guard lock(catalog.mutex); response->mutable_status();
-        auto* blob = response->mutable_blob(); blob->set_seq_id(256); blob->set_space_id(1); blob->set_space_name("data");
+        auto* blob = response->mutable_blob(); blob->set_seq_id(chunkstore::ChunkId::sequence(1, 1)); blob->set_shard_id(1); blob->set_space_id(1); blob->set_space_name("data");
         blob->set_pool_id(1); blob->set_pool_name(request->pool()); blob->set_blob_name(request->blob_name()); blob->set_chunk_count(1);
         *response->add_chunks() = catalog.route(0); response->set_next_cursor(1);
     }
@@ -106,7 +106,7 @@ struct Metadata : meta::FMetaService {
     void LocateChunk(google::protobuf::RpcController*, const data::LocateChunkRequest* request,
                      data::LocateChunkResponse* response, google::protobuf::Closure* done) override {
         brpc::ClosureGuard guard(done); std::lock_guard lock(catalog.mutex); response->mutable_status();
-        *response->mutable_chunk() = catalog.route(chunkstore::hash_chunk_index(chunkstore::ChunkId::parse(request->chunk_id()).index));
+        *response->mutable_chunk() = catalog.route(chunkstore::hash_index56(chunkstore::ChunkId::parse(request->chunk_id()).index));
     }
 };
 struct Fixture {

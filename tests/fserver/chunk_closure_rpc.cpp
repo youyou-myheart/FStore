@@ -14,7 +14,6 @@ namespace wire = rpc::v1;
 namespace {
 class Reply final : public wire::ChunkService {
 public:
-    bool frozen = true, has_state = true;
     std::optional<wire::CloseReason> reason = wire::PG_REPAIR;
     std::atomic<unsigned> reads{0};
     std::atomic<std::uint64_t> sync_length{0}, sync_epoch{0}, sync_expected{0};
@@ -30,7 +29,6 @@ public:
     void ReadChunk(google::protobuf::RpcController* call, const wire::ReadRequest* request,
                    wire::ReadResponse* response, google::protobuf::Closure* done) override {
         brpc::ClosureGuard guard(done); ++reads; response->mutable_status();
-        if (has_state) response->set_frozen(frozen);
         if (reason) response->set_close_reason(*reason);
         static_cast<brpc::Controller*>(call)->response_attachment().append(std::string(request->length(), 'x'));
     }
@@ -43,25 +41,22 @@ struct Node {
 };
 void verify() {
     Node a, b, c;
-    const std::string id(30, '1');
+    const std::string id(32, '1');
     ChunkClient single(a.endpoint());
     unit::check(single.read_with_state(id, 0, 1).state == State::Sealed, "single SDK lost repair cause");
     ReplicatedChunkClient replicas({a.endpoint(), b.endpoint(), c.endpoint()});
     unit::check(replicas.read_chunk(id, 0, 1).to_string() == "x" && b.reply.reads == 0 && c.reply.reads == 0,
                 "sealed reply did not use immutable fast read");
     b.reply.reason = wire::USER_FREEZE;
-    c.reply.reason = wire::NOT_CLOSED; c.reply.frozen = false;
+    c.reply.reason = wire::NOT_CLOSED;
     auto replies = replicas.read_replicas(id, 0, 1);
     unit::check(replies[0].state == State::Sealed && replies[1].state == State::Frozen && replies[2].state == State::Open,
                 "per-replica close reasons lost");
-    unit::check(replies[0].frozen == true && replies[1].frozen == true && replies[2].frozen == false, "legacy readonly flags changed");
+    unit::check(replies[0].frozen == true && replies[1].frozen == true && replies[2].frozen == false, "derived readonly flags incorrect");
     a.reply.reason.reset();
-    unit::check(single.read_with_state(id, 0, 1).state == State::Frozen, "old server reply incompatible");
-    a.reply.has_state = false;
-    unit::check(!single.read_with_state(id, 0, 1).state, "missing old state was invented");
-    a.reply.has_state = true; a.reply.reason = static_cast<wire::CloseReason>(99);
     unit::expect<RpcError>([&] { single.read_with_state(id, 0, 1); });
-    a.reply.reason = wire::PG_REPAIR; a.reply.frozen = false;
+    a.reply.reason = static_cast<wire::CloseReason>(99);
+    unit::expect<RpcError>([&] { single.read_with_state(id, 0, 1); });
     replies = replicas.read_replicas(id, 0, 1);
     unit::check(replies[0].error && !replies[0].state && !replies[0].frozen && replies[0].data.empty(), "malformed state exposed a successful replica");
 }
@@ -72,7 +67,7 @@ void seal_page() {
     ChunkStore store(directory);
     std::vector<std::string> ids;
     for (unsigned n = 1; n <= 3; ++n) {
-        ids.push_back(ChunkId{n, 1, unhash_chunk_index(37)}.str());
+        ids.push_back(ChunkId{n, 1, unhash_index56(37)}.str());
         store.create_chunk(ids.back(), 100); store.append(ids.back(), "data");
     }
     store.freeze_chunk(ids[0]); store.inventory().fence(37, 1, 0, PGMode::Source);
@@ -92,7 +87,7 @@ void sync_response_validation() {
     Node node;
     ClientOptions options; options.pg_epoch = 19;
     ChunkClient client(node.endpoint(), options);
-    const std::string id(30, '1');
+    const std::string id(32, '1');
     unit::check(client.sync_chunk(id, 0) == 0 && node.reply.sync_has_expected && node.reply.sync_expected == 0 &&
                 node.reply.sync_epoch == 19, "sync lost zero expected length or epoch");
     node.reply.sync_length = 7;
@@ -102,5 +97,5 @@ void sync_response_validation() {
     unit::expect<RpcError>([&] { client.sync_chunk(id); });
 }
 }
-int main() { return unit::run({{"SDK close state and compatibility", verify}, {"SealPG page state and counts", seal_page},
+int main() { return unit::run({{"SDK requires explicit valid close state", verify}, {"SealPG page state and counts", seal_page},
     {"SyncChunk response validation and request fields", sync_response_validation}}); }

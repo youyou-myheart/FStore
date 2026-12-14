@@ -95,8 +95,8 @@ def main():
                 for path in files:
                     assert path.stat().st_size == 65536
                     identifier = path.stem
-                    assert int(identifier[12:14], 16) == space['id']
-                    pg = bench.hash_index(int(identifier[14:], 16)) % 10000000
+                    assert int(identifier[16:18], 16) == space['id']
+                    pg = bench.hash_index(int(identifier[18:], 16)) % 10000000
                     assert pg in pg_ids
                     actual_copies[pg] += 1; on_disk_ids.add(identifier)
             assert on_disk_ids == all_ids

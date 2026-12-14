@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "support/lease_clock.hpp"
 #include "fha/fha_instance.hpp"
 #include "support/unit.hpp"
@@ -35,12 +36,12 @@ public:
     Head head(const std::string& id) override { available(); return file_.head(id); }
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) override {
         available(); file_.write(id, offset, data, seal);
-        if (data.size() >= 45 && data.starts_with("FJM1") && static_cast<unsigned char>(data[4]) == static_cast<unsigned>(JournalOperation::UserCommandV2)) {
+        if (data.size() >= 45 && data.starts_with("FJM1") && static_cast<unsigned char>(data[4]) == static_cast<unsigned>(JournalOperation::UserCommand)) {
             stored_lsn = 0;
             for (unsigned i = 25; i < 33; ++i) stored_lsn = (stored_lsn << 8) | static_cast<unsigned char>(data[i]);
             stored_command.assign(data.substr(41, data.size() - 45));
         }
-        if (lose_log_ack && !seal && id.find("-l") != id.npos) throw Unavailable("durable log reply lost");
+        if (lose_log_ack && !seal && test::journal_data(id)) throw Unavailable("durable log reply lost");
     }
 private:
     FileReplica file_;
@@ -115,7 +116,7 @@ private:
     std::uint64_t lsn_ = 0, seed_, random_;
 
     std::unique_ptr<Instance> make_node(unsigned node) {
-        return std::make_unique<Instance>(replicas_, "model-root", "model-node-" + std::to_string(node),
+        return std::make_unique<Instance>(replicas_, chunkstore::metaspace::root(1), "model-node-" + std::to_string(node),
                                        256 * 1024, std::make_unique<KvFsm>(), &clock_);
     }
     std::uint64_t next() {

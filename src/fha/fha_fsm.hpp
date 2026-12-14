@@ -50,12 +50,12 @@ struct KvMutation {
     std::string value;
 };
 // Atomic ordered Put/Delete batch. Repeated keys use the last operation.
-// Unique Put-only batches retain the original Set batch wire encoding.
+// All batches include an operation byte per key, including Put-only batches.
 std::string encode_write_batch(const std::vector<KvMutation>& entries);
-// Validates legacy Set/Set batch and ordered Put/Delete batch commands.
+// Validates Set/Set batch and ordered Put/Delete batch commands.
 void validate_set(std::string_view command);
 // A watched KV command commits its changes and bounded replay history together.
-// Hidden keys are included in ordinary checkpoints; old command formats remain valid.
+// Hidden keys are included in ordinary checkpoints.
 inline constexpr std::string_view watch_root = "\x01" "fstore/watch/";
 struct WatchPolicy {
     std::vector<std::string> prefixes;

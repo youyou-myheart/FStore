@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "fha/fha_storage.hpp"
 #include "common/metaspace.hpp"
 #include "support/unit.hpp"
@@ -54,7 +55,7 @@ struct Injection {
 };
 std::string find_id(const std::function<bool(const std::string&)>& predicate) {
     for (unsigned i = 0; i < 1000000; ++i) {
-        auto id = "stripe-" + std::to_string(i);
+        auto id = test::part("stripe", i);
         if (predicate(id)) return id;
     }
     throw std::runtime_error("cannot find fixture Chunk ID");
@@ -67,7 +68,7 @@ std::string different(const std::string& id, bool same_pg) {
 }
 void independent_chunks_progress_during_sync() {
     Directory root; fha::FileReplica store(root.path, true);
-    const std::string a = "blocked";
+    const auto a = test::part("blocked");
     const auto b = different(a, true);
     const auto c = find_id([&](const auto& id) { return id != a && fha::FileReplica::metadata_bucket(id) == fha::FileReplica::metadata_bucket(a); });
     for (const auto& id : {a, b, c}) { store.create_journal(id, 8192); store.head(id); }
@@ -89,7 +90,7 @@ void independent_chunks_progress_during_sync() {
 }
 void pg_fence_waits_and_nested_access_completes() {
     Directory root; fha::FileReplica store(root.path, true);
-    const std::string a = "fenced"; const auto b = different(a, false);
+    const auto a = test::part("fenced"); const auto b = different(a, false);
     store.create_journal(a, 8192); store.create_journal(b, 8192);
     SyncGate gate;
     auto write = std::async(std::launch::async, [&] {
@@ -116,7 +117,7 @@ void pg_fence_waits_and_nested_access_completes() {
 }
 void publishing_fence_blocks_new_pg_access_only() {
     Directory root; fha::FileReplica store(root.path, true);
-    const std::string a = "publishing";
+    const auto a = test::part("publishing");
     const auto b = different(a, true), c = different(a, false);
     store.create_journal(b, 8192); store.create_journal(c, 8192);
     SyncGate gate;
@@ -135,23 +136,23 @@ void publishing_fence_blocks_new_pg_access_only() {
     check(store.head(b).length == 0, "old-epoch write crossed a publishing fence");
 }
 void concurrent_cas_and_idempotence() {
-    Directory root; fha::FileReplica store(root.path); store.create_journal("cas", 8192);
+    Directory root; fha::FileReplica store(root.path); store.create_journal(test::part("cas"), 8192);
     std::barrier start(12); std::atomic<unsigned> accepted{0};
     std::vector<std::future<void>> tasks;
     for (unsigned i = 0; i < 12; ++i) tasks.push_back(std::async(std::launch::async, [&, i] {
         const auto bytes = "FJM1-" + std::to_string(i); start.arrive_and_wait();
-        try { store.write("cas", 0, bytes); ++accepted; } catch (const fha::Conflict&) {}
+        try { store.write(test::part("cas"), 0, bytes); ++accepted; } catch (const fha::Conflict&) {}
     }));
     for (auto& task : tasks) task.get();
     check(accepted == 1, "multiple distinct same-offset CAS writes succeeded");
-    const auto chosen = store.read("cas").data;
+    const auto chosen = store.read(test::part("cas")).data;
     tasks.clear();
-    for (unsigned i = 0; i < 12; ++i) tasks.push_back(std::async(std::launch::async, [&] { store.write("cas", 0, chosen); }));
+    for (unsigned i = 0; i < 12; ++i) tasks.push_back(std::async(std::launch::async, [&] { store.write(test::part("cas"), 0, chosen); }));
     for (auto& task : tasks) task.get();
-    check(store.head("cas").length == chosen.size(), "concurrent exact retries duplicated data");
+    check(store.head(test::part("cas")).length == chosen.size(), "concurrent exact retries duplicated data");
 }
 void failure_cannot_be_cleared_by_another_bucket() {
-    Directory root; const std::string a = "healthy"; const auto b = different(a, true);
+    Directory root; const auto a = test::part("healthy"); const auto b = different(a, true);
     {
         fha::FileReplica store(root.path, true);
         for (const auto& id : {a, b}) { store.create_journal(id, 8192); store.write(id, 0, "FJM1-safe"); }
@@ -176,11 +177,13 @@ void failure_cannot_be_cleared_by_another_bucket() {
     check(reopened.read(b).data.starts_with("FJM1-safe"), "restart lost acknowledged prefix");
 }
 void inventories_gc_and_restart_across_buckets() {
-    Directory root; const auto pg = meta::pg("inventory");
+    Directory root; const auto pg = meta::pg(test::part("inventory"));
     std::vector<std::string> ids;
     std::set<std::size_t> buckets;
     for (unsigned i = 0; buckets.size() < 32; ++i) {
-        auto id = "inventory-" + std::to_string(i);
+        const auto shard = static_cast<unsigned>(ids.size()) + 1;
+        const auto seq = chunkstore::ChunkId::sequence(shard, ids.size() % 3 == 1 ? 0 : 1);
+        const auto id = chunkstore::ChunkId{seq, 255, i}.str();
         if (meta::pg(id) == pg && buckets.insert(fha::FileReplica::metadata_bucket(id)).second) ids.push_back(std::move(id));
     }
     std::sort(ids.begin(), ids.end());
@@ -232,7 +235,7 @@ void inventories_gc_and_restart_across_buckets() {
 }
 void retirement_sync_does_not_block_foreground() {
     Directory root; fha::FileReplica store(root.path);
-    const std::string a = "retiring"; const auto b = different(a, true);
+    const auto a = test::part("retiring"); const auto b = different(a, true);
     for (const auto& id : {a, b}) store.create_journal(id, 8192);
     SyncGate gate;
     auto retire = std::async(std::launch::async, [&] { Injection inject(&gate); store.retire_journal(a); });
@@ -246,7 +249,7 @@ void range_cache_eviction_is_bucket_local() {
     Directory root; fha::FileReplica store(root.path);
     std::vector<std::string> ids;
     for (unsigned i = 0; ids.size() < 12; ++i) {
-        auto id = "cache-" + std::to_string(i);
+        auto id = test::part("cache", i);
         if (ids.empty() || fha::FileReplica::metadata_bucket(id) == fha::FileReplica::metadata_bucket(ids[0])) ids.push_back(id);
     }
     for (const auto& id : ids) { store.create_journal(id, 8192); store.write(id, 0, "FJM1-" + id); }

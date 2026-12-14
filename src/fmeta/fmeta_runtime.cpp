@@ -38,7 +38,7 @@ void Runtime::status_locked(wire::MetaStatus& response) {
     response.Clear(); response.mutable_status(); response.set_node_id(node_);
     response.set_configuration_revision(revision_); response.set_ready(ready());
     for (auto id : local_) response.add_local_shards(id);
-    response.set_supports_delta(true); response.set_configuration_checksum(checksum_);
+    response.set_configuration_checksum(checksum_);
     response.set_full_pushes(full_pushes_); response.set_delta_pushes(delta_pushes_);
     response.set_refresh_pushes(refresh_pushes_); response.set_sync_bytes(sync_bytes_);
 }
@@ -46,9 +46,7 @@ void Runtime::status(wire::MetaStatus& response) { std::lock_guard lock(mutex_);
 void Runtime::push(const wire::PushConfigurationRequest& request, wire::MetaStatus& response) {
     std::unique_lock lock(mutex_);
     if (updating_) throw master::Error(master_wire::CONFLICT, "configuration update in progress");
-    const bool versioned = request.protocol_version() == 1;
-    if (request.protocol_version() > 1 || (request.has_snapshot() && request.has_delta()) ||
-        (!versioned && (!request.has_snapshot() || request.has_delta())) || !request.has_observations())
+    if (request.protocol_version() != 1 || (request.has_snapshot() && request.has_delta()) || !request.has_observations())
         throw master::Error(master_wire::INVALID_ARGUMENT, "unsupported or ambiguous configuration sync request");
     std::optional<config_sync::Image> next;
     bool duplicate_delta = false;
@@ -72,9 +70,9 @@ void Runtime::push(const wire::PushConfigurationRequest& request, wire::MetaStat
     }
     const auto& topology = next ? next->snapshot.topology() : topology_;
     if (next && (!next->snapshot.revision() || topology.cluster_id() != cluster_ ||
-        (versioned && (request.configuration_revision() != next->snapshot.revision() || request.configuration_checksum() != next->checksum))))
+        request.configuration_revision() != next->snapshot.revision() || request.configuration_checksum() != next->checksum))
         throw master::Error(master_wire::INVALID_ARGUMENT, "configuration identity or checksum mismatch");
-    if ((!versioned || request.observations().has_topology()) &&
+    if (request.observations().has_topology() &&
         request.observations().topology().SerializeAsString() != topology.SerializeAsString())
         throw master::Error(master_wire::INVALID_ARGUMENT, "observation topology mismatch");
     if (next && (next->snapshot.revision() < revision_ ||
@@ -129,6 +127,8 @@ void Runtime::push(const wire::PushConfigurationRequest& request, wire::MetaStat
             master_wire::HeartbeatReport report; report.set_server_id(node.id()); report.set_endpoint(node.endpoint());
             report.set_config_revision(topology.revision()); *report.mutable_disks() = observed->disks();
             report.set_pg_recovery_capable(observed->pg_recovery_capable()); report.set_chunk_count(observed->chunk_count());
+            if (observed->has_storage_capacity()) *report.mutable_storage_capacity() = observed->storage_capacity();
+            report.set_traffic_bytes_per_second(observed->traffic_bytes_per_second());
             store_.record_heartbeat(report);
         }
         if (next) {

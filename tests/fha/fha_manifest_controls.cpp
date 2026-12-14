@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "fha/fha_instance.hpp"
 #include "fha/fha_local_checkpoint.hpp"
 #include "support/unit.hpp"
@@ -85,8 +86,8 @@ void format_roundtrip_and_rejection() {
 void exact_boundary_and_local_snapshots() {
     Cluster c; Directory d;
     auto a = std::make_unique<Spy>(), b = std::make_unique<Spy>(); auto* first = a.get(); auto* second = b.get();
-    Instance leader(c.nodes, "root", "a", 65536, std::move(a), &c.clock);
-    Instance follower(c.nodes, "root", "b", 65536, std::move(b), &c.clock);
+    Instance leader(c.nodes, chunkstore::metaspace::root(1), "a", 65536, std::move(a), &c.clock);
+    Instance follower(c.nodes, chunkstore::metaspace::root(1), "b", 65536, std::move(b), &c.clock);
     leader.configure_local_checkpoints(d.path / "a"); follower.configure_local_checkpoints(d.path / "b");
     leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "one")); leader.heartbeat(); follower.catch_up();
     leader.propose(encode_set("key", "two"));
@@ -105,7 +106,7 @@ void exact_boundary_and_local_snapshots() {
     check(commands.size() == 1 && commands[0].at_lsn == 2 && commands[0].digest, "Manifest omitted control or result digest");
     follower.catch_up(); check(second->snapshots.size() == 1, "poll repeated control");
     auto restart_fsm = std::make_unique<Spy>(); auto* restarted = restart_fsm.get();
-    Instance restart(c.nodes, "root", "c", 65536, std::move(restart_fsm), &c.clock);
+    Instance restart(c.nodes, chunkstore::metaspace::root(1), "c", 65536, std::move(restart_fsm), &c.clock);
     restart.configure_local_checkpoints(d.path / "b"); restart.catch_up();
     check(restarted->snapshots == std::vector<std::uint64_t>{2} && restarted->kv.get("key") == "three", "restart did not reconstruct control boundary");
     leader.step_down(); leader.catch_up();
@@ -114,8 +115,8 @@ void exact_boundary_and_local_snapshots() {
 }
 void batch_tail_stops_before_next_apply() {
     Cluster c; auto b = std::make_unique<Spy>(); auto* spy = b.get();
-    Instance leader(c.nodes, "root", "a", 65536, std::make_unique<KvFsm>(), &c.clock);
-    Instance follower(c.nodes, "root", "b", 65536, std::move(b), &c.clock);
+    Instance leader(c.nodes, chunkstore::metaspace::root(1), "a", 65536, std::make_unique<KvFsm>(), &c.clock);
+    Instance follower(c.nodes, chunkstore::metaspace::root(1), "b", 65536, std::move(b), &c.clock);
     leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "one")); leader.heartbeat(); follower.catch_up();
     leader.propose(encode_set("key", "two")); leader.snapshot(); leader.propose(encode_set("key", "three")); leader.heartbeat();
     const auto manifest = leader.status().manifest_id;
@@ -130,8 +131,8 @@ void batch_tail_stops_before_next_apply() {
 }
 void checkpoint_checksum_mismatch_fails_closed() {
     Cluster c; auto a = std::make_unique<Spy>(), b = std::make_unique<Spy>(); auto* primary = a.get(); auto* standby = b.get();
-    Instance leader(c.nodes, "root", "a", 65536, std::move(a), &c.clock);
-    Instance follower(c.nodes, "root", "b", 65536, std::move(b), &c.clock);
+    Instance leader(c.nodes, chunkstore::metaspace::root(1), "a", 65536, std::move(a), &c.clock);
+    Instance follower(c.nodes, chunkstore::metaspace::root(1), "b", 65536, std::move(b), &c.clock);
     leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "v")); follower.catch_up();
     standby->corrupt = true;
     primary->on_snapshot = [&] { follower.catch_up(); };
@@ -145,16 +146,16 @@ void checkpoint_checksum_mismatch_fails_closed() {
 }
 void interrupted_checkpoint_replays_request() {
     Cluster c; auto a = std::make_unique<Spy>(); auto* primary = a.get();
-    Instance leader(c.nodes, "root", "a", 65536, std::move(a), &c.clock);
+    Instance leader(c.nodes, chunkstore::metaspace::root(1), "a", 65536, std::move(a), &c.clock);
     leader.bootstrap(); leader.campaign(); leader.propose(encode_set("keep", "committed"));
     primary->on_snapshot = [] { throw Unavailable("snapshot producer crashed"); };
     unit::expect<Unavailable>([&] { leader.snapshot(); }); check(!leader.status().leader, "failed snapshot retained writer");
     auto b = std::make_unique<Spy>(); auto* spy = b.get();
-    Instance follower(c.nodes, "root", "b", 65536, std::move(b), &c.clock);
+    Instance follower(c.nodes, chunkstore::metaspace::root(1), "b", 65536, std::move(b), &c.clock);
     follower.catch_up(); check(spy->snapshots == std::vector<std::uint64_t>{1} && spy->kv.get("keep") == "committed", "unfinished checkpoint command disappeared");
     follower.campaign(); check(follower.propose(encode_set("after", "v")) == 2, "snapshot failure blocked takeover");
     auto cold_fsm = std::make_unique<Spy>(); auto* cold = cold_fsm.get();
-    Instance restart(c.nodes, "root", "c", 65536, std::move(cold_fsm), &c.clock);
+    Instance restart(c.nodes, chunkstore::metaspace::root(1), "c", 65536, std::move(cold_fsm), &c.clock);
     follower.heartbeat(); restart.catch_up();
     check(cold->snapshots == std::vector<std::uint64_t>{1} && cold->last_applied() == 2,
           "new generation lost unfinished checkpoint before its cold follower applied N+1");
@@ -164,7 +165,7 @@ void interrupted_checkpoint_replays_request() {
 }
 void minority_control_and_changed_quorum_certificate() {
     for (const auto rejected : {JournalOperation::Control, JournalOperation::ControlCommitted}) {
-        Cluster c; Instance leader(c.nodes, "root", "a", 65536, std::make_unique<KvFsm>(), &c.clock);
+        Cluster c; Instance leader(c.nodes, chunkstore::metaspace::root(1), "a", 65536, std::make_unique<KvFsm>(), &c.clock);
         leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "v"));
         const auto manifest = leader.status().manifest_id;
         for (unsigned i = 0; i < 3; ++i) c.peer(i).before_write = [=](const auto&, std::string_view b) {
@@ -174,7 +175,7 @@ void minority_control_and_changed_quorum_certificate() {
         auto commands = ShardJournal::controls(c.nodes, manifest);
         check(commands.size() == (rejected == JournalOperation::Control ? 0U : 1U), "minority request executed or committed request hidden");
     }
-    Cluster c; Instance leader(c.nodes, "root", "a", 65536, std::make_unique<KvFsm>(), &c.clock);
+    Cluster c; Instance leader(c.nodes, chunkstore::metaspace::root(1), "a", 65536, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign(); const auto manifest = leader.status().manifest_id;
     c.peer(3).online = c.peer(4).online = false;
     leader.transfer_leader("handoff", "b", manifest);
@@ -184,9 +185,9 @@ void minority_control_and_changed_quorum_certificate() {
 }
 void targeted_transfer_idempotency_and_stale_generation() {
     Cluster c;
-    Instance leader(c.nodes, "root", "a", 65536, std::make_unique<KvFsm>(), &c.clock);
-    Instance target(c.nodes, "root", "b", 65536, std::make_unique<KvFsm>(), &c.clock);
-    Instance observer(c.nodes, "root", "c", 65536, std::make_unique<KvFsm>(), &c.clock);
+    Instance leader(c.nodes, chunkstore::metaspace::root(1), "a", 65536, std::make_unique<KvFsm>(), &c.clock);
+    Instance target(c.nodes, chunkstore::metaspace::root(1), "b", 65536, std::make_unique<KvFsm>(), &c.clock);
+    Instance observer(c.nodes, chunkstore::metaspace::root(1), "c", 65536, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign(); leader.propose(encode_set("keep", "v"));
     const auto manifest = leader.status().manifest_id;
     leader.transfer_leader("transfer-1", "b", manifest);
@@ -197,7 +198,7 @@ void targeted_transfer_idempotency_and_stale_generation() {
     observer.catch_up(); check(!observer.status().leader, "non-target follower campaigned");
     // An immediate control can be discovered without fetching any Log body.
     for (unsigned i = 0; i < 5; ++i) c.peer(i).on_read = [&](const auto& id, View&) {
-        if (id.starts_with(manifest + "-l")) throw Unavailable("log read blocked");
+        if (test::journal_data(id)) throw Unavailable("log read blocked");
     };
     TailCursor cursor;
     const auto control_only = ShardJournal::tail_incremental(c.nodes, manifest, cursor, 0, nullptr,
@@ -208,14 +209,14 @@ void targeted_transfer_idempotency_and_stale_generation() {
     const auto slot = target.status().slot; target.catch_up(); check(target.status().slot == slot, "intent executed twice");
     target.propose(encode_set("new", "leader")); target.heartbeat(); leader.catch_up();
     // Retrying after referenced WAL reclamation needs only Manifest history.
-    for (unsigned i = 0; i < 5; ++i) std::erase_if(c.peer(i).chunks, [&](const auto& p) { return p.first.starts_with(manifest + "-l"); });
+    for (unsigned i = 0; i < 5; ++i) std::erase_if(c.peer(i).chunks, [&](const auto& p) { return test::journal_data(p.first) && p.first.substr(0, 16) == manifest.substr(0, 16); });
     leader.transfer_leader("transfer-1", "b", manifest);
-    Instance restarted(c.nodes, "root", "b", 65536, std::make_unique<KvFsm>(), &c.clock);
+    Instance restarted(c.nodes, chunkstore::metaspace::root(1), "b", 65536, std::make_unique<KvFsm>(), &c.clock);
     restarted.catch_up(); check(!restarted.status().leader && restarted.status().slot == slot, "old target replayed ancestor transfer");
 }
 void checkpoint_control_certifies_last_business_entry() {
     Cluster c;
-    Instance leader(c.nodes, "root", "a", 65536, std::make_unique<KvFsm>(), &c.clock);
+    Instance leader(c.nodes, chunkstore::metaspace::root(1), "a", 65536, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign(); const auto manifest = leader.status().manifest_id;
     c.peer(3).online = c.peer(4).online = false;
     leader.propose(encode_set("key", "committed"));
@@ -225,7 +226,7 @@ void checkpoint_control_certifies_last_business_entry() {
     unit::expect<Unavailable>([&] { leader.snapshot(); });
     c.peer(0).online = c.peer(1).online = false; c.peer(3).online = c.peer(4).online = true;
     auto machine = std::make_unique<Spy>(); auto* spy = machine.get();
-    Instance follower(c.nodes, "root", "b", 65536, std::move(machine), &c.clock);
+    Instance follower(c.nodes, chunkstore::metaspace::root(1), "b", 65536, std::move(machine), &c.clock);
     follower.catch_up();
     check(spy->kv.get("key") == "committed" && spy->snapshots == std::vector<std::uint64_t>{1},
           "confirmed checkpoint failed to certify its preceding business entry");
@@ -245,14 +246,14 @@ void local_snapshot_failure_preserves_previous() {
     check(contents(d.path / "checkpoint.current") != old && !std::filesystem::exists(d.path / "checkpoint.tmp"), "retry failed atomic replacement");
 }
 void duplicate_control_id_is_rejected_before_append() {
-    Cluster c; Instance leader(c.nodes, "root", "a", 65536, std::make_unique<KvFsm>(), &c.clock);
+    Cluster c; Instance leader(c.nodes, chunkstore::metaspace::root(1), "a", 65536, std::make_unique<KvFsm>(), &c.clock);
     leader.bootstrap(); leader.campaign(); leader.propose(encode_set("key", "kept")); leader.snapshot();
     const auto manifest = leader.status().manifest_id;
     const auto command = ShardJournal::controls(c.nodes, manifest).front();
     const auto bytes = c.peer(0).chunks.at(manifest).data;
     unit::expect<Conflict>([&] { leader.transfer_leader(command.id, "b", manifest); });
     check(c.peer(0).chunks.at(manifest).data == bytes, "duplicate ID poisoned durable Manifest");
-    Instance next(c.nodes, "root", "b", 65536, std::make_unique<KvFsm>(), &c.clock);
+    Instance next(c.nodes, chunkstore::metaspace::root(1), "b", 65536, std::make_unique<KvFsm>(), &c.clock);
     next.campaign(); check(next.get("key") == "kept", "invalid control request broke takeover");
 }
 }

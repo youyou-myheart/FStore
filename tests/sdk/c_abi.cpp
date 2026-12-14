@@ -31,6 +31,7 @@ void fha_boundary() {
     options.version = FSTORE_FHA_ABI_VERSION;
     options.size = sizeof options;
     options.group = "boundary";
+    options.shard_id = 1;
     options.node_id = "sdk-test";
     options.callback = [](uintptr_t, uint32_t, uint64_t, fstore_bytes, fstore_fha_image*, fstore_error*) { return 0; };
     options.voters[0] = "127.0.0.1:65530";

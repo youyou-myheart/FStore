@@ -25,7 +25,6 @@ public:
     std::shared_ptr<Replica> voter(const std::string& identity);
     const StorageRoute& route(const std::string& id) const;
     const StorageRoute& destination(std::uint32_t avoid) const;
-    std::string allocate_root(std::string prefix, std::uint32_t pg) const;
 private:
     class Position;
     friend class Position;

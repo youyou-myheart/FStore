@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "fha/fha_instance.hpp"
 #include "fha/fha_checkpoint_worker.hpp"
 #include "fha/fha_storage_rpc.hpp"
@@ -102,11 +103,11 @@ void pump_until(const std::function<bool()>& ready) {
 }
 void concurrent_checkpoint_rollover_gc_and_follower() {
     Cluster c;
-    Instance leader(c.peers, "root", "a", 32768, std::make_unique<KvFsm>(), &c.clock);
+    Instance leader(c.peers, chunkstore::metaspace::root(1), "a", 32768, std::make_unique<KvFsm>(), &c.clock);
     leader.configure_local_checkpoints(c.directory.path / "leader"); leader.bootstrap(); leader.campaign();
     for (unsigned i = 0; i < 128; ++i) leader.propose(encode_set("before/"+std::to_string(i), std::string(1024, 'a')));
     leader.heartbeat();
-    Instance follower(c.peers, "root", "b", 32768, std::make_unique<KvFsm>(), &c.clock);
+    Instance follower(c.peers, chunkstore::metaspace::root(1), "b", 32768, std::make_unique<KvFsm>(), &c.clock);
     follower.configure_local_checkpoints(c.directory.path / "follower"); follower.catch_up();
     auto snapshot = leader.snapshot_async();
     pump_until([&] { return c.gate.entered.load(); });
@@ -133,7 +134,7 @@ void concurrent_checkpoint_rollover_gc_and_follower() {
     check(a.journal.bytes_since_checkpoint > 100 * 1024, "publication reset concurrent WAL accounting");
     while (leader.status().journal.gc_pending) leader.collect_garbage(64);
     leader.step_down();
-    Instance recovered(c.peers, "root", "c", 32768, std::make_unique<KvFsm>(), &c.clock);
+    Instance recovered(c.peers, chunkstore::metaspace::root(1), "c", 32768, std::make_unique<KvFsm>(), &c.clock);
     recovered.campaign();
     check(!recovered.get("before/1") && recovered.get("before/2") == "" && recovered.get("after/99")->size() == 1024, "checkpoint/GC lost later rolled logs");
     check(recovered.scan("", {}, 4096) == leader.scan("", {}, 4096), "recovery differs from all acknowledged KV");
@@ -144,7 +145,7 @@ void failed_checkpoint_preserves_commits_and_retries() {
     // Fail three background positions so a shared snapshot cannot reach quorum.
     c.peers.clear();
     for (unsigned i = 0; i < 5; ++i) c.peers.push_back(std::make_shared<Peer>(c.nodes[i]->endpoint, i < 3 ? &c.gate : nullptr));
-    Instance leader(c.peers, "root", "a", 32768, std::make_unique<KvFsm>(), &c.clock); leader.bootstrap(); leader.campaign();
+    Instance leader(c.peers, chunkstore::metaspace::root(1), "a", 32768, std::make_unique<KvFsm>(), &c.clock); leader.bootstrap(); leader.campaign();
     leader.propose(encode_set("old", "value"));
     auto snapshot = leader.snapshot_async(); leader.propose(encode_set("new", "committed"));
     pump_until([&] { return snapshot.ready(); }); unit::expect<Unavailable>([&] { snapshot.get(); });
@@ -152,7 +153,7 @@ void failed_checkpoint_preserves_commits_and_retries() {
     check(leader.status().leader && leader.get("new") == "committed" && leader.status().journal.checkpoint_lsn == 0, "failed background snapshot damaged foreground state");
     c.gate.fail.store(false); leader.snapshot();
     check(leader.status().journal.checkpoint_lsn == 2, "checkpoint retry failed");
-    leader.step_down(); Instance recovered(c.peers, "root", "b", 32768, std::make_unique<KvFsm>(), &c.clock); recovered.campaign();
+    leader.step_down(); Instance recovered(c.peers, chunkstore::metaspace::root(1), "b", 32768, std::make_unique<KvFsm>(), &c.clock); recovered.campaign();
     check(recovered.get("old") == "value" && recovered.get("new") == "committed", "failed snapshot GC lost committed state");
 }
 void background_corruption_preserves_error_kind() {
@@ -167,7 +168,7 @@ void background_corruption_preserves_error_kind() {
 
 void completion_during_heartbeat_waits_for_control_admission() {
     Cluster c;
-    Instance leader(c.peers, "root", "a", 32768, std::make_unique<KvFsm>(), &c.clock); leader.bootstrap(); leader.campaign();
+    Instance leader(c.peers, chunkstore::metaspace::root(1), "a", 32768, std::make_unique<KvFsm>(), &c.clock); leader.bootstrap(); leader.campaign();
     leader.propose(encode_set("k", "value")); auto snapshot = leader.snapshot_async();
     pump_until([&] { return c.gate.entered.load(); });
     c.gate.release_on_heartbeat.store(true); leader.heartbeat();
@@ -179,13 +180,13 @@ void completion_during_heartbeat_waits_for_control_admission() {
 
 void step_down_fences_inflight_publication() {
     Cluster c;
-    Instance leader(c.peers, "root", "a", 32768, std::make_unique<KvFsm>(), &c.clock); leader.bootstrap(); leader.campaign();
+    Instance leader(c.peers, chunkstore::metaspace::root(1), "a", 32768, std::make_unique<KvFsm>(), &c.clock); leader.bootstrap(); leader.campaign();
     leader.propose(encode_set("k", "v")); auto snapshot = leader.snapshot_async();
     pump_until([&] { return c.gate.entered.load(); }); leader.step_down(); c.gate.released.store(true);
     pump_until([&] { return snapshot.ready(); }); unit::expect<Conflict>([&] { snapshot.get(); });
     while (leader.checkpoint_pending()) leader.maintain_checkpoint();
     check(!leader.status().leader && leader.status().journal.checkpoint_lsn == 0, "old leader published after step-down");
-    Instance successor(c.peers, "root", "b", 32768, std::make_unique<KvFsm>(), &c.clock); successor.campaign();
+    Instance successor(c.peers, chunkstore::metaspace::root(1), "b", 32768, std::make_unique<KvFsm>(), &c.clock); successor.campaign();
     check(successor.get("k") == "v", "interrupted checkpoint lost WAL");
 }
 }

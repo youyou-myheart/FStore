@@ -1,6 +1,7 @@
 #include "sdk/c/fstore_fha.h"
 
 #include "common/metaspace.hpp"
+#include "sdk/fmaster_client.hpp"
 #include "fha/fha_instance.hpp"
 #include "fha/fha_storage_rpc.hpp"
 
@@ -39,6 +40,8 @@ int fail(fstore_error* out, int category, int code, const char* message) noexcep
 
 int caught(fstore_error* out) noexcept {
     try { throw; }
+    catch (const master::RpcError& e) { return fail(out, FSTORE_TRANSPORT, e.code(), e.what()); }
+    catch (const master::RemoteError& e) { return fail(out, FSTORE_REMOTE, FSTORE_FHA_CONFLICT, e.what()); }
     catch (const CallbackError& e) { return fail(out, FSTORE_REMOTE, FSTORE_FHA_FSM_ERROR, e.what()); }
     catch (const fha::Corrupt& e) { return fail(out, FSTORE_REMOTE, FSTORE_FHA_CORRUPT, e.what()); }
     catch (const fha::Conflict& e) { return fail(out, FSTORE_REMOTE, FSTORE_FHA_CONFLICT, e.what()); }
@@ -173,17 +176,27 @@ int fstore_fha_open(const fstore_fha_options* opt, fstore_fha** out, fstore_erro
         if (!out || !opt || opt->version != FSTORE_FHA_ABI_VERSION || opt->size != sizeof *opt ||
             !opt->group || !opt->node_id || !opt->callback || opt->auto_elect > 1 ||
             opt->timeout_ms > 60000 || (opt->auto_elect && opt->timeout_ms > 100) ||
-            !metaspace::valid_chunk_id(opt->group) || !metaspace::valid_chunk_id(opt->node_id))
+            !metaspace::valid_name(opt->group) || !metaspace::valid_name(opt->node_id))
             throw std::invalid_argument("invalid FHA group options");
-        // Never map application input directly to a service-owned PaxosRoot.
-        const std::string root = std::string("app-fha-v1-") + opt->group;
-        if (!metaspace::valid_chunk_id(root)) throw std::invalid_argument("FHA group name too long");
+        if (opt->master ? (!*opt->master || opt->shard_id || opt->provision > 1) :
+            (!opt->shard_id || opt->shard_id > ChunkId::max_shard || opt->provision))
+            throw std::invalid_argument("specify either Master or a standalone Shard ID");
+        std::string root;
         std::set<std::string> unique;
         std::array<std::string, 5> addresses;
         for (size_t i = 0; i < addresses.size(); ++i) {
             addresses[i] = endpoint(opt->voters[i]);
             if (!unique.insert(addresses[i]).second) throw std::invalid_argument("duplicate FHA voter");
         }
+        if (opt->master) {
+            master::wire::ResolveFHARequest r;
+            r.set_name(opt->group); r.set_create(opt->provision);
+            for (const auto& voter : addresses) r.add_voters(voter);
+            const auto result = master::Client(opt->master).resolve_fha(r);
+            if (!result.shard_id() || result.root_chunk_id() != metaspace::root(result.shard_id()))
+                throw fha::Corrupt("invalid managed FHA Root");
+            root = result.root_chunk_id();
+        } else root = metaspace::root(opt->shard_id);
         auto h = std::make_unique<fstore_fha>();
         h->auto_elect = opt->auto_elect;
         h->jitter = std::chrono::milliseconds(std::hash<std::string_view>{}(opt->node_id) % 200);
@@ -228,6 +241,18 @@ int fstore_fha_inspect(fstore_fha* h, fstore_fha_status* out, fstore_error* erro
         }
         return FSTORE_OK;
     } catch (...) { return caught(error); }
+}
+
+int fstore_fha_read_window(fstore_fha* h, fstore_fha_window* out) {
+    if (!out) return 0;
+    *out = {};
+    try {
+        auto& db = checked(h);
+        if (!h->jobs.empty()) return 0;
+        const auto w = db.read_lease_window();
+        *out = {{w.term.config_epoch, w.term.slot}, w.sent.count(), w.deadline.count()};
+        return 1;
+    } catch (...) { return 0; } // No fast path. Ordered inspection reports errors.
 }
 
 int fstore_fha_read_begin(fstore_fha* h, fstore_fha_term* out, fstore_error* error) {

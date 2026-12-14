@@ -121,7 +121,7 @@ class Cluster:
             fha = self.root / "master-fha.pbtxt"
             fha.write_text('node_id: "master"\nbucket_count: 1\n' +
                 ''.join(f'meta_endpoints: "{e}"\n' for e in endpoints[1:6]) +
-                'shards { id: 0 root_chunk_id: "master-topology" buckets { begin: 0 end: 1 } }\n')
+                'shards { id: 0 root_chunk_id: "0000000000000000ff00000000000000" buckets { begin: 0 end: 1 } }\n')
             records[0]["command"].append(f"--fha-config={fha}")
             topology.insert(0, 'cluster_id: "onebox"')
             topology.append('metadata { routing_version: 2 ' +

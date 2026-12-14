@@ -8,7 +8,7 @@
 using namespace chunkstore;
 
 namespace {
-const std::string id(32, 'f');
+const std::string id = "fffffffffffffffffeffffffffffffff";
 constexpr std::size_t payload_size = 1024 * 1024 + 17;
 
 void check(bool condition, const char* message) {

@@ -396,7 +396,7 @@ if(FSTORE_GO_EXECUTABLE)
             DEPENDS fstore_c ${FHA_GO_SOURCES} "${PROJECT_SOURCE_DIR}/bindings/go/go.mod"
                 "${PROJECT_SOURCE_DIR}/src/sdk/c/fstore_fha.h")
         add_custom_target(fstore_fha_go_tests ALL DEPENDS "${CMAKE_BINARY_DIR}/fstore_fha_go_test")
-        add_test(NAME fha_go_sdk COMMAND "${CMAKE_BINARY_DIR}/fstore_fha_go_test" -test.v -test.run=^Test\(Invalid|Queue\))
+        add_test(NAME fha_go_sdk COMMAND "${CMAKE_BINARY_DIR}/fstore_fha_go_test" -test.v -test.run=^Test\(Invalid|Queue|ReadTerm\))
         set_tests_properties(fha_go_sdk PROPERTIES LABELS "unit" TIMEOUT 30)
         if(Python3_Interpreter_FOUND)
             add_test(NAME fha_sdk_onebox COMMAND "${Python3_EXECUTABLE}" -B

@@ -46,7 +46,7 @@ message CreateRequest {
 
 message CreateResponse {
   Status status = 1;
-  bool frozen = 2; // Legacy immutable flag, true for both USER_FREEZE and PG_REPAIR.
+  reserved 2;
   uint64 capacity = 3;
   optional CloseReason close_reason = 4;
 }
@@ -76,7 +76,7 @@ message ReadRequest {
 // Read payload is carried in the bRPC response attachment.
 message ReadResponse {
   Status status = 1;
-  optional bool frozen = 2; // Legacy immutable flag; use close_reason to distinguish causes.
+  reserved 2;
   optional CloseReason close_reason = 3;
 }
 
@@ -94,7 +94,7 @@ message RestoreRequest {
 
 message RestoreResponse {
   Status status = 1;
-  bool frozen = 2;
+  reserved 2;
   optional CloseReason close_reason = 3;
 }
 
@@ -147,7 +147,7 @@ message RepairBlock {
   string transfer_id = 2;
   uint64 capacity = 3;
   uint64 total_length = 4;
-  bool frozen = 5;
+  reserved 5;
   uint64 offset = 6;
   fixed32 crc32c = 7;
   bool abort = 8;
@@ -206,7 +206,8 @@ message PGInventoryRequest {
   optional uint64 digest_length = 7; // Closed prefix only, charged to background copy.
 }
 message PGChunkEntry {
-  string chunk_id = 1; bool frozen = 2;
+  string chunk_id = 1;
+  reserved 2;
   uint64 length = 3; uint64 capacity = 4; uint32 crc32c = 5; // SealPG inspection only.
   optional CloseReason close_reason = 6;
   bool has_lengths = 7;

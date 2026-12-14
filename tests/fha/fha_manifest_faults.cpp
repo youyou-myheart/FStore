@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "fha/fha_manifest.hpp"
 #include "support/unit.hpp"
 
@@ -40,7 +41,7 @@ struct Faults {
     }
     void read(unsigned node, const std::string& id, bool head) const {
         const auto selected = head ? head_failures : read_failures;
-        if ((selected & (1U << node)) && (read_suffix.empty() || id.ends_with(read_suffix))) {
+        if ((selected & (1U << node)) && (read_suffix.empty() || test::journal_data(id))) {
             throw Unavailable("injected read failure");
         }
     }
@@ -68,7 +69,7 @@ public:
     }
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal = false) override {
         require_online();
-        const bool initial_retry = faults_.retry && id == "retry-l0" && !seal;
+        const bool initial_retry = faults_.retry && id == test::part("retry", 0) && !seal;
         if (!initial_retry) faults_.before(id, false, seal);
         auto& view = lookup(id);
         if (offset <= view.data.size() && data.size() <= view.data.size() - offset &&
@@ -146,214 +147,214 @@ template<class Scenario> void every_durability_boundary(Scenario&& scenario) {
 
 void append_durability_boundary_matrix() {
     every_durability_boundary([](std::optional<std::size_t> cut, Cut mode) {
-        Cluster c; ShardJournal writer(c.replicas, "append"); writer.prepare(); writer.activate(); writer.append(1, "acknowledged");
+        Cluster c; ShardJournal writer(c.replicas, test::manifest("append")); writer.prepare(); writer.activate(); writer.append(1, "acknowledged");
         const std::vector<std::string> operations{"acknowledged", "uncertain"};
-        const auto before = c.nodes[0]->chunks.at("append-l0").data.size();
+        const auto before = c.nodes[0]->chunks.at(test::part("append", 0)).data.size();
         if (cut) c.faults.arm(*cut, mode); else c.faults.reset();
         const bool acknowledged = succeeds([&] { writer.append(2, operations[1]); });
         const auto boundaries = c.faults.events.size();
         unsigned persisted = 0;
-        for (const auto& node : c.nodes) persisted += node->chunks.at("append-l0").data.size() > before;
+        for (const auto& node : c.nodes) persisted += node->chunks.at(test::part("append", 0)).data.size() > before;
         check(!acknowledged || persisted >= 3, "append acknowledged without three durable copies");
         const auto mutations = c.faults.events.size();
-        const auto visible = ShardJournal::tail(c.replicas, "append");
+        const auto visible = ShardJournal::tail(c.replicas, test::manifest("append"));
         prefix(visible, operations, persisted >= 3 ? 2 : 1, persisted >= 3 ? 2 : 1);
         check(c.faults.events.size() == mutations, "follower repaired an interrupted append");
         if (!acknowledged) unit::expect<Conflict>([&] { writer.append(2, "replacement"); });
         c.faults.reset();
-        ShardJournal successor(c.replicas, "append-next"); successor.prepare("append");
+        ShardJournal successor(c.replicas, test::manifest("append-next")); successor.prepare(test::manifest("append"));
         const auto recovered = successor.activate();
         prefix(recovered, operations, persisted ? 2 : 1, persisted ? 2 : 1);
         successor.append(recovered.last_lsn + 1, "resumed");
-        check(ShardJournal::tail(c.replicas, "append-next").entries.back().data == "resumed", "new generation could not resume appending");
+        check(ShardJournal::tail(c.replicas, test::manifest("append-next")).entries.back().data == "resumed", "new generation could not resume appending");
         return boundaries;
     });
 }
 
 void failed_log_cutover_durability_boundary_matrix() {
     every_durability_boundary([](std::optional<std::size_t> cut, Cut mode) {
-        Cluster c; ShardJournal writer(c.replicas, "retry"); writer.prepare(); writer.activate();
+        Cluster c; ShardJournal writer(c.replicas, test::manifest("retry")); writer.prepare(); writer.activate();
         writer.append(1, "acknowledged");
         const std::vector<std::string> operations{"acknowledged", "replayed"};
         if (cut) c.faults.arm(*cut, mode); else c.faults.reset();
         c.faults.retry = true;
         const bool acknowledged = succeeds([&] { writer.append(2, operations[1]); });
         const auto boundaries = c.faults.events.size();
-        if (!cut) check(acknowledged && writer.current_tail().log_id != "retry-l0", "did not retry in a successor");
+        if (!cut) check(acknowledged && writer.current_tail().log_id != test::part("retry", 0), "did not retry in a successor");
         c.faults.reset();
-        const auto recovered = ShardJournal::recover(c.replicas, "retry");
+        const auto recovered = ShardJournal::recover(c.replicas, test::manifest("retry"));
         prefix(recovered, operations, acknowledged ? 2 : 1, 2);
         // Recovery may adopt an uncertain write, but must never replay both
         // the abandoned physical suffix and its successor copy.
-        ShardJournal successor(c.replicas, "retry-next"); successor.prepare("retry");
+        ShardJournal successor(c.replicas, test::manifest("retry-next")); successor.prepare(test::manifest("retry"));
         prefix(successor.activate(), operations, recovered.last_lsn, recovered.last_lsn);
         successor.append(recovered.last_lsn + 1, "resumed");
-        check(ShardJournal::tail(c.replicas, "retry-next").entries.back().data == "resumed", "cutover could not recover");
+        check(ShardJournal::tail(c.replicas, test::manifest("retry-next")).entries.back().data == "resumed", "cutover could not recover");
         return boundaries;
     });
 }
 
 void checkpoint_publication_boundary_matrix() {
     every_durability_boundary([](std::optional<std::size_t> cut, Cut mode) {
-        Cluster c; ShardJournal writer(c.replicas, "checkpoint"); writer.prepare(); writer.activate();
+        Cluster c; ShardJournal writer(c.replicas, test::manifest("checkpoint")); writer.prepare(); writer.activate();
         const std::vector<std::string> operations{"first", "second"};
         writer.append(1, operations[0]); writer.append(2, operations[1]);
         if (cut) c.faults.arm(*cut, mode); else c.faults.reset();
         const bool acknowledged = succeeds([&] { writer.checkpoint(2, snapshot(operations, 2)); });
         const auto boundaries = c.faults.events.size();
-        prefix(ShardJournal::tail(c.replicas, "checkpoint"), operations, 2, 2);
+        prefix(ShardJournal::tail(c.replicas, test::manifest("checkpoint")), operations, 2, 2);
         if (!acknowledged) unit::expect<Conflict>([&] { writer.heartbeat(); });
         c.faults.reset();
-        ShardJournal successor(c.replicas, "checkpoint-next"); successor.prepare("checkpoint");
+        ShardJournal successor(c.replicas, test::manifest("checkpoint-next")); successor.prepare(test::manifest("checkpoint"));
         const auto recovered = successor.activate();
         prefix(recovered, operations, 2, 2);
         check(!acknowledged || recovered.has_checkpoint, "acknowledged checkpoint disappeared after recovery");
         successor.append(3, "resumed");
-        check(ShardJournal::tail(c.replicas, "checkpoint-next").last_lsn == 3, "checkpoint failure prevented fresh-generation writes");
+        check(ShardJournal::tail(c.replicas, test::manifest("checkpoint-next")).last_lsn == 3, "checkpoint failure prevented fresh-generation writes");
         return boundaries;
     });
 }
 
 void rollover_publication_boundary_matrix() {
     every_durability_boundary([](std::optional<std::size_t> cut, Cut mode) {
-        Cluster c; ShardJournal writer(c.replicas, "roll", 256); writer.prepare(); writer.activate();
-        const std::vector<std::string> operations{std::string(180, 'a'), std::string(180, 'b')};
+        Cluster c; ShardJournal writer(c.replicas, test::manifest("roll"), 512); writer.prepare(); writer.activate();
+        const std::vector<std::string> operations{std::string(300, 'a'), std::string(300, 'b')};
         writer.append(1, operations[0]);
         if (cut) c.faults.arm(*cut, mode); else c.faults.reset();
         const bool acknowledged = succeeds([&] { writer.append(2, operations[1]); });
         const auto boundaries = c.faults.events.size();
-        prefix(ShardJournal::tail(c.replicas, "roll"), operations, acknowledged ? 2 : 1, 2);
+        prefix(ShardJournal::tail(c.replicas, test::manifest("roll")), operations, acknowledged ? 2 : 1, 2);
         if (!acknowledged) unit::expect<Conflict>([&] { writer.append(2, operations[1]); });
         c.faults.reset();
-        ShardJournal successor(c.replicas, "roll-next", 256); successor.prepare("roll");
+        ShardJournal successor(c.replicas, test::manifest("roll-next"), 512); successor.prepare(test::manifest("roll"));
         const auto recovered = successor.activate();
         prefix(recovered, operations, acknowledged ? 2 : 1, 2);
         successor.append(recovered.last_lsn + 1, "resumed");
-        check(ShardJournal::tail(c.replicas, "roll-next").entries.back().data == "resumed", "rolled journal could not resume after fault");
+        check(ShardJournal::tail(c.replicas, test::manifest("roll-next")).entries.back().data == "resumed", "rolled journal could not resume after fault");
         return boundaries;
     });
 }
 
 void activation_copy_and_ready_boundary_matrix() {
     every_durability_boundary([](std::optional<std::size_t> cut, Cut mode) {
-        Cluster c; ShardJournal writer(c.replicas, "parent"); writer.prepare(); writer.activate();
+        Cluster c; ShardJournal writer(c.replicas, test::manifest("parent")); writer.prepare(); writer.activate();
         const std::vector<std::string> operations{"first", "second", "third"};
         writer.append(1, operations[0]); writer.checkpoint(1, snapshot(operations, 1));
         writer.append(2, operations[1]); writer.append(3, operations[2]);
-        ShardJournal candidate(c.replicas, "candidate"); candidate.prepare("parent");
+        ShardJournal candidate(c.replicas, test::manifest("candidate")); candidate.prepare(test::manifest("parent"));
         if (cut) c.faults.arm(*cut, mode); else c.faults.reset();
         const bool activated = succeeds([&] { prefix(candidate.activate(), operations, 3, 3); });
         const auto boundaries = c.faults.events.size();
         bool visible = false;
         try {
-            prefix(ShardJournal::tail(c.replicas, "candidate"), operations, 3, 3); visible = true;
+            prefix(ShardJournal::tail(c.replicas, test::manifest("candidate")), operations, 3, 3); visible = true;
         } catch (const ActivationPending&) {}
         check(!activated || visible, "successful activation did not publish its complete baseline");
         if (!activated) unit::expect<Conflict>([&] { candidate.append(4, "not-active"); });
         c.faults.reset();
-        ShardJournal successor(c.replicas, "successor"); successor.prepare("candidate");
+        ShardJournal successor(c.replicas, test::manifest("successor")); successor.prepare(test::manifest("candidate"));
         prefix(successor.activate(), operations, 3, 3);
         successor.append(4, "resumed");
-        check(ShardJournal::tail(c.replicas, "successor").last_lsn == 4, "interrupted activation lost the ability to make progress");
+        check(ShardJournal::tail(c.replicas, test::manifest("successor")).last_lsn == 4, "interrupted activation lost the ability to make progress");
         return boundaries;
     });
 }
 
 void prepare_creation_and_header_boundary_matrix() {
     every_durability_boundary([](std::optional<std::size_t> cut, Cut mode) {
-        Cluster c; ShardJournal candidate(c.replicas, "prepared");
+        Cluster c; ShardJournal candidate(c.replicas, test::manifest("prepared"));
         if (cut) c.faults.arm(*cut, mode); else c.faults.reset();
         const bool prepared = succeeds([&] { candidate.prepare(); });
         const auto boundaries = c.faults.events.size();
         // An unchosen/incomplete candidate must never appear as an activated
         // empty state machine, even if an empty file or a header exists.
-        unit::expect<Error>([&] { ShardJournal::tail(c.replicas, "prepared"); });
+        unit::expect<Error>([&] { ShardJournal::tail(c.replicas, test::manifest("prepared")); });
         if (!prepared) unit::expect<Conflict>([&] { candidate.prepare(); });
         c.faults.reset();
         if (prepared) {
             check(candidate.activate().last_lsn == 0, "freshly prepared generation recovered unexpected state");
             candidate.append(1, "first");
-            check(ShardJournal::tail(c.replicas, "prepared").last_lsn == 1, "acknowledged prepare could not activate");
+            check(ShardJournal::tail(c.replicas, test::manifest("prepared")).last_lsn == 1, "acknowledged prepare could not activate");
         } else {
-            ShardJournal fresh(c.replicas, "fresh"); fresh.prepare(); fresh.activate(); fresh.append(1, "first");
-            check(ShardJournal::tail(c.replicas, "fresh").last_lsn == 1, "orphan candidate prevented a fresh election");
+            ShardJournal fresh(c.replicas, test::manifest("fresh")); fresh.prepare(); fresh.activate(); fresh.append(1, "first");
+            check(ShardJournal::tail(c.replicas, test::manifest("fresh")).last_lsn == 1, "orphan candidate prevented a fresh election");
         }
         return boundaries;
     });
 }
 
 void interrupted_fencing_keeps_writes_acknowledged_before_complete_fence() {
-    Cluster c; ShardJournal writer(c.replicas, "fencing"); writer.prepare(); writer.activate(); writer.append(1, "before");
+    Cluster c; ShardJournal writer(c.replicas, test::manifest("fencing")); writer.prepare(); writer.activate(); writer.append(1, "before");
     // Two log replicas are sealed before recovery loses its readable quorum.
     // Until three logs are sealed, the old writer may still commit to the
     // remaining three; the next completed recovery must retain that write.
-    c.faults.reset(); c.faults.read_failures = 0b00111; c.faults.read_suffix = "-l0";
-    unit::expect<Unavailable>([&] { ShardJournal::recover(c.replicas, "fencing"); });
+    c.faults.reset(); c.faults.read_failures = 0b00111; c.faults.read_suffix = "data";
+    unit::expect<Unavailable>([&] { ShardJournal::recover(c.replicas, test::manifest("fencing")); });
     writer.append(2, "during-interrupted-fence");
     c.faults.reset();
-    ShardJournal successor(c.replicas, "fencing-next"); successor.prepare("fencing");
+    ShardJournal successor(c.replicas, test::manifest("fencing-next")); successor.prepare(test::manifest("fencing"));
     prefix(successor.activate(), {"before", "during-interrupted-fence"}, 2, 2);
     unit::expect<Unavailable>([&] { writer.append(3, "stale"); });
     successor.append(3, "new-primary");
-    prefix(ShardJournal::tail(c.replicas, "fencing-next"), {"before", "during-interrupted-fence", "new-primary"}, 3, 3);
+    prefix(ShardJournal::tail(c.replicas, test::manifest("fencing-next")), {"before", "during-interrupted-fence", "new-primary"}, 3, 3);
 }
 
 void follower_read_failures_are_nonmutating_and_retriable() {
-    Cluster c; ShardJournal writer(c.replicas, "reads"); writer.prepare(); writer.activate();
+    Cluster c; ShardJournal writer(c.replicas, test::manifest("reads")); writer.prepare(); writer.activate();
     writer.append(1, "first"); writer.append(2, "second"); writer.heartbeat();
-    for (const auto& suffix : {std::string{}, std::string("-l0")}) {
+    for (const auto& suffix : {std::string{}, std::string("data")}) {
         for (const bool fail_heads : {false, true}) {
             if (fail_heads && !suffix.empty()) continue;
             c.faults.reset(); c.faults.read_suffix = suffix;
             if (fail_heads) c.faults.head_failures = 0b00011; else c.faults.read_failures = 0b00011;
-            prefix(ShardJournal::tail(c.replicas, "reads"), {"first", "second"}, 2, 2);
+            prefix(ShardJournal::tail(c.replicas, test::manifest("reads")), {"first", "second"}, 2, 2);
             check(c.faults.events.empty(), "read failure caused follower repair writes");
             if (fail_heads) c.faults.head_failures = 0b00111; else c.faults.read_failures = 0b00111;
-            unit::expect<Unavailable>([&] { ShardJournal::tail(c.replicas, "reads"); });
+            unit::expect<Unavailable>([&] { ShardJournal::tail(c.replicas, test::manifest("reads")); });
             check(c.faults.events.empty(), "failed tail mutated storage");
             c.faults.reset();
-            prefix(ShardJournal::tail(c.replicas, "reads"), {"first", "second"}, 2, 2);
+            prefix(ShardJournal::tail(c.replicas, test::manifest("reads")), {"first", "second"}, 2, 2);
         }
     }
     writer.append(3, "still-active");
-    check(ShardJournal::tail(c.replicas, "reads").last_lsn == 3, "read failure poisoned the writer generation");
+    check(ShardJournal::tail(c.replicas, test::manifest("reads")).last_lsn == 3, "read failure poisoned the writer generation");
 }
 
 void lost_quorum_resumes_with_exactly_three_replicas() {
-    Cluster c; ShardJournal writer(c.replicas, "quorum"); writer.prepare(); writer.activate(); writer.append(1, "all-five");
+    Cluster c; ShardJournal writer(c.replicas, test::manifest("quorum")); writer.prepare(); writer.activate(); writer.append(1, "all-five");
     c.nodes[0]->offline = c.nodes[1]->offline = true;
     writer.append(2, "three-voters");
-    prefix(ShardJournal::tail(c.replicas, "quorum"), {"all-five", "three-voters"}, 2, 2);
+    prefix(ShardJournal::tail(c.replicas, test::manifest("quorum")), {"all-five", "three-voters"}, 2, 2);
     c.nodes[2]->offline = true;
     unit::expect<Unavailable>([&] { writer.append(3, "uncertain-two-voters"); });
-    unit::expect<Unavailable>([&] { ShardJournal::tail(c.replicas, "quorum"); });
+    unit::expect<Unavailable>([&] { ShardJournal::tail(c.replicas, test::manifest("quorum")); });
     unit::expect<Conflict>([&] { writer.append(3, "retry-different-data"); });
     // Three returning/reachable replicas are sufficient; waiting for all five
     // would unnecessarily make this shard unavailable after two failures.
     c.nodes[2]->offline = false;
-    ShardJournal successor(c.replicas, "quorum-next"); successor.prepare("quorum");
+    ShardJournal successor(c.replicas, test::manifest("quorum-next")); successor.prepare(test::manifest("quorum"));
     prefix(successor.activate(), {"all-five", "three-voters", "uncertain-two-voters"}, 3, 3);
     successor.append(4, "after-recovery");
-    prefix(ShardJournal::tail(c.replicas, "quorum-next"),
+    prefix(ShardJournal::tail(c.replicas, test::manifest("quorum-next")),
            {"all-five", "three-voters", "uncertain-two-voters", "after-recovery"}, 4, 4);
 }
 
 void corrupt_payload_checkpoint_and_capacity_fail_closed() {
     for (const auto target : {"log", "checkpoint", "manifest", "capacity"}) {
-        Cluster c; ShardJournal writer(c.replicas, "corrupt"); writer.prepare(); writer.activate();
+        Cluster c; ShardJournal writer(c.replicas, test::manifest("corrupt")); writer.prepare(); writer.activate();
         writer.append(1, "first"); writer.checkpoint(1, snapshot({"first"}, 1)); writer.append(2, "second");
         if (std::string_view(target) == "capacity") ++c.nodes[0]->chunks.at(writer.current_tail().log_id).capacity;
         else {
             const std::string id = std::string_view(target) == "log" ? writer.current_tail().log_id :
-                (std::string_view(target) == "checkpoint" ? "corrupt-c0-s0" : "corrupt");
+                (std::string_view(target) == "checkpoint" ? test::part("corrupt", 2) : test::manifest("corrupt"));
             // All copies receive the same corrupt byte: prefix agreement alone
             // must not hide a failed per-record checksum.
             for (auto& node : c.nodes) node->chunks.at(id).data.back() ^= 1;
         }
         c.faults.reset();
-        unit::expect<Corrupt>([&] { ShardJournal::tail(c.replicas, "corrupt"); });
+        unit::expect<Corrupt>([&] { ShardJournal::tail(c.replicas, test::manifest("corrupt")); });
         check(c.faults.events.empty(), "corruption caused tail to rewrite metadata");
-        unit::expect<Corrupt>([&] { ShardJournal::recover(c.replicas, "corrupt"); });
+        unit::expect<Corrupt>([&] { ShardJournal::recover(c.replicas, test::manifest("corrupt")); });
     }
 }
 } // namespace

@@ -1,3 +1,4 @@
+#include "support/chunk_ids.hpp"
 #include "fha/fha_storage_rpc.hpp"
 #include "fha/fha_paxos.hpp"
 #include "common/metaspace.hpp"
@@ -113,7 +114,7 @@ void pending(Node& node, unsigned count) {
 }
 std::string lane_id(unsigned lane, unsigned workers) {
     for (unsigned i = 0; ; ++i) {
-        auto id = "blocked-" + std::to_string(i);
+        auto id = test::part("blocked", i, 2);
         if (fha::FileReplica::metadata_bucket(id) % workers == lane) return id;
     }
 }
@@ -123,13 +124,13 @@ void disk_saturation_leaves_dispatch_and_timeouts_live() {
     check(bthread_getconcurrency() < static_cast<int>(workers), "fixture must exceed all network workers");
     Node slow({owners, 16, 32 * 1024 * 1024}), fast;
     fha::RpcReplica peer(slow.endpoint), healthy(fast.endpoint, 500);
-    healthy.create_journal("healthy", 8192);
+    healthy.create_journal(test::part("healthy"), 8192);
     std::array<std::string, workers> ids;
     std::array<WriteCall, workers> writes;
     for (unsigned i = 0; i < workers; ++i) { ids[i] = lane_id(i, owners); peer.create_journal(ids[i], 8192); }
     std::string local_read;
     for (unsigned i = 0; ; ++i) {
-        local_read = "independent-read-" + std::to_string(i);
+        local_read = test::part("independent-read", i);
         if (fha::FileReplica::metadata_bucket(local_read) % owners == workers) break;
     }
     peer.create_journal(local_read, 8192);
@@ -138,7 +139,7 @@ void disk_saturation_leaves_dispatch_and_timeouts_live() {
     gate.wait(workers);
     // All disk workers remain stopped: success here requires the same-process
     // dispatcher and client completion workers to run independently of fsync.
-    check(healthy.head("healthy").length == 0, "unrelated server could not respond during disk saturation");
+    check(healthy.head(test::part("healthy")).length == 0, "unrelated server could not respond during disk saturation");
     check(peer.head(local_read).length == 0, "unrelated chunk owner stalled behind busy owners");
     for (auto& write : writes) {
         write.wait(); check(write.controller.ErrorCode() == brpc::ERPCTIMEDOUT, "write was ACKed before fsync or missed its timeout");
@@ -157,50 +158,50 @@ void disk_saturation_leaves_dispatch_and_timeouts_live() {
 
 void bounded_fifo_preserves_cas_and_reclaims_credits() {
     Node node({1, 3, 64 * 1024}); fha::RpcReplica peer(node.endpoint);
-    peer.create_journal("blocked-fifo", 8192);
+    peer.create_journal(test::part("blocked-fifo", 0, 2), 8192);
     WriteCall first, second, conflicting, overload;
     GateScope hold;
-    first.start(node, "blocked-fifo", 0, "FJM1a"); gate.wait(1);
-    second.start(node, "blocked-fifo", 5, "tail"); pending(node, 2);
-    conflicting.start(node, "blocked-fifo", 5, "oops"); pending(node, 3);
-    overload.start(node, "blocked-fifo", 9, "must-not-write"); overload.status(wire::UNAVAILABLE);
+    first.start(node, test::part("blocked-fifo", 0, 2), 0, "FJM1a"); gate.wait(1);
+    second.start(node, test::part("blocked-fifo", 0, 2), 5, "tail"); pending(node, 2);
+    conflicting.start(node, test::part("blocked-fifo", 0, 2), 5, "oops"); pending(node, 3);
+    overload.start(node, test::part("blocked-fifo", 0, 2), 9, "must-not-write"); overload.status(wire::UNAVAILABLE);
     check(node.service.io_stats().rejected_requests == 1, "full queue was not accounted");
     gate.release(); first.status(wire::OK); second.status(wire::OK); conflicting.status(wire::CONFLICT);
     pending(node, 0);
     check(node.service.io_stats().pending_bytes == 0, "failed CAS leaked byte admission credits");
     // Range read reserves its bounded output; a full 8 MiB read intentionally
     // exceeds this fixture's 64 KiB budget.
-    check(peer.read_range("blocked-fifo", 0, 64).data == "FJM1atail", "FIFO, CAS or overload changed data");
-    peer.write("blocked-fifo", 9, "end");
-    check(peer.head("blocked-fifo").length == 12, "queue did not recover after draining");
+    check(peer.read_range(test::part("blocked-fifo", 0, 2), 0, 64).data == "FJM1atail", "FIFO, CAS or overload changed data");
+    peer.write(test::part("blocked-fifo", 0, 2), 9, "end");
+    check(peer.head(test::part("blocked-fifo", 0, 2)).length == 12, "queue did not recover after draining");
 }
 
 void byte_limit_counts_executing_and_queued_requests() {
     Node node({1, 10, 12 * 1024}); fha::RpcReplica peer(node.endpoint);
-    peer.create_journal("blocked-budget", 8192);
+    peer.create_journal(test::part("blocked-budget", 0, 2), 8192);
     WriteCall first, second, third, huge;
     GateScope hold;
-    first.start(node, "blocked-budget", 0, "FJM1a"); gate.wait(1);
-    second.start(node, "blocked-budget", 5, "tail"); pending(node, 2);
-    third.start(node, "blocked-budget", 9, "overflow"); third.status(wire::UNAVAILABLE);
-    huge.start(node, "blocked-budget", 9, std::string(16 * 1024, 'x')); huge.status(wire::UNAVAILABLE);
+    first.start(node, test::part("blocked-budget", 0, 2), 0, "FJM1a"); gate.wait(1);
+    second.start(node, test::part("blocked-budget", 0, 2), 5, "tail"); pending(node, 2);
+    third.start(node, test::part("blocked-budget", 0, 2), 9, "overflow"); third.status(wire::UNAVAILABLE);
+    huge.start(node, test::part("blocked-budget", 0, 2), 9, std::string(16 * 1024, 'x')); huge.status(wire::UNAVAILABLE);
     const auto stats = node.service.io_stats();
     check(stats.pending_requests == 2 && stats.pending_bytes <= 12 * 1024 && stats.rejected_requests == 2,
           "byte admission did not bound outstanding requests");
     gate.release(); first.status(wire::OK); second.status(wire::OK); pending(node, 0);
     check(node.service.io_stats().pending_bytes == 0, "byte credits were not reclaimed");
-    check(peer.head("blocked-budget").length == 9, "rejected requests mutated data");
+    check(peer.head(test::part("blocked-budget", 0, 2)).length == 9, "rejected requests mutated data");
 }
 
 void shutdown_drains_accepted_requests() {
     Directory directory;
     {
         Node node({1, 4, 64 * 1024}, directory.path); fha::RpcReplica peer(node.endpoint);
-        peer.create_journal("blocked-stop", 8192);
+        peer.create_journal(test::part("blocked-stop", 0, 2), 8192);
         WriteCall first, second;
         GateScope hold;
-        first.start(node, "blocked-stop", 0, "FJM1a"); gate.wait(1);
-        second.start(node, "blocked-stop", 5, "tail"); pending(node, 2);
+        first.start(node, test::part("blocked-stop", 0, 2), 0, "FJM1a"); gate.wait(1);
+        second.start(node, test::part("blocked-stop", 0, 2), 5, "tail"); pending(node, 2);
         node.server.Stop(0);
         auto joined = std::async(std::launch::async, [&] { node.server.Join(); });
         const bool waiting = joined.wait_for(30ms) == std::future_status::timeout;
@@ -208,27 +209,27 @@ void shutdown_drains_accepted_requests() {
         check(waiting, "server shutdown released requests still borrowed by disk workers");
     }
     fha::FileReplica reopened(directory.path, true);
-    check(reopened.read("blocked-stop").data == "FJM1atail", "shutdown dropped an accepted queued append");
+    check(reopened.read(test::part("blocked-stop", 0, 2)).data == "FJM1atail", "shutdown dropped an accepted queued append");
 }
 
 void coroutine_timeout_keeps_server_request_alive() {
     Node slow({1, 8, 32 * 1024 * 1024}), fast;
     fha::RpcReplica peer(slow.endpoint), deadline(slow.endpoint, 50), healthy(fast.endpoint);
-    peer.create_journal_async("blocked-coroutine", 8192).get();
-    healthy.create_journal_async("healthy-coroutine", 8192).get();
+    peer.create_journal_async(test::part("blocked-coroutine", 0, 2), 8192).get();
+    healthy.create_journal_async(test::part("healthy-coroutine"), 8192).get();
     GateScope hold;
-    auto write = deadline.write_async("blocked-coroutine", 0, std::string("FJM1-temporary"), false);
+    auto write = deadline.write_async(test::part("blocked-coroutine", 0, 2), 0, std::string("FJM1-temporary"), false);
     check(!write.ready(), "async RPC waited before returning");
     gate.wait(1);
-    auto head = healthy.head_async("healthy-coroutine");
+    auto head = healthy.head_async(test::part("healthy-coroutine"));
     check(head.get().length == 0, "unrelated completion stalled behind suspended write");
     unit::expect<fha::Unavailable>([&] { write.get(); });
     check(slow.service.io_stats().pending_requests == 1, "client timeout released server request");
     gate.release(); pending(slow, 0);
-    check(peer.read_async("blocked-coroutine").get().data == "FJM1-temporary", "late async write lost input lifetime");
-    check(peer.read_range_async("blocked-coroutine", 5, 9).get().data == "temporary", "async range read differs");
-    peer.retire_journal_async("blocked-coroutine").get();
-    unit::expect<fha::NotFound>([&] { peer.head_async("blocked-coroutine").get(); });
+    check(peer.read_async(test::part("blocked-coroutine", 0, 2)).get().data == "FJM1-temporary", "late async write lost input lifetime");
+    check(peer.read_range_async(test::part("blocked-coroutine", 0, 2), 5, 9).get().data == "temporary", "async range read differs");
+    peer.retire_journal_async(test::part("blocked-coroutine", 0, 2)).get();
+    unit::expect<fha::NotFound>([&] { peer.head_async(test::part("blocked-coroutine", 0, 2)).get(); });
 }
 
 void checkpoint_budget_is_independent_and_late_writes_remain_uncertain() {
@@ -275,7 +276,7 @@ void concurrent_producers_reuse_all_descriptor_words() {
     fha::RpcReplica peer(node.endpoint);
     std::array<std::string, count> ids;
     for (unsigned i = 0; i < count; ++i) {
-        ids[i] = "blocked-slots-" + std::to_string(i);
+        ids[i] = test::part("blocked-slots", i, 2);
         peer.create_journal(ids[i], 8192);
     }
     for (unsigned round = 0; round < 3; ++round) {
@@ -304,7 +305,7 @@ void concurrent_producers_reuse_all_descriptor_words() {
 
 void ordered_journal_appends_never_create_holes() {
     Node node({2, 32, 32 * 1024 * 1024}); fha::RpcReplica peer(node.endpoint);
-    peer.create_journal("blocked-ordered", 4096);
+    peer.create_journal(test::part("blocked-ordered", 0, 2), 4096);
     std::array<WriteCall, 16> calls;
     std::array<std::string, 16> data;
     std::string expected;
@@ -312,17 +313,17 @@ void ordered_journal_appends_never_create_holes() {
         data[i] = i ? std::string(4, static_cast<char>('a' + i)) : "FJM1";
         expected += data[i];
     }
-    for (unsigned i = 15; i; --i) calls[i].start(node, "blocked-ordered", i * 4, data[i], 3000, 2000);
+    for (unsigned i = 15; i; --i) calls[i].start(node, test::part("blocked-ordered", 0, 2), i * 4, data[i], 3000, 2000);
     pending(node, 15);
     const auto until = std::chrono::steady_clock::now() + 2s;
     while (node.service.io_stats().ordered_waiting != 15 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
     check(node.service.io_stats().ordered_waiting == 15, "tails did not reach owner gap queue");
-    check(peer.head("blocked-ordered").length == 0, "out-of-order tail created a hole");
+    check(peer.head(test::part("blocked-ordered", 0, 2)).length == 0, "out-of-order tail created a hole");
     for (unsigned i = 1; i < calls.size(); ++i)
         check(calls[i].future.wait_for(0ms) != std::future_status::ready, "tail completed before prefix");
     {
         GateScope sync;
-        calls[0].start(node, "blocked-ordered", 0, data[0], 3000, 2000);
+        calls[0].start(node, test::part("blocked-ordered", 0, 2), 0, data[0], 3000, 2000);
         gate.wait(1);
         for (auto& call : calls) check(call.future.wait_for(0ms) != std::future_status::ready, "group replied before fsync completed");
         check(node.service.io_stats().group_commits == 0, "group published success before durability");
@@ -330,19 +331,19 @@ void ordered_journal_appends_never_create_holes() {
     for (auto& call : calls) call.status(wire::OK);
     check(node.service.io_stats().group_commits == 1 && node.service.io_stats().grouped_requests == 16,
           "queued consecutive appends did not share one durable group");
-    check(peer.read("blocked-ordered").data == expected, "reordering lost or rearranged bytes");
+    check(peer.read(test::part("blocked-ordered", 0, 2)).data == expected, "reordering lost or rearranged bytes");
     WriteCall duplicate, overlap, expired, strict, forbidden;
-    duplicate.start(node, "blocked-ordered", 0, data[0], 3000, 1000); duplicate.status(wire::OK);
-    overlap.start(node, "blocked-ordered", 1, data[0], 3000, 1000); overlap.status(wire::CONFLICT);
-    expired.start(node, "blocked-ordered", 68, "tail", 3000, 30); expired.status(wire::UNAVAILABLE);
-    check(peer.head("blocked-ordered").length == 64, "gap timeout published the missing region");
-    peer.write("blocked-ordered", 64, "head");
-    check(peer.head("blocked-ordered").length == 68, "expired tail resurrected after prefix arrived");
-    strict.start(node, "blocked-ordered", 72, "tail"); strict.status(wire::CONFLICT);
-    peer.create_paxos("paxos-ordering-forbidden", 4096);
-    forbidden.start(node, "paxos-ordering-forbidden", 0, "FHP1", 3000, 1000);
+    duplicate.start(node, test::part("blocked-ordered", 0, 2), 0, data[0], 3000, 1000); duplicate.status(wire::OK);
+    overlap.start(node, test::part("blocked-ordered", 0, 2), 1, data[0], 3000, 1000); overlap.status(wire::CONFLICT);
+    expired.start(node, test::part("blocked-ordered", 0, 2), 68, "tail", 3000, 30); expired.status(wire::UNAVAILABLE);
+    check(peer.head(test::part("blocked-ordered", 0, 2)).length == 64, "gap timeout published the missing region");
+    peer.write(test::part("blocked-ordered", 0, 2), 64, "head");
+    check(peer.head(test::part("blocked-ordered", 0, 2)).length == 68, "expired tail resurrected after prefix arrived");
+    strict.start(node, test::part("blocked-ordered", 0, 2), 72, "tail"); strict.status(wire::CONFLICT);
+    peer.create_paxos(chunkstore::metaspace::root(3), 4096);
+    forbidden.start(node, chunkstore::metaspace::root(3), 0, "FHP1", 3000, 1000);
     forbidden.status(wire::CONFLICT);
-    check(peer.head("paxos-ordering-forbidden").length == 0, "ordered journal path modified Paxos");
+    check(peer.head(chunkstore::metaspace::root(3)).length == 0, "ordered journal path modified Paxos");
     pending(node, 0);
 }
 
@@ -355,17 +356,17 @@ void invalid_executor_configuration() {
 }
 void group_sync_failure_never_acknowledges_a_member() {
     Node node({2, 32, 32 * 1024 * 1024}); fha::RpcReplica peer(node.endpoint);
-    peer.create_journal("failed-group", 4096);
+    peer.create_journal(test::part("failed-group"), 4096);
     std::array<WriteCall, 4> calls;
-    for (unsigned i = 3; i; --i) calls[i].start(node, "failed-group", i * 4, "data", 3000, 2000);
+    for (unsigned i = 3; i; --i) calls[i].start(node, test::part("failed-group"), i * 4, "data", 3000, 2000);
     const auto until = std::chrono::steady_clock::now() + 2s;
     while (node.service.io_stats().ordered_waiting != 3 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
     check(node.service.io_stats().ordered_waiting == 3, "failure fixture did not queue suffix");
     struct Fail { Fail() { fail_group_sync = true; } ~Fail() { fail_group_sync = false; } } fail;
-    calls[0].start(node, "failed-group", 0, "FJM1", 3000, 2000);
+    calls[0].start(node, test::part("failed-group"), 0, "FJM1", 3000, 2000);
     for (auto& call : calls) call.status(wire::UNAVAILABLE);
     check(node.service.io_stats().group_commits == 0, "failed sync counted as a committed group");
-    unit::expect<fha::Unavailable>([&] { peer.head("failed-group"); });
+    unit::expect<fha::Unavailable>([&] { peer.head(test::part("failed-group")); });
     pending(node, 0);
 }
 
@@ -376,19 +377,19 @@ void recovered_voter_cooldown_must_not_hide_a_live_quorum() {
         node = std::make_unique<Node>(fha::MetaIoOptions{1, 16, 32 * 1024 * 1024});
         voters.push_back(std::make_shared<fha::RpcReplica>(node->endpoint, 500));
     }
-    const std::string root = "cooldown-root";
+    const std::string root = chunkstore::metaspace::root(1);
     fha::PaxosRoot initial(voters, root, "original", 8192);
-    initial.bootstrap(); initial.propose(0, "chosen-manifest");
+    initial.bootstrap(); initial.propose(0, test::manifest("chosen-manifest"));
     nodes[0]->server.Stop(0); nodes[0]->server.Join();
     nodes[1]->server.Stop(0); nodes[1]->server.Join();
 
     auto recovering = std::make_shared<fha::RpcReplica>(nodes[2]->endpoint, 50);
     voters[2] = recovering;
-    recovering->create_journal("blocked-recovered-voter", 8192);
+    recovering->create_journal(test::part("blocked-recovered-voter", 0, 2), 8192);
     WriteCall blocked;
     {
         GateScope hold;
-        blocked.start(*nodes[2], "blocked-recovered-voter", 0, "FJM1-durable");
+        blocked.start(*nodes[2], test::part("blocked-recovered-voter", 0, 2), 0, "FJM1-durable");
         gate.wait(1);
         // A real deadline expires behind another fsync on the same fixed
         // owner. No Paxos bytes are modified by this blocked operation.
@@ -400,11 +401,11 @@ void recovered_voter_cooldown_must_not_hide_a_live_quorum() {
     for (unsigned i = 2; i < 5; ++i) lengths[i - 2] = nodes[i]->service.store().head(root).length;
     fha::PaxosRoot reader(voters, root, "successor", 8192);
     const auto chosen = reader.observe();
-    check(chosen && chosen->slot == 0 && chosen->manifest_id == "chosen-manifest",
+    check(chosen && chosen->slot == 0 && chosen->manifest_id == test::manifest("chosen-manifest"),
           "a recovered third voter was excluded by stale transport cooldown");
     for (unsigned i = 2; i < 5; ++i)
         check(nodes[i]->service.store().head(root).length == lengths[i - 2], "fresh quorum observation wrote voting history");
-    check(reader.propose(1, "next-manifest").manifest_id == "next-manifest", "recovered quorum could not elect");
+    check(reader.propose(1, test::manifest("next-manifest")).manifest_id == test::manifest("next-manifest"), "recovered quorum could not elect");
     nodes[2]->server.Stop(0); nodes[2]->server.Join();
     unit::expect<fha::Unavailable>([&] { reader.observe(); }); // Two actual replies still cannot form quorum.
 }
@@ -417,10 +418,10 @@ static int intercepted_sync(int fd, int (*real)(int)) {
         char link[64], path[4096];
         const int size = std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
         const auto count = size > 0 ? ::readlink(link, path, sizeof(path)) : -1;
-        if (count > 0 && fail_group_sync.load() && std::string_view(path, count).find("/failed-group.") != std::string_view::npos) {
+        if (count > 0 && fail_group_sync.load() && std::string_view(path, count).find(test::part("failed-group") + ".") != std::string_view::npos) {
             errno = EIO; return -1;
         }
-        if (count > 0 && std::string_view(path, count).find("/blocked-") != std::string_view::npos && !gate.enter()) {
+        if (count > 0 && std::string_view(path, count).find("/00002") != std::string_view::npos && !gate.enter()) {
             errno = ETIMEDOUT; return -1;
         }
     }

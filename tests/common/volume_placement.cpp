@@ -20,6 +20,7 @@ void heartbeat(master::Store& store, const std::string& server, const std::strin
     capacity->set_total_bytes(1000000); capacity->set_available_bytes(800000);
     for (const auto& disk : config.disks()) {
         auto* item = report.add_disks(); item->set_id(disk.id()); item->set_path(disk.path());
+        *item->mutable_storage_capacity() = *capacity;
         item->set_data_endpoint(disk.data_endpoint()); item->set_volume_ready(disk.id() != failed);
         item->set_healthy(disk.id() != failed); item->set_total_bytes(1000000); item->set_free_bytes(900000); item->set_available_bytes(800000);
     }

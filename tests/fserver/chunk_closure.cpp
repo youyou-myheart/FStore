@@ -15,7 +15,7 @@ struct Directory {
     Directory() { char name[] = "/tmp/fstore-closure-XXXXXX"; if (!::mkdtemp(name)) throw std::runtime_error("mkdtemp"); path = name; }
     ~Directory() { fs::remove_all(path); }
 };
-std::string id(unsigned sequence) { return ChunkId{sequence, 1, unhash_chunk_index(37)}.str(); }
+std::string id(unsigned sequence) { return ChunkId{sequence, 1, unhash_index56(37)}.str(); }
 State state(ChunkStore& store, const std::string& key, std::uint64_t epoch = 0) {
     return store.read_chunk(key, 0, std::span<char>{}, epoch);
 }
@@ -70,18 +70,20 @@ void repair_replaces_reason_atomically() {
     ChunkStore restarted(root.path);
     check(state(restarted, id(1)) == State::Sealed && restarted.read_chunk(id(1), 0, 3) == "new", "installed reason not durable");
 }
-void legacy_and_pre_rename_metadata() {
+void missing_and_pre_rename_metadata() {
     Directory root;
     {
         ChunkStore store(root.path); store.create_chunk(id(1), 100); store.freeze_chunk(id(1)); store.create_chunk(id(2), 100);
     }
     const auto closed = root.path / id(1).substr(0, 2) / (id(1) + ".frozen");
     const auto open = root.path / id(2).substr(0, 2) / (id(2) + ".open");
-    check(::removexattr(closed.c_str(), close_reason_attribute) == 0, "remove legacy reason");
+    check(::removexattr(closed.c_str(), close_reason_attribute) == 0, "remove reason");
+    unit::expect<std::system_error>([&] { ChunkStore store(root.path); });
+    check(::setxattr(closed.c_str(), close_reason_attribute, "USER_FREEZE", 11, 0) == 0, "restore reason");
     check(::setxattr(open.c_str(), close_reason_attribute, "PG_REPAIR", 9, 0) == 0, "stage pre-rename reason");
     {
         ChunkStore store(root.path);
-        check(state(store, id(1)) == State::Frozen && state(store, id(2)) == State::Open, "legacy or pre-rename state incorrect");
+        check(state(store, id(1)) == State::Frozen && state(store, id(2)) == State::Open, "restored or pre-rename state incorrect");
         store.freeze_chunk(id(2));
         check(state(store, id(2)) == State::Frozen, "stale pre-rename reason reused");
     }
@@ -106,7 +108,7 @@ void concurrent_first_close() {
 }
 void user_api_rejects_system_space() {
     Directory root; ChunkStore store(root.path);
-    const auto system = ChunkId{1, 255, unhash_chunk_index(9999800)}.str();
+    const auto system = ChunkId{1, 255, unhash_index56(9999800)}.str();
     unit::expect<std::invalid_argument>([&] { store.create_chunk(system, 4096); });
     unit::expect<std::invalid_argument>([&] { store.append(system, "user payload"); });
     unit::expect<std::invalid_argument>([&] { store.read_chunk(system, 0, 1); });
@@ -116,4 +118,4 @@ void user_api_rejects_system_space() {
 }
 int main() { return unit::run({{"user API rejects metaspace", user_api_rejects_system_space}, {"close causes survive restart and restore", close_causes_and_restart},
     {"repair replaces data and cause together", repair_replaces_reason_atomically},
-    {"legacy and pre-rename attributes", legacy_and_pre_rename_metadata}, {"concurrent first close wins", concurrent_first_close}}); }
+    {"missing and pre-rename attributes", missing_and_pre_rename_metadata}, {"concurrent first close wins", concurrent_first_close}}); }

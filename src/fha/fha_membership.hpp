@@ -10,6 +10,7 @@ namespace chunkstore::fha {
 // Immutable, externally allocated destination. Positions refer to the OLD
 // root's replica ordering. Removed/lost voters still receive every write, but
 // their acknowledgements cannot complete the transfer.
+void validate_members(const std::array<std::string, 5>& members);
 struct MembershipChange {
     std::string change_id;
     std::uint64_t epoch = 0;

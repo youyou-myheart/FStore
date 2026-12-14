@@ -28,7 +28,7 @@ def verify(root):
             f'node_id: "master-{i}"', "bucket_count: 16", "capacity: 16384",
             "heartbeat_interval_ms: 100", "election_timeout_ms: 1000", "automatic_election: true", "kv_fsm: false",
             *(f"meta_endpoints: {json.dumps(value)}" for value in addresses[:5]),
-            'shards { id: 1 root_chunk_id: "lease-root" buckets { begin: 0 end: 16 } }',
+            'shards { id: 1 root_chunk_id: "0000100000000000ff00000000000001" buckets { begin: 0 end: 16 } }',
         ]))
         masters.append(Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={data}", f"--listen={addresses[5+i]}",
                                 f"--fha-config={config}"], addresses[5+i], root / f"master-{i}.log"))
@@ -81,7 +81,7 @@ def verify(root):
         manifest = states[leader]["manifest_id"]
         observed = eventually(lambda: state_when(follower, lambda s: s["has_observed_progress"] and int(s["observed_log_length"])))
         initial_position = position(observed)
-        root_sizes = [next((root / f"disk-{i}" / ".meta_space").glob("pg-*/lease-root.meta")).stat().st_size for i in range(5)]
+        root_sizes = [next((root / f"disk-{i}" / ".meta_space").glob("pg-*/0000100000000000ff00000000000001.meta")).stat().st_size for i in range(5)]
         # Idle heartbeats keep followers from starting an election. No business
         # writes or mutating root reads are needed to renew this local timer.
         until = time.monotonic() + 2.2
@@ -92,7 +92,7 @@ def verify(root):
             time.sleep(.08)
         observed = status(follower)
         assert position(observed) > initial_position and int(status(leader)["last_lsn"]) == 0
-        assert [next((root / f"disk-{i}" / ".meta_space").glob("pg-*/lease-root.meta")).stat().st_size for i in range(5)] == root_sizes
+        assert [next((root / f"disk-{i}" / ".meta_space").glob("pg-*/0000100000000000ff00000000000001.meta")).stat().st_size for i in range(5)] == root_sizes
 
         for lsn in range(1, 9):
             data = f"operation-{lsn}-" + "x" * 2200

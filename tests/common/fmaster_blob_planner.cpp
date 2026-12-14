@@ -59,6 +59,7 @@ void heartbeat(master::Store& store, const std::string& id) {
         auto* observed = report.add_disks(); observed->set_id(disk.id()); observed->set_path(disk.path()); observed->set_healthy(true);
         observed->set_total_bytes(1000000); observed->set_free_bytes(900000); observed->set_available_bytes(800000);
     }
+    fmaster_test::admit_writes(report);
     store.record_heartbeat(report);
 }
 
@@ -82,8 +83,8 @@ void plans_zero_and_many_chunks_without_reserving_sequences() {
               route.pg().replicas_size() == 3 && ids.insert(route.chunk_id()).second, "invalid or duplicated planned route");
     }
     check(plan(store, 987654, 1024).SerializeAsString() == many.SerializeAsString(), "same read-only plan is not deterministic");
-    check(chunkstore::ChunkId::parse(plan(store, chunkstore::ChunkId::max_sequence).chunks(0).chunk_id()).seq_id ==
-          chunkstore::ChunkId::max_sequence, "48-bit maximum sequence was rejected or truncated");
+    check(chunkstore::ChunkId::parse(plan(store, chunkstore::ChunkId::max_local_sequence).chunks(0).chunk_id()).seq_id ==
+          chunkstore::ChunkId::max_local_sequence, "44-bit maximum sequence was rejected or truncated");
     check(store.legacy_blob_sequence_high_water() == 0 && bytes(root.path / "spaces.pb") == catalog &&
           bytes(root.path / "topology.pb") == topology, "planning persisted or reserved local metadata");
     check(blob(store, "logs") == 1, "planning consumed the legacy sequence cursor");
@@ -112,7 +113,7 @@ void invalid_plans_leave_response_and_catalog_unchanged() {
     Directory root; master::Store store(root.path); const auto space = configure(store);
     const auto catalog = bytes(root.path / "spaces.pb");
     wire::CreateBlobResponse result; result.mutable_blob()->set_seq_id(123); result.add_chunks()->set_chunk_id("sentinel");
-    for (const auto sequence : {std::uint64_t{0}, chunkstore::ChunkId::max_sequence + 1}) {
+    for (const auto sequence : {std::uint64_t{0}, chunkstore::ChunkId::max_local_sequence + 1}) {
         rejected(result, wire::INVALID_ARGUMENT, [&] { store.plan_blob("logs", sequence, 1, result); });
     }
     rejected(result, wire::INVALID_ARGUMENT, [&] { store.plan_blob("logs", 1, 1025, result); });
@@ -128,7 +129,7 @@ void invalid_plans_leave_response_and_catalog_unchanged() {
     rejected(chunks, wire::INVALID_ARGUMENT, [&] { store.plan_blob_chunks(request, space.id(), chunks); });
     request.set_count(1); request.set_seq_id(0);
     rejected(chunks, wire::INVALID_ARGUMENT, [&] { store.plan_blob_chunks(request, space.id(), chunks); });
-    request.set_seq_id(chunkstore::ChunkId::max_sequence + 1);
+    request.set_seq_id(chunkstore::ChunkId::max_local_sequence + 1);
     rejected(chunks, wire::INVALID_ARGUMENT, [&] { store.plan_blob_chunks(request, space.id(), chunks); });
     check(bytes(root.path / "spaces.pb") == catalog && store.legacy_blob_sequence_high_water() == 0,
           "rejected planning changed local durable sequence state");
@@ -195,11 +196,11 @@ void location_validates_space_pg_and_chunk_format() {
     rejected(response, wire::CONFLICT, [&] { store.locate_allocated_chunk(valid, space.id() + 1, response); });
     rejected(response, wire::INVALID_ARGUMENT, [&] { store.locate_allocated_chunk(valid, 256, response); });
     rejected(response, wire::INVALID_ARGUMENT, [&] { store.locate_allocated_chunk(location("invalid"), space.id(), response); });
-    const auto zero = chunkstore::ChunkId{0, static_cast<std::uint8_t>(space.id()), 0}.str();
+    const auto zero = chunkstore::ChunkId(0, static_cast<std::uint8_t>(space.id()), 0).str();
     rejected(response, wire::INVALID_ARGUMENT, [&] { store.locate_allocated_chunk(location(zero), space.id(), response); });
-    const auto other_space = chunkstore::ChunkId{123456, static_cast<std::uint8_t>(space.id() + 1), 0}.str();
+    const auto other_space = chunkstore::ChunkId(123456, static_cast<std::uint8_t>(space.id() + 1), 0).str();
     rejected(response, wire::NOT_FOUND, [&] { store.locate_allocated_chunk(location(other_space), space.id(), response); });
-    const auto unbound = chunkstore::ChunkId{123456, static_cast<std::uint8_t>(space.id()), chunkstore::unhash_chunk_index(9000000)}.str();
+    const auto unbound = chunkstore::ChunkId(123456, static_cast<std::uint8_t>(space.id()), chunkstore::unhash_index56(9000000)).str();
     rejected(response, wire::NOT_FOUND, [&] { store.locate_allocated_chunk(location(unbound), space.id(), response); });
     check(store.legacy_blob_sequence_high_water() == 0, "location reserved a legacy namespace");
 }
@@ -209,7 +210,7 @@ void fha_mode_blocks_legacy_allocators_and_unbinding_only() {
     const auto before_enable = bytes(root.path / "spaces.pb");
     store.enable_fha_blob_catalog();
     const auto catalog = bytes(root.path / "spaces.pb");
-    check(catalog != before_enable && catalog.substr(0, 8) == "FSPACE05", "FHA ownership lacks a durable downgrade guard");
+    check(catalog != before_enable && catalog.substr(0, 8) == "FSPACE07", "FHA ownership lacks a durable downgrade guard");
     wire::SpaceCatalog persisted;
     check(persisted.ParseFromString(catalog.substr(16)) && persisted.fha_blob_catalog(), "FHA mode flag was not persisted");
     store.enable_fha_blob_catalog();
@@ -283,7 +284,7 @@ void failed_mode_persistence_fails_closed_until_restart() {
               "persistence failure was retried without restart");
     }
     master::Store restarted(root.path); restarted.enable_fha_blob_catalog();
-    check(bytes(root.path / "spaces.pb").substr(0, 8) == "FSPACE05", "clean restart could not persist FHA ownership");
+    check(bytes(root.path / "spaces.pb").substr(0, 8) == "FSPACE07", "clean restart could not persist FHA ownership");
     wire::AllocateBlobsRequest blobs; blobs.set_name("logs"); wire::AllocateBlobsResponse allocated;
     rejected(allocated, wire::CONFLICT, [&] { restarted.allocate_blobs(blobs, allocated); });
 }

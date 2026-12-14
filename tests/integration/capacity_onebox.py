@@ -48,7 +48,7 @@ def verify(root):
                 "replicate_configuration: false", f"fsm_byte_limit: {budget}",
                 "proposal_byte_limit: 65536", "checkpoint_interval_ms: 0",
                 *(f'meta_endpoints: "{a}"' for a in addresses[:5]),
-                'shards { id: 1 root_chunk_id: "capacity-root" buckets { begin: 0 end: 16 } }',
+                'shards { id: 1 root_chunk_id: "0000100000000000ff00000000000001" buckets { begin: 0 end: 16 } }',
             ]))
             process = Process([BUILD / "fmaster", "--role=legacy", f"--data-dir={data}",
                                f"--listen={addresses[5+i]}", f"--fha-config={config}",
@@ -83,7 +83,7 @@ def verify(root):
         fha(1, "set", 1, "new", "value", error=b"RESOURCE_EXHAUSTED")
         # Restore a normal peer and fill its admission budget via configuration,
         # not by actually exhausting the host filesystem.
-        key = "a" * 30
+        key = "a" * 32
         call("chunk_cli", addresses[0], "create", key, 4096)
         call("chunk_cli", addresses[0], "append", key, 0, 0, "-", data=b"preserved")
         processes[0].stop()
@@ -110,7 +110,7 @@ def verify(root):
         # Removing the startup guard restores write admission without changing
         # chunk data or accelerating the 24-hour trash policy.
         processes[0].stop(); processes[0].command.pop(); processes[0].start()
-        call("chunk_cli", addresses[0], "create", "b" * 30, 4096)
+        call("chunk_cli", addresses[0], "create", "b" * 32, 4096)
         assert trash.exists()
         print("PASS capacity onebox: typed rejection, durable recovery above limit, disk gate, heartbeat, reads and trash")
     finally:

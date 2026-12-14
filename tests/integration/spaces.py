@@ -11,7 +11,7 @@ from fmaster import BUILD, Process, endpoint
 
 
 def index_hash(index):
-    mask = (1 << 64) - 1
+    mask = (1 << 56) - 1
     index = ((index ^ (index >> 30)) * 0xbf58476d1ce4e5b9) & mask
     index = ((index ^ (index >> 27)) * 0x94d049bb133111eb) & mask
     return index ^ (index >> 31)
@@ -43,7 +43,7 @@ def verify(root):
     def new_chunks(name, count):
         result = cli("blob-create", name, count)
         assert len(result["chunks"]) == count
-        assert all(int(c["chunk_id"][:12], 16) == int(result["blob"]["seq_id"]) for c in result["chunks"])
+        assert all(int(c["chunk_id"][:16], 16) == int(result["blob"]["seq_id"]) for c in result["chunks"])
         assert all(c["space"]["name"] == name and c["space"]["id"] == result["blob"]["space_id"] for c in result["chunks"])
         return result
 
@@ -117,13 +117,13 @@ def verify(root):
         assert len(ids) == 2406
         for chunk in chunks:
             key = chunk["chunk_id"]
-            assert len(key) == 30 and int(key[12:14], 16) == created["space"]["id"]
-            pg = index_hash(int(key[14:], 16)) % 10000000
+            assert len(key) == 32 and int(key[16:18], 16) == created["space"]["id"]
+            pg = index_hash(int(key[18:], 16)) % 10000000
             assert pg == chunk["pg"]["id"] and (pg < 200 or 7000000 <= pg < 7000200)
         assert any(c["pg"]["id"] >= 7000000 for c in chunks)
-        assert len({int(batch["chunks"][0]["chunk_id"][:12], 16) for batch in batches}) == 6
+        assert len({int(batch["chunks"][0]["chunk_id"][:16], 16) for batch in batches}) == 6
         sample = chunks[0]
-        sample_seq = int(sample["chunk_id"][:12], 16)
+        sample_seq = int(sample["chunk_id"][:16], 16)
         continuation = cli("allocate", "logs", sample_seq, batches[0]["next_cursor"], 401)
         assert not ids.intersection(c["chunk_id"] for c in continuation["chunks"])
         ids.update(c["chunk_id"] for c in continuation["chunks"])
@@ -145,10 +145,10 @@ def verify(root):
         sdk = subprocess.run([BUILD / "space_client_test", addresses[0], "logs"], capture_output=True, timeout=15)
         assert sdk.returncode == 0, (sdk.stdout, sdk.stderr)
         physical_id = sdk.stdout.decode().strip()
-        assert len(physical_id) == 30
+        assert len(physical_id) == 32
         for disk in disks:
             assert list(disk.rglob(physical_id[2:] + ".frozen")) or list(disk.rglob(physical_id + ".frozen")), list(disk.rglob("*.frozen"))
-        # The same 120-bit identifier works through restore and frozen repair.
+        # The same 128-bit identifier works through restore and frozen repair.
         token = int(data_cli(addresses[3], "delete", physical_id))
         assert data_cli(addresses[3], "restore", physical_id, token) == b"frozen\n"
         data_cli(addresses[3], "delete", physical_id)
@@ -167,7 +167,7 @@ def verify(root):
         assert cli("pgs", "logs", 0, 200)["pgs"] == before
         after = new_chunks("logs", 100)["chunks"]
         assert not ids.intersection(c["chunk_id"] for c in after)
-        assert int(after[0]["chunk_id"][:12], 16) > max(int(key[:12], 16) for key in ids | {physical_id})
+        assert int(after[0]["chunk_id"][:16], 16) > max(int(key[:16], 16) for key in ids | {physical_id})
         assert cli("locate", "logs", physical_id)["chunk"]["pg"]["active"]
         cli("pg-bind", "logs", 9999900, 100)
         assert cli("pg", "logs", 9999999)["pgs"][0]["active"]

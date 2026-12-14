@@ -22,6 +22,8 @@ int fstore_fha_image_append(fstore_fha_image*, fstore_bytes);
 typedef struct {
     uint32_t version, size;
     const char *group, *node_id;
+    const char *master; /* Resolve with FMaster, or NULL for standalone. */
+    uint32_t shard_id, provision; /* Standalone: 1..1048575. Managed: 0, provision only on first registration. */
     const char *voters[5]; /* ordered, fixed FServer IPv4:port endpoints */
     uint32_t timeout_ms, auto_elect;
     uintptr_t user;
@@ -45,6 +47,15 @@ int fstore_fha_control(fstore_fha*, uint32_t op, fstore_error*);
 int fstore_fha_inspect(fstore_fha*, fstore_fha_status*, fstore_error*);
 /* bracket local reads with begin/end, discard data on either error */
 typedef struct { uint64_t config_epoch, slot; } fstore_fha_term;
+/* Optional owner-only snapshot for external, independently synchronized data.
+ * Returns 1 only for a caught-up leader. Invalidate BEFORE submit/poll/control,
+ * and close. Check CLOCK_BOOTTIME in [sent_ns, deadline_ns) on every use.
+ * This never permits access to the owner-thread FSM from another thread. */
+typedef struct {
+    fstore_fha_term term;
+    int64_t sent_ns, deadline_ns;
+} fstore_fha_window;
+int fstore_fha_read_window(fstore_fha*, fstore_fha_window*);
 int fstore_fha_read_begin(fstore_fha*, fstore_fha_term*, fstore_error*);
 int fstore_fha_read_end(fstore_fha*, fstore_fha_term, fstore_error*);
 /* submit copies the command, id is a local completion token, not a durable

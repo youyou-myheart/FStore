@@ -95,6 +95,8 @@ public:
     // Local-only checks: Blob reads use check_read_lease once; KV checks the
     // returned term again after reading. Neither method performs storage IO.
     ReadTerm check_read_lease() const;
+    // Owner only. Invalidate any exported window before the next mutation.
+    ReadLeaseWindow read_lease_window() const;
     void validate_read_lease(ReadTerm term) const;
     // Stop serving writes, then persist a terminal FHA control record. Even
     // failure leaves this instance a follower. A new election is required to
@@ -104,7 +106,7 @@ public:
     void configure_local_checkpoints(std::filesystem::path directory);
     // Non-mutating quorum observation for failure detection, not a read lease.
     std::optional<Progress> observe();
-    // Normal V5/V6 Log tail reads one replica; discovery/recovery retains quorum.
+    // Normal Log tail reads one replica; discovery/recovery retains quorum.
     // A durable membership intent/redirect
     // triggers helper completion; a targeted transfer intent triggers campaign.
     // Checkpoint controls generate local artifacts at the exact apply boundary.
