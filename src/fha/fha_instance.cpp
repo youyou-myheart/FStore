@@ -1,6 +1,8 @@
 #include "fha/fha_instance.hpp"
 #include <cstdio>
 #include "fha/fha_local_checkpoint.hpp"
+#include "fha/fha_checkpoint_worker.hpp"
+#include "common/async_mutex.hpp"
 #include <map>
 #include <deque>
 #include <set>
@@ -74,9 +76,13 @@ struct Instance::Impl {
     void kick() {
         if (!pump_posted) { pump_posted = true; async::Loop::current().post(pump_node); }
     }
+    async::Event proposals_drained;
+    async::Mutex control_admission;
+    async::Task<async::Mutex::Guard> enter_control() { co_return co_await control_admission.lock(); }
     void complete(Proposal& request, std::exception_ptr error = {}) {
         reserved_fsm_bytes -= request.reservation;
         request.error = error; --proposal_count; proposal_bytes -= request.command.size(); request.done.notify();
+        if (!proposal_count) proposals_drained.notify();
     }
     async::Task<void> run_batch(std::vector<Proposal*> requests) {
         std::exception_ptr error;
@@ -146,9 +152,64 @@ struct Instance::Impl {
     std::optional<ControlCommand> latest_checkpoint;
     SnapshotDigest latest_digest;
 
-    SnapshotDigest capture(const ControlCommand& command, const ShardJournal::SnapshotSink& sink = {}) {
+    std::unique_ptr<CheckpointWorker> checkpoint_worker;
+    std::optional<async::Task<void>> follower_checkpoint;
+    bool snapshot_running = false;
+    std::atomic<bool> checkpoint_cancelled{false};
+    bool background_supported() const {
+        return dynamic_cast<KvFsm*>(fsm.get()) && std::all_of(replicas.begin(), replicas.end(),
+            [](const auto& peer) { return bool(peer->background_factory()); });
+    }
+    void save_checkpoint(const ControlCommand& command, SnapshotDigest digest) {
+        if (const auto known = known_controls.find(command.id); known != known_controls.end() &&
+            known->second.digest && *known->second.digest != digest) throw Corrupt("follower checkpoint differs from published leader digest");
+        completed_checkpoints[command.id] = digest; latest_checkpoint = command; latest_digest = digest;
+    }
+    async::Task<void> capture_background(ControlCommand command, const ShardJournal::CheckpointPlan* plan = nullptr) {
+        auto* kv = dynamic_cast<KvFsm*>(fsm.get());
+        if (!kv || snapshot_running || kv->snapshot_pending()) throw Conflict("checkpoint generation still retained");
+        if (!command.at_lsn || kv->last_applied() != *command.at_lsn) throw Corrupt("checkpoint missed exact LSN");
+        if (!checkpoint_worker) checkpoint_worker = std::make_unique<CheckpointWorker>();
+        auto source = kv->freeze_snapshot();
+        snapshot_running = true; checkpoint_cancelled.store(false, std::memory_order_relaxed);
+        struct Release {
+            Impl& state; KvFsm& kv;
+            ~Release() { kv.finish_snapshot(); state.snapshot_running = false; }
+        } release{*this, *kv};
+        SnapshotDigest digest;
+        co_await checkpoint_worker->run([&, path = local_checkpoint.directory()] {
+            LocalCheckpoint local; local.directory(path);
+            const auto cancelled = [&] { if (checkpoint_cancelled.load(std::memory_order_relaxed)) throw Unavailable("checkpoint cancelled by generation change"); };
+            const SnapshotSource capture = [&](const SnapshotSink& sink) {
+                digest = local.capture(command, source, sink, cancelled);
+            };
+            if (plan) ShardJournal::write_checkpoint(*plan, capture, cancelled);
+            else capture({});
+        });
+        if (plan) {
+            // Stop new admissions only for the short Manifest publication. Queue
+            // callers asynchronously so a saturated pipeline cannot starve GC.
+            auto admission = co_await control_admission.lock();
+            while (proposal_count) co_await proposals_drained;
+            // Never publish into another generation or on an expired leader.
+            require_primary(); lease.check(clock.now());
+            if (journal->manifest_id() != command.manifest) throw Conflict("checkpoint leader generation changed");
+            try { journal->publish_checkpoint(*plan, digest); } catch (...) { demote(); throw; }
+        }
+        save_checkpoint(command, digest);
+    }
+    void drain_checkpoint() {
+        checkpoint_cancelled.store(true, std::memory_order_relaxed);
+        if (follower_checkpoint) { try { follower_checkpoint->get(); } catch (...) {} follower_checkpoint.reset(); }
+        // Leader tasks are owned by their caller. Pump until it has released the view.
+        while (snapshot_running) async::Loop::current().run_one(true);
+        if (auto* kv = dynamic_cast<KvFsm*>(fsm.get())) while (!kv->merge_snapshot(128)) async::poll(16);
+    }
+
+    SnapshotDigest capture(const ControlCommand& command, const ShardJournal::SnapshotSink& sink = {},
+                           const std::function<void()>& maintenance = {}) {
         if (!command.at_lsn || fsm->last_applied() != *command.at_lsn) throw Corrupt("checkpoint did not execute at its exact apply LSN");
-        const auto digest = local_checkpoint.capture(command, [&](const auto& output) { fsm->snapshot_to(output); }, sink);
+        const auto digest = local_checkpoint.capture(command, [&](const auto& output) { fsm->snapshot_to(output); }, sink, maintenance);
         latest_checkpoint = command; latest_digest = digest;
         return digest;
     }
@@ -190,7 +251,14 @@ struct Instance::Impl {
             if (command.at_lsn && *command.at_lsn > fsm->last_applied()) { ++it; continue; }
             if (!executed_controls.contains(command.id)) {
                 if (command.type == ControlType::Checkpoint) {
-                    if (*command.at_lsn == fsm->last_applied()) completed_checkpoints[command.id] = capture(command);
+                    if (*command.at_lsn == fsm->last_applied()) {
+                        if (background_supported()) {
+                            if (follower_checkpoint) { follower_checkpoint->get(); follower_checkpoint.reset(); }
+                            auto* kv = static_cast<KvFsm*>(fsm.get());
+                            while (!kv->merge_snapshot(128)) async::poll(16);
+                            follower_checkpoint.emplace(capture_background(command));
+                        } else completed_checkpoints[command.id] = capture(command);
+                    }
                     else if (*command.at_lsn > checkpoint_coverage) throw Corrupt("apply crossed an undiscovered control barrier");
                     // A newer published checkpoint covers an older request; do
                     // not label newer state with the old request's LSN.
@@ -259,6 +327,7 @@ struct Instance::Impl {
             recovery_progress.target_lsn = recovery.last_lsn; recovery_progress.applied_lsn = applied;
         }
         const auto restore = [&] {
+            drain_checkpoint();
             if (reporting) report(RecoveryPhase::RestoringCheckpoint);
             fsm->restore_from(recovery.checkpoint_lsn, recovery.checkpoint_bytes(), [&](const SnapshotSink& sink) {
                 recovery.stream_checkpoint([&](std::string_view part) {
@@ -272,6 +341,7 @@ struct Instance::Impl {
         try {
             stage_controls(recovery);
             if (rebuild || fsm_failed) {
+                drain_checkpoint();
                 fsm->restore(0, {});
                 if (recovery.has_checkpoint) restore();
             } else if (recovery.has_checkpoint && recovery.checkpoint_lsn > applied) {
@@ -299,6 +369,7 @@ Instance::Instance(std::vector<std::shared_ptr<Replica>> replicas, std::string r
              std::uint64_t capacity, std::unique_ptr<Fsm> fsm, LeaseClock* clock)
     : impl_(std::make_unique<Impl>(std::move(replicas), std::move(root_id), std::move(node_id), capacity, std::move(fsm), clock)) {}
 Instance::~Instance() {
+    impl_->drain_checkpoint();
     while (impl_->proposal_count || impl_->pump_posted) async::Loop::current().run_one(true);
 }
 
@@ -340,6 +411,7 @@ std::unique_ptr<PaxosRoot> Instance::prepare_destination(const MembershipChange&
 }
 
 void Instance::finish_change(const MembershipChange& change, std::unique_ptr<PaxosRoot> next) {
+    impl_->drain_checkpoint();
     auto& state = *impl_;
     state.demote();
     if (!state.factory || change.old_root != state.root_id ||
@@ -432,6 +504,7 @@ void Instance::bootstrap() {
 }
 
 CampaignResult Instance::campaign() {
+    impl_->drain_checkpoint();
     auto& state = *impl_;
     state.check_idle();
     state.demote(); state.begin_recovery(RecoveryPhase::Electing);
@@ -506,6 +579,10 @@ Progress Instance::heartbeat() {
     state.check_idle();
     if (!state.leader || !state.journal) throw Conflict("FHA instance has no active primary");
     rotate_if_needed();
+    // A heartbeat waits on RPCs and pumps the owner loop. Hold the same
+    // admission as checkpoint publication so its completion cannot reenter
+    // the journal while append_control temporarily marks it unavailable.
+    auto control = state.enter_control().get();
     const auto sent = state.clock.now();
     try { state.journal->heartbeat(); state.renew(sent); }
     catch (...) { state.demote(); throw; }
@@ -576,6 +653,7 @@ std::optional<Progress> Instance::observe() {
 }
 
 std::optional<Progress> Instance::catch_up() {
+    maintain_checkpoint();
     auto& state = *impl_;
     state.check_idle(); state.require_fsm();
     if (state.leader) return observe();
@@ -627,7 +705,9 @@ async::Task<std::uint64_t> Instance::propose_async(std::string command) {
 }
 async::Task<std::uint64_t> Instance::propose_stamped_async(std::function<std::string(std::uint64_t)> encode) {
     auto& state = *impl_;
-    state.check_owner(); state.require_fsm(); state.require_primary();
+    state.check_owner();
+    if (state.control_admission.locked()) { auto admission = co_await state.control_admission.lock(); }
+    state.require_fsm(); state.require_primary();
     if (state.mutation_in_flight) throw Conflict("FHA control mutation is in progress");
     if (!state.proposal_count) {
         rotate_if_needed(); state.assigned_lsn = state.journal->last_lsn();
@@ -700,6 +780,7 @@ bool Instance::checkpoint_due() const {
 }
 unsigned Instance::collect_garbage(unsigned budget) {
     auto& state = *impl_; state.check_idle(); state.require_primary();
+    auto control = state.enter_control().get();
     return state.journal->collect_garbage(budget, [&] {
         if (state.lease.recently_renewed(state.clock.now(), std::chrono::milliseconds(100))) return;
         const auto sent = state.clock.now();
@@ -708,7 +789,52 @@ unsigned Instance::collect_garbage(unsigned budget) {
     });
 }
 
+bool Instance::checkpoint_pending() const {
+    impl_->check_owner();
+    const auto* kv = dynamic_cast<const KvFsm*>(impl_->fsm.get());
+    return impl_->snapshot_running || (kv && kv->snapshot_pending());
+}
+bool Instance::maintain_checkpoint() {
+    auto& state = *impl_; state.check_owner();
+    if (state.follower_checkpoint && state.follower_checkpoint->ready()) {
+        auto done = std::move(*state.follower_checkpoint); state.follower_checkpoint.reset();
+        try { done.get(); } catch (const Corrupt&) { state.fsm_failed = true; state.demote(); throw; }
+    }
+    if (auto* kv = dynamic_cast<KvFsm*>(state.fsm.get())) return !kv->merge_snapshot(128) && !state.snapshot_running;
+    return false;
+}
 void Instance::snapshot() {
+    auto task = snapshot_async();
+    while (!task.ready()) {
+        async::Loop::current().run_one_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(10));
+        if (impl_->leader && !impl_->proposal_count) renew_lease_if_due(std::chrono::milliseconds(100));
+    }
+    task.get();
+    if (auto* kv = dynamic_cast<KvFsm*>(impl_->fsm.get())) while (!kv->merge_snapshot(128)) async::poll(16);
+}
+async::Task<void> Instance::snapshot_async() {
+    auto& state = *impl_; state.check_idle(); state.require_fsm(); state.require_primary();
+    if (!state.background_supported()) { snapshot_legacy(); co_return; }
+    if (checkpoint_pending()) throw Conflict("checkpoint already running or merging");
+    rotate_if_needed();
+    if (!state.fsm_ready || state.fsm_failed || state.fsm->last_applied() != state.journal->last_lsn())
+        throw Conflict("FHA state machine is not caught up for checkpoint");
+    ShardJournal::CheckpointPlan plan;
+    std::optional<async::Task<void>> capture;
+    {
+        Impl::Mutation switching(state);
+        try {
+            plan = state.journal->prepare_checkpoint(state.fsm->last_applied(), static_cast<KvFsm*>(state.fsm.get())->snapshot_bytes());
+        } catch (...) { state.demote(); throw; }
+        Recovery control; control.controls.push_back(plan.command); state.stage_controls(control);
+        capture.emplace(state.capture_background(plan.command, &plan));
+    }
+    try { co_await *capture; } catch (const Corrupt&) { state.fsm_failed = true; state.demote(); throw; }
+    if (state.executed_controls.insert(plan.command.id).second) ++state.control_count;
+    std::erase_if(state.pending_controls, [&](const auto& pending) { return pending.id == plan.command.id; });
+}
+
+void Instance::snapshot_legacy() {
     auto& state = *impl_;
     state.check_idle(); state.require_fsm(); state.require_primary();
     rotate_if_needed();
@@ -723,7 +849,7 @@ void Instance::snapshot() {
         ControlCommand command;
         state.journal->checkpoint_stream(state.fsm->last_applied(),
             [&](const ShardJournal::SnapshotSink& sink) {
-                const auto digest = state.capture(command, sink);
+                const auto digest = state.capture(command, sink, maintenance);
                 state.completed_checkpoints[command.id] = digest;
                 if (state.executed_controls.insert(command.id).second) ++state.control_count;
                 std::erase_if(state.pending_controls, [&](const auto& pending) { return pending.id == command.id; });

@@ -7,6 +7,7 @@
 #include <brpc/channel.h>
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
+#include <brpc/details/controller_private_accessor.h>
 #include <brpc/server.h>
 #include <butil/endpoint.h>
 #include <google/protobuf/text_format.h>
@@ -47,11 +48,11 @@ class WriteGate final : public wire::MetaChunkService {
                   wire::WriteResponse* response; google::protobuf::Closure* done; };
     std::mutex mutex_;
     std::condition_variable changed_;
-    bool held_ = false;
+    bool held_ = false, checkpoint_only_ = false;
     std::vector<Call> waiting_;
 public:
     explicit WriteGate(fha::MetaService& service) : service_(service) {}
-    void hold() { std::lock_guard lock(mutex_); held_ = true; }
+    void hold(bool checkpoint_only = false) { std::lock_guard lock(mutex_); held_ = true; checkpoint_only_ = checkpoint_only; }
     bool wait() {
         std::unique_lock lock(mutex_);
         return changed_.wait_for(lock, std::chrono::seconds(2), [&] { return !waiting_.empty(); });
@@ -63,7 +64,7 @@ public:
     }
     void Write(google::protobuf::RpcController* c, const wire::WriteRequest* q,
                wire::WriteResponse* r, google::protobuf::Closure* d) override {
-        { std::lock_guard lock(mutex_); if (held_) { waiting_.push_back({c,q,r,d}); changed_.notify_all(); return; } }
+        { std::lock_guard lock(mutex_); if (held_ && (!checkpoint_only_ || q->chunk_id().find("-s") != std::string::npos)) { waiting_.push_back({c,q,r,d}); changed_.notify_all(); return; } }
         service_.Write(c,q,r,d);
     }
 #define FORWARD(name, request, response) \
@@ -210,6 +211,76 @@ struct Cluster {
         return std::make_unique<Master>(directory.path / (node + ".pbtxt"), config, store);
     }
 };
+
+void checkpoint_rpc_keeps_shard_business_running() {
+    Cluster cluster;
+    auto node = cluster.master("checkpoint-online", true, nullptr, 32768);
+    node->bootstrap(); node->campaign(); node->set("old", std::string(12000, 'a'));
+    for (auto& peer : cluster.nodes) peer->gate.hold(true);
+    auto snapshot = std::async(std::launch::async, [&] { return node->snapshot(); });
+    const bool arrived = cluster.nodes.front()->gate.wait();
+    // FMaster's periodic Status used to act as a FIFO barrier behind Snapshot.
+    // Exercise both the real RPC and the explicit synchronous wrapper before
+    // enqueuing business work; neither may wait for the checkpoint gate.
+    auto probe = std::async(std::launch::async, [&] {
+        const auto remote = node->status();
+        control::ShardRequest request; request.set_shard_id(1);
+        control::StatusResponse local;
+        brpc::Controller controller;
+        brpc::ControllerPrivateAccessor(&controller).set_request_protocol(brpc::PROTOCOL_BAIDU_STD);
+        node->service->Status(&controller, &request, &local, nullptr);
+        return remote.shard().leader() && local.status().code() == wire::OK &&
+               local.shard().leader() && remote.shard().last_applied() == 1;
+    });
+    const bool probe_progressed = probe.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready;
+    auto business = std::async(std::launch::async, [&] {
+        const auto written = node->set("new", "online"); const auto value = node->get("new");
+        return written.lsn() == 2 && value.found() && value.value() == "online";
+    });
+    const bool progressed = business.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready;
+    const bool pending = snapshot.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready;
+    for (auto& peer : cluster.nodes) peer->gate.release();
+    const auto result = snapshot.get(); const auto correct = business.get(); const auto observed = probe.get();
+    check(arrived && probe_progressed && observed && progressed && pending && correct && result.lsn() == 1,
+          "Snapshot/Status RPC blocked same-shard online operations or captured the wrong LSN");
+    check(node->status().shard().last_applied() == 2, "snapshot completion lost concurrent writes");
+}
+
+void status_async_completes_success_and_rejection_once() {
+    Cluster cluster;
+    auto node = cluster.master("status-callback", true);
+    node->bootstrap(); node->campaign();
+    struct Completion final : google::protobuf::Closure {
+        std::mutex mutex;
+        std::condition_variable changed;
+        unsigned calls = 0;
+        void Run() override { std::lock_guard lock(mutex); ++calls; changed.notify_all(); }
+        void wait() {
+            std::unique_lock lock(mutex);
+            check(changed.wait_for(lock, std::chrono::seconds(2), [&] { return calls != 0; }),
+                  "StatusAsync did not complete");
+            check(calls == 1, "StatusAsync completed more than once");
+        }
+    };
+    for (unsigned scenario = 0; scenario != 3; ++scenario) {
+        brpc::Controller controller;
+        if (scenario != 2)
+            brpc::ControllerPrivateAccessor(&controller).set_request_protocol(brpc::PROTOCOL_BAIDU_STD);
+        control::ShardRequest request; request.set_shard_id(scenario == 1 ? 999 : 1);
+        control::StatusResponse response;
+        Completion completion;
+        node->service->StatusAsync(&controller, &request, &response, {&completion});
+        completion.wait();
+        if (scenario == 0)
+            check(!controller.Failed() && response.status().code() == wire::OK && response.shard().leader(),
+                  "StatusAsync failed to return owner state");
+        else if (scenario == 1)
+            check(!controller.Failed() && response.status().code() == wire::NOT_FOUND && !response.has_shard(),
+                  "StatusAsync admission failure lost its error");
+        else
+            check(controller.Failed() && !response.has_shard(), "StatusAsync accepted unsupported protocol");
+    }
+}
 
 void recovery_status_does_not_wait_for_owner_and_gc_is_safe() {
     Cluster cluster;
@@ -669,7 +740,9 @@ void bthread_error_release_keeps_serving_requests() {
 } // namespace
 
 int main() {
-    return unit::run({{"live recovery diagnostics and safe manual GC", recovery_status_does_not_wait_for_owner_and_gc_is_safe},
+    return unit::run({{"checkpoint RPC keeps shard business running", checkpoint_rpc_keeps_shard_business_running},
+        {"status async callback and rejection", status_async_completes_success_and_rejection_once},
+        {"live recovery diagnostics and safe manual GC", recovery_status_does_not_wait_for_owner_and_gc_is_safe},
         {"queued RPC writes allow owner reads", queued_rpc_write_does_not_block_owner_read},
         {"membership_rpc_redirect_and_takeover", membership_rpc_redirect_and_takeover},{"explicit_step_down_and_takeover", explicit_step_down_and_takeover},
         {"membership_rpc_with_unavailable_retained_voter", membership_rpc_with_unavailable_retained_voter},

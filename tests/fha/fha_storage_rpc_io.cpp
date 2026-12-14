@@ -231,6 +231,43 @@ void coroutine_timeout_keeps_server_request_alive() {
     unit::expect<fha::NotFound>([&] { peer.head_async("blocked-coroutine").get(); });
 }
 
+void checkpoint_budget_is_independent_and_late_writes_remain_uncertain() {
+    Node node({2, 8, 32 * 1024 * 1024});
+    fha::RpcReplica background(node.endpoint, 100), normal(node.endpoint, 100), inspector(node.endpoint);
+    const auto id = lane_id(0, 2);
+    background.create_journal(id, 512 * 1024);
+    const std::string bytes = "FJM1" + std::string(128 * 1024 - 4, 's');
+    fha::CompletionSignal signal;
+    {
+        GateScope hold;
+        auto write = background.begin_checkpoint_write(id, 0, bytes, signal);
+        gate.wait(1);
+        // A normal same-owner read still has the original 100 ms budget.
+        unit::expect<fha::Unavailable>([&] { normal.head(id); });
+        check(!write->ready(), "checkpoint inherited foreground timeout or acknowledged before sync");
+        gate.release();
+        while (!write->ready()) { const auto n = signal.generation(); if (!write->ready()) signal.wait(n); }
+        write->finish();
+    }
+    check(inspector.read(id).data == bytes, "background append changed durable payload");
+    unit::expect<std::invalid_argument>([&] { background.begin_checkpoint_write(id, bytes.size(), std::string(128 * 1024 + 1, 'x'), signal); });
+    fha::RpcReplica short_budget(node.endpoint, 1000, 0, {8, 50});
+    {
+        GateScope hold;
+        auto write = short_budget.begin_checkpoint_write(id, bytes.size(), bytes, signal);
+        gate.wait(1);
+        while (!write->ready()) { const auto n = signal.generation(); if (!write->ready()) signal.wait(n); }
+        unit::expect<fha::Unavailable>([&] { write->finish(); });
+        write.reset();
+        check(node.service.io_stats().pending_requests == 1, "snapshot timeout destroyed a borrowed server request");
+        gate.release(); pending(node, 0);
+    }
+    check(inspector.read(id).data == bytes + bytes, "late snapshot write lost its payload");
+    check(short_budget.head(id).length == 2 * bytes.size(), "background timeout poisoned the foreground transport budget");
+    inspector.write(id, bytes.size(), bytes);
+    check(inspector.head(id).length == 2 * bytes.size(), "exact retry duplicated late snapshot data");
+}
+
 void concurrent_producers_reuse_all_descriptor_words() {
     // Cross three full bitmap words and a partially populated fourth word.
     constexpr unsigned count = 197;
@@ -399,6 +436,7 @@ int main() {
         {"byte limit counts executing and queued requests", byte_limit_counts_executing_and_queued_requests},
         {"shutdown drains accepted requests", shutdown_drains_accepted_requests},
         {"coroutine timeout preserves live server request", coroutine_timeout_keeps_server_request_alive},
+        {"independent checkpoint budget and late durability", checkpoint_budget_is_independent_and_late_writes_remain_uncertain},
         {"concurrent producers reuse all descriptor bitmap words", concurrent_producers_reuse_all_descriptor_words},
         {"ordered journal appends, gaps, expiry and Paxos separation", ordered_journal_appends_never_create_holes},
         {"group sync failure rejects every request", group_sync_failure_never_acknowledges_a_member},

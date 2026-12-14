@@ -38,7 +38,9 @@ Scan 对各桶执行 lower_bound/upper_bound，以最多 64 个栈上游标作�
 
 `Fsm::snapshot_to(sink)` 提供流式输出，KvFsm 每次最多输出 64 KiB。每段不超过 `min(4 MiB, Chunk capacity)`（含记录开销），最多 4096 段；不再受单个 8 MiB Chunk 的总快照上限限制。每段仍使用原有 Checkpoint 帧及 CRC。
 
-发布顺序：公布最终 commit_lsn → 封存旧 Log → Manifest Checkpoint 控制命令及提交 marker → 新建从 `checkpoint_lsn + 1` 开始的 Log → StagingRef 预登记各段 ID → 各段写入并封存 quorum → CheckpointDigest → CheckpointSet 发布完整段列表、长度和 LSN。主备各自在指定 LSN 生成本地快照并比较摘要，见 [Manifest 控制命令](fha-manifest-controls.md)。最后的引用达到 quorum 后，旧日志和旧快照才能进入回收。中间失败会停止本世代服务；后继从已提交日志或完整快照恢复，未发布的分段不会被当成快照。StagingRef 让后继能够回收中途失败的快照段。
+每段按 128 KiB 连续追加发送，使用进程级有界并发与字节调度；本地快照每 512 KiB 同步。普通日志和心跳预算不变，快照数据使用独立预算，详见 [Checkpoint I/O 调度](checkpoint-io.md)。
+
+发布顺序：公布最终 commit_lsn → 封存旧 Log → Manifest Checkpoint 控制命令及提交 marker → 新建从 `checkpoint_lsn + 1` 开始的 Log → StagingRef 预登记各段 ID → 各段写入并封存 quorum → CheckpointDigest → CheckpointSet 发布完整段列表、长度和 LSN。主备各自在指定 LSN 生成本地快照并比较摘要，见 [Manifest 控制命令](fha-manifest-controls.md)。最后的引用达到 quorum 后，旧日志和旧快照才能进入回收。后台分段写失败保留当前 FSM 与 WAL，允许后续重试快照；Manifest 不确定写失败仍停止本世代服务。后继从已提交日志或完整快照恢复，未发布的分段不会被当成快照。StagingRef 让后继能够回收中途失败的快照段。
 
 新操作号：CheckpointSet=15、BaseCheckpointSet=16、StagingRef=17。旧版本遇到新操作会拒绝解析；启用前应升级 FHA 读写端和 FServer/FMaster 的回收协议，不能将生成新格式的数据降级给旧版本读取。
 
@@ -46,7 +48,7 @@ Scan 对各桶执行 lower_bound/upper_bound，以最多 64 个栈上游标作�
 
 KV 模式 Campaign 在恢复诊断载荷超过 8 MiB 时返回 `payload_omitted=true` 和 `checkpoint_bytes`，避免把整个大快照塞入一条 RPC；服务端仍完整 restore/apply 后才返回 leader。
 
-FHA Config 的 `checkpoint_interval_ms` 默认 60000，0 禁用自动快照，其他值至少 1000。到期后仅在用户 LSN 有变化或累计日志超过半块水位时生成快照，避免空闲 shard 每分钟制造新文件。FMeta 使用 Topology.metadata 中同名参数，由 FConfigSync 传递；这两个参数应在首次部署布局时指定，目前沿用 MetadataLayout 身份校验，不支持在线修改已初始化的 FMeta 布局参数。FMaster 的独立 FHA 启动配置可在重启时调整。手工 Snapshot 仍可调用。KvFsm 流式生成避免额外构造一份完整快照字符串；目前恢复仍会拼装完整镜像并建立新 KV 表，因此恢复峰值内存仍与快照大小相关，FSM 也仍是按 key 分桶的内存有序表。
+FHA Config 的 `checkpoint_interval_ms` 默认 60000，0 禁用自动快照，其他值至少 1000。到期后仅在用户 LSN 有变化或累计日志超过半块水位时生成快照，避免空闲 shard 每分钟制造新文件。FMeta 使用 Topology.metadata 中同名参数，由 FConfigSync 传递；这两个参数应在首次部署布局时指定，目前沿用 MetadataLayout 身份校验，不支持在线修改已初始化的 FMeta 布局参数。FMaster 的独立 FHA 启动配置可在重启时调整。手工 Snapshot 仍可调用。KvFsm 通过两层 KV 在精确 LSN 切换，后台流式生成避免额外构造整份快照字符串；恢复使用流式解析并建立新 KV 表。旧代、墓碑与新代在快照期间并存，仍需预留内存容量。详见 [两层快照](checkpoint-io.md#两层-kv-与精确-lsn)。
 
 ## 日志回收与 PG 修复
 

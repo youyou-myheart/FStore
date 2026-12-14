@@ -123,6 +123,7 @@ async::Task<DB::ScanResult> DB::ScanAsync(std::string prefix, std::optional<std:
     if (term) ValidateReadLease(*term);
     co_return ScanResult{std::move(result.entries), result.has_more};
 }
+async::Task<void> DB::CheckpointAsync() { CheckOwner(); co_await instance_.snapshot_async(); }
 void DB::Checkpoint() { CheckOwner(); instance_.snapshot(); }
 State DB::GetState() const {
     CheckOwner();

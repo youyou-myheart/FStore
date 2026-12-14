@@ -623,6 +623,77 @@ void restore_allocation_failure_keeps_all_live_buckets() {
     check(completed && failures > 128, "restore allocation sweep did not reach all staging buckets");
 }
 
+void snapshot_generations_tombstones_and_bounded_merge() {
+    KvFsm fsm, reference;
+    std::vector<SetEntry> initial;
+    for (unsigned i = 0; i < 512; ++i) initial.push_back({"key/"+std::to_string(i), std::string(32, 'a')});
+    const auto command = encode_set_batch(initial); fsm.apply(1, command); reference.apply(1, command);
+    const auto before = fsm.snapshot(); const auto bytes = fsm.capacity().estimated_bytes;
+    auto frozen = fsm.freeze_snapshot();
+    check(fsm.snapshot_bytes() == before.size(), "frozen serialization length differs");
+    unit::expect<Conflict>([&] { fsm.freeze_snapshot(); });
+    unit::expect<Conflict>([&] { fsm.restore(0, {}); });
+    std::atomic<bool> reading{false}, release{false}, captured{false};
+    std::thread reader([&] {
+        std::string image;
+        frozen([&](std::string_view part) {
+            reading.store(true); while (!release.load()) std::this_thread::yield(); image.append(part);
+        });
+        captured.store(image == before); // Buffer is freed by the reader itself.
+    });
+    while (!reading.load()) std::this_thread::yield();
+    auto apply = [&](std::uint64_t lsn, const std::string& op) { fsm.apply(lsn, op); reference.apply(lsn, op); };
+    apply(2, encode_write_batch({{KvOperation::Delete, "key/1", {}}, {KvOperation::Put, "key/2", ""},
+                                {KvOperation::Put, "new", "value"}, {KvOperation::Delete, "absent", {}}}));
+    apply(3, encode_set("key/3", "replacement"));
+    check(!fsm.get("key/1") && fsm.get("key/2") == "" && fsm.get("key/4") == std::string(32, 'a'), "layer/tombstone read semantics");
+    check(!fsm.merge_snapshot(128), "merged while background reader still borrowed old layer");
+    check(fsm.capacity().estimated_bytes > bytes, "capacity omitted retained versions/tombstones");
+    check(fsm.snapshot() == reference.snapshot(), "logical snapshot disagrees across generations");
+    check(fsm.scan("", {}, 4096) == reference.scan("", {}, 4096), "ordered scan duplicated old values");
+    check(fsm.scan("key/", {}, 4096, SIZE_MAX, nullptr, {}, {}, true) == reference.scan("key/", {}, 4096, SIZE_MAX, nullptr, {}, {}, true), "reverse scan lost shadowing");
+    release.store(true); reader.join(); check(captured.load(), "concurrent mutations changed frozen snapshot");
+    fsm.finish_snapshot();
+    check(!fsm.merge_snapshot(1), "merge ignored node budget");
+    apply(4, encode_write_batch({{KvOperation::Put, "key/1", "revived"}, {KvOperation::Delete, "key/3", {}}}));
+    while (!fsm.merge_snapshot(7)) check(fsm.snapshot() == reference.snapshot(), "partial merge changed logical state");
+    check(fsm.snapshot() == reference.snapshot() && fsm.bucket_sizes() == reference.bucket_sizes(), "merge lost values/counts");
+    check(fsm.capacity().estimated_bytes == reference.capacity().estimated_bytes, "merge leaked retained versions/tombstones");
+    auto again = fsm.freeze_snapshot(); std::string image; again([&](auto bytes) { image.append(bytes); });
+    check(image == reference.snapshot(), "second generation captured stale old values");
+    fsm.finish_snapshot(); while (!fsm.merge_snapshot(128)) {}
+}
+void layered_batch_allocation_failure_is_atomic() {
+    KvFsm fsm; fsm.apply(1, encode_set_batch({{"a", "old"}, {"b", "old"}}));
+    auto frozen = fsm.freeze_snapshot(); const auto before = fsm.snapshot();
+    const auto command = encode_write_batch({{KvOperation::Delete,"a",{}},{KvOperation::Put,"b","new"},{KvOperation::Put,"c","new"}});
+    bool completed = false; unsigned failures = 0;
+    for (std::ptrdiff_t budget = 0; budget < 100; ++budget) {
+        allocation_failure::remaining = budget;
+        try { fsm.apply(2, command); allocation_failure::remaining = -1; completed = true; }
+        catch (const std::bad_alloc&) { allocation_failure::remaining = -1; ++failures; }
+        catch (...) { allocation_failure::remaining = -1; fsm.finish_snapshot(); throw; }
+        if (completed) break;
+        check(fsm.snapshot() == before && fsm.last_applied() == 1, "failed layered batch partially changed FSM");
+    }
+    fsm.finish_snapshot(); while (!fsm.merge_snapshot(1)) {}
+    check(completed && failures >= 4 && !fsm.get("a") && fsm.get("b") == "new" && fsm.get("c") == "new", "layered allocation sweep failed");
+}
+
+void watched_history_prunes_through_tombstones() {
+    KvFsm fsm, reference;
+    WatchPolicy policy; policy.prefixes = {"user/"}; policy.max_batches = 1;
+    const auto first = encode_watched(encode_set("user/a", "first"), policy);
+    fsm.apply(1, first); const auto image = fsm.snapshot(); fsm.restore(1, image); reference.restore(1, image);
+    auto frozen = fsm.freeze_snapshot();
+    const auto second = encode_watched(encode_write_batch({{KvOperation::Delete, "user/a", {}}, {KvOperation::Put, "user/b", ""}}), policy);
+    fsm.apply(2, second); reference.apply(2, second);
+    check(!fsm.get(watch_key(1)) && fsm.get(watch_key(2)) && fsm.get("user/b") == "", "watch prune resurrected old history");
+    check(fsm.snapshot() == reference.snapshot(), "watch state differs across checkpoint layers");
+    fsm.finish_snapshot(); while (!fsm.merge_snapshot(1)) {}
+    check(fsm.snapshot() == reference.snapshot(), "watch history changed after merge");
+}
+
 void owner_thread_is_enforced() {
     KvFsm fsm;
     fsm.apply(1, encode_set("k", "v"));
@@ -668,5 +739,8 @@ int main() {
         {"bucket_snapshots_are_legacy_compatible_and_globally_ordered", bucket_snapshots_are_legacy_compatible_and_globally_ordered},
         {"cross_bucket_batch_allocation_failure_is_atomic", cross_bucket_batch_allocation_failure_is_atomic},
         {"restore_allocation_failure_keeps_all_live_buckets", restore_allocation_failure_keeps_all_live_buckets},
+        {"snapshot_generations_tombstones_and_bounded_merge", snapshot_generations_tombstones_and_bounded_merge},
+        {"layered_batch_allocation_failure_is_atomic", layered_batch_allocation_failure_is_atomic},
+        {"watched_history_prunes_through_tombstones", watched_history_prunes_through_tombstones},
         {"owner_thread_is_enforced", owner_thread_is_enforced}});
 }

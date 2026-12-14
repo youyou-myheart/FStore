@@ -19,7 +19,7 @@ struct StorageRoute {
 // overwrite a newer route or turn an already NORMAL route into recovery.
 class RoutedStorage {
 public:
-    RoutedStorage(std::array<std::string, 5> seeds, int timeout);
+    RoutedStorage(std::array<std::string, 5> seeds, int timeout, RpcReplicaOptions options = {});
     void update(const std::vector<StorageRoute>& routes);
     std::shared_ptr<Replica> journal(unsigned position);
     std::shared_ptr<Replica> voter(const std::string& identity);
@@ -35,5 +35,7 @@ private:
     std::array<StorageRoute, metaspace::pg_count> routes_;
     std::map<std::pair<std::string, std::uint64_t>, std::shared_ptr<RpcReplica>> channels_;
     int timeout_;
+    RpcReplicaOptions options_;
+    bool fixed_routes_ = false; // Background copies never mix placement epochs.
 };
 }

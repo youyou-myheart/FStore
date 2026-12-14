@@ -7,6 +7,7 @@
 #include <deque>
 #include <array>
 #include <optional>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -107,6 +108,13 @@ public:
     std::vector<SetEntry> scan(std::string_view prefix, std::optional<std::string_view> start_after,
                                std::size_t limit, std::size_t max_bytes = SIZE_MAX, bool* has_more = nullptr,
                                std::optional<std::string_view> start = {}, std::optional<std::string_view> end = {}, bool reverse = false) const;
+    // Borrowed immutable view, valid until finish_snapshot(). Serialization may
+    // run on a background OS thread; all nodes remain owned by this FSM owner.
+    SnapshotSource freeze_snapshot();
+    std::uint64_t snapshot_bytes() const;
+    void finish_snapshot();
+    bool merge_snapshot(std::size_t budget = 128);
+    bool snapshot_pending() const;
     std::size_t size() const;
     std::array<std::size_t, bucket_count> bucket_sizes() const;
 
@@ -114,6 +122,12 @@ private:
     using Values = std::map<std::string, std::string, std::less<>>;
     using Buckets = std::array<Values, bucket_count>;
     struct OrderedCursor;
+    struct MergedCursor;
+    void snapshot_unchecked(const SnapshotSink&) const;
+    const std::string* lookup(std::string_view key) const;
+    void account_remove(std::string_view key, std::string_view value);
+    void account_add(std::string_view key, std::string_view value);
+    using Tombstones = std::array<std::set<std::string, std::less<>>, bucket_count>;
     void check_owner() const;
     const std::thread::id owner_;
     Buckets buckets_;
@@ -125,6 +139,13 @@ private:
     std::deque<std::pair<std::uint64_t, std::uint64_t>> watch_index_;
     std::uint64_t watch_bytes_ = 0;
     void load_watch_index();
+    // Keep the ordinary owner/bucket layout together; checkpoint-only state
+    // should not displace the first hot bucket by another array of 64 trees.
+    std::unique_ptr<KvFsm> frozen_;
+    std::uint64_t physical_bytes_ = 0;
+    bool frozen_reading_ = false;
+    std::size_t merge_bucket_ = 0;
+    Tombstones tombstones_;
 };
 
 } // namespace chunkstore::fha

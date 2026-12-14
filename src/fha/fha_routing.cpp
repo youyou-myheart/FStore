@@ -7,6 +7,7 @@
 
 namespace chunkstore::fha {
 class RoutedStorage::Position final : public Replica {
+    std::shared_ptr<RoutedStorage> lifetime_; // Background clone owns its route/channel cache.
     RoutedStorage& owner_;
     unsigned position_;
     std::string voter_;
@@ -52,6 +53,16 @@ class RoutedStorage::Position final : public Replica {
     }
 public:
     Position(RoutedStorage& o, unsigned p, std::string v = {}) : owner_(o), position_(p), voter_(std::move(v)) {}
+    BackgroundFactory background_factory() const override {
+        std::vector<StorageRoute> routes(owner_.routes_.begin(), owner_.routes_.end());
+        return [routes = std::move(routes), timeout = owner_.timeout_, options = owner_.options_,
+                position = position_, voter = voter_, group = group_]() -> std::shared_ptr<Replica> {
+            auto storage = std::make_shared<RoutedStorage>(routes.front().endpoints, timeout, options);
+            storage->update(routes); storage->fixed_routes_ = true;
+            auto peer = std::make_shared<Position>(*storage, position, voter);
+            peer->group_ = group; peer->lifetime_ = std::move(storage); return peer;
+        };
+    }
     void bind_root(const std::string&, const std::array<std::string, 5>& group) override { group_ = group; }
     bool uniform_placement() const override { return false; }
     bool allocation_allowed(const std::string& id) const override { return !owner_.route(id).recovering; }
@@ -103,9 +114,10 @@ public:
         std::unique_ptr<PendingWrite> request_;
     public:
         RoutedWrite(Position& position, std::string id, std::shared_ptr<RpcReplica> transport,
-                    std::uint64_t offset, std::string_view data, bool seal, CompletionSignal& signal, bool ordered = false)
+                    std::uint64_t offset, std::string_view data, bool seal, CompletionSignal& signal, bool ordered = false, bool checkpoint = false)
             : position_(position), id_(std::move(id)), transport_(std::move(transport)),
-              request_(ordered ? transport_->begin_append(id_, offset, data, signal)
+              request_(checkpoint ? transport_->begin_checkpoint_write(id_, offset, data, signal)
+                         : ordered ? transport_->begin_append(id_, offset, data, signal)
                                : transport_->begin_write(id_, offset, data, seal, signal)) {}
         bool ready() const override { return request_->ready(); }
         void finish() override {
@@ -123,6 +135,11 @@ public:
         try { return std::make_unique<RoutedWrite>(*this, id, resolve(id, true), offset, data, false, signal, true); }
         catch (const Conflict&) { owner_.refresh(id); throw; }
     }
+    std::unique_ptr<PendingWrite> begin_checkpoint_write(const std::string& id, std::uint64_t offset,
+                                                       std::string_view data, CompletionSignal& signal) override {
+        try { return std::make_unique<RoutedWrite>(*this, id, resolve(id, true), offset, data, false, signal, false, true); }
+        catch (const Conflict&) { owner_.refresh(id); throw; }
+    }
     void retire_journal(const std::string& id) override { retire_journal_async(id).get(); }
     void write(const std::string& id, std::uint64_t offset, std::string_view bytes, bool seal) override { write_async(id, offset, std::string(bytes), seal).get(); }
     async::Task<void> retire_journal_async(std::string id) override {
@@ -133,7 +150,7 @@ public:
     }
 
 };
-RoutedStorage::RoutedStorage(std::array<std::string, 5> seeds, int timeout) : timeout_(timeout) {
+RoutedStorage::RoutedStorage(std::array<std::string, 5> seeds, int timeout, RpcReplicaOptions options) : timeout_(timeout), options_(options) {
     if (std::set<std::string>(seeds.begin(), seeds.end()).size() != 5) throw std::invalid_argument("duplicate storage seed");
     std::sort(seeds.begin(), seeds.end());
     for (unsigned i = 0; i < routes_.size(); ++i) routes_[i] = {metaspace::pg_begin + i, 0, false, seeds, {}};
@@ -173,6 +190,10 @@ std::string RoutedStorage::allocate_root(std::string prefix, std::uint32_t pg) c
 }
 void RoutedStorage::refresh(const std::string& id) { refresh_async(id).get(); }
 async::Task<void> RoutedStorage::refresh_async(std::string id) {
+    // All five background positions were captured in one owner turn. Let a
+    // stale epoch fail this checkpoint, rather than independently refreshing
+    // positions and potentially counting one physical endpoint twice.
+    if (fixed_routes_) co_return;
     namespace wire = ::fstore::fha::v1;
     auto& current = routes_.at(metaspace::pg(id) - metaspace::pg_begin);
     const auto sources = current.endpoints;
@@ -220,6 +241,6 @@ async::Task<void> RoutedStorage::refresh_async(std::string id) {
     }
 }
 std::shared_ptr<RpcReplica> RoutedStorage::transport(const std::string& endpoint, std::uint64_t epoch) {
-    auto& peer = channels_[{endpoint, epoch}]; if (!peer) peer = std::make_shared<RpcReplica>(endpoint, timeout_, epoch); return peer;
+    auto& peer = channels_[{endpoint, epoch}]; if (!peer) peer = std::make_shared<RpcReplica>(endpoint, timeout_, epoch, options_); return peer;
 }
 }

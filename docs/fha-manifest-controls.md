@@ -17,7 +17,7 @@ FCC1 | type:u8 | has_lsn:u8 | [at_lsn:u64]
 
 控制记录取得固定 3/5 持久化确认后，writer 追加 `ControlCommitted=19`，payload 是命令 ID。读到完整 marker 可以证明其前面的命令已经提交，即使读取集合变化后只剩一个交集副本持有新尾部；裸少数派 Control 不能直接执行。接管封存后的恢复仍可能采用未获回复的控制意图，因此超时不是“肯定未执行”。
 
-follower 将已确认控制记录加入 owner 线程内的待执行集合：有 LSN 的动作在 `apply(N)` 后、`apply(N+1)` 前执行；立即动作不等待业务 apply。重复轮询不会重做动作。内存集合可以从 Manifest 和已发布 checkpoint 重建，不另外维护一份持久任务表。接管时，未被已发布快照覆盖的 Checkpoint 命令会先复制到新 Manifest，再发布基线 LogRef 和 Ready，保证冷启动 follower 不漏执行；立即切主意图不会复制到新代次。被较新 checkpoint 覆盖的旧请求视为已覆盖，不拿新状态冒充旧 LSN 快照。
+follower 将已确认控制记录加入 owner 线程内的待执行集合：有 LSN 的动作在 `apply(N)` 后、`apply(N+1)` 前执行；对 KvFsm Checkpoint，此处执行的是代际切换，后台序列化只读旧代，随后允许继续 apply N+1；立即动作不等待业务 apply。重复轮询不会重做动作。内存集合可以从 Manifest 和已发布 checkpoint 重建，不另外维护一份持久任务表。接管时，未被已发布快照覆盖的 Checkpoint 命令会先复制到新 Manifest，再发布基线 LogRef 和 Ready，保证冷启动 follower 不漏执行；立即切主意图不会复制到新代次。被较新 checkpoint 覆盖的旧请求视为已覆盖，不拿新状态冒充旧 LSN 快照。
 
 ## 主备同 LSN Checkpoint
 

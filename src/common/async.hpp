@@ -75,6 +75,14 @@ public:
     unsigned poll(unsigned budget = 1024) {
         unsigned count = 0; while (count < budget && run_one()) ++count; return count;
     }
+    // Background control work needs a deadline to maintain its lease, but a
+    // completion should wake it immediately instead of waiting for a timer
+    // quantum. The ordinary foreground run_one() fast path is unchanged.
+    bool run_one_until(std::chrono::steady_clock::time_point deadline) {
+        check_owner();
+        if (!pending_ && !inbox_.has_pending()) inbox_.wait(deadline);
+        return run_one(false);
+    }
 private:
     inline static std::atomic<std::uint64_t> next_token_{1};
     inline static std::atomic<unsigned> owners_{0};

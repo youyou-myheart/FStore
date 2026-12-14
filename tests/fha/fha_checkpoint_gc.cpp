@@ -1,10 +1,12 @@
 #include "fha/fha_instance.hpp"
+#include "fha/fha_checkpoint_io.hpp"
 #include "common/metaspace.hpp"
 #include "support/unit.hpp"
 #include "support/lease_clock.hpp"
 #include <filesystem>
 #include <functional>
 #include <unistd.h>
+#include <thread>
 using namespace chunkstore::fha;
 using unit::check;
 namespace {
@@ -17,6 +19,7 @@ struct Peer : Replica {
     FileReplica file; bool online = true;
     std::function<void(const std::string&, std::string_view)> on_write;
     std::function<void(const std::string&)> on_read;
+    std::function<std::unique_ptr<PendingWrite>(const std::string&, std::uint64_t, std::string_view)> checkpoint_write;
     explicit Peer(const std::filesystem::path& p) : file(p) {}
     void available() { if (!online) throw Unavailable("offline"); }
     void create(const std::string& id, std::uint64_t n) override { available(); file.create(id, n); }
@@ -29,6 +32,11 @@ struct Peer : Replica {
         available(); if (on_write) on_write(id, b); file.write(id, o, b, seal);
     }
     void retire_journal(const std::string& id) override { available(); file.retire_journal(id); }
+    std::unique_ptr<PendingWrite> begin_checkpoint_write(const std::string& id, std::uint64_t offset,
+                                                       std::string_view bytes, CompletionSignal& signal) override {
+        if (checkpoint_write) return checkpoint_write(id, offset, bytes);
+        return Replica::begin_checkpoint_write(id, offset, bytes, signal);
+    }
 };
 struct Cluster {
     Directory directory; test::LeaseClock clock;
@@ -191,8 +199,56 @@ void empty_checkpoint_and_retirement_restart() {
     }
     FileReplica file(d.path); unit::expect<Conflict>([&] { file.create(id, 1024); });
 }
+
+void bounded_checkpoint_writes_and_partial_failure() {
+    Cluster c; Instance leader(c.nodes, "root", "a", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    leader.bootstrap(); leader.campaign();
+    const std::string value(600000, 'x');
+    leader.propose(encode_set("large", value));
+    unsigned active = 0, peak = 0, writes = 0, heartbeats = 0;
+    bool fail = false;
+    const auto owner = std::this_thread::get_id();
+    // Controlled delayed completion, not a disk latency benchmark. This
+    // checks borrowed payload ownership, bounded fanout, lease work and
+    // failure after earlier fragments have already reached every replica.
+    struct Pending final : PendingWrite {
+        std::function<void()> finish_write;
+        unsigned& active;
+        const std::thread::id owner;
+        mutable unsigned polls = 0;
+        Pending(std::function<void()> f, unsigned& a, std::thread::id o) : finish_write(std::move(f)), active(a), owner(o) { ++active; }
+        ~Pending() override { if (std::this_thread::get_id() != owner) std::terminate(); --active; }
+        bool ready() const override { return ++polls >= 3; }
+        void finish() override { finish_write(); }
+    };
+    c.peer(0).on_write = [&](const auto&, std::string_view bytes) {
+        if (bytes.size() > 4 && bytes.substr(0, 4) == "FJM1" &&
+            static_cast<unsigned char>(bytes[4]) == static_cast<unsigned>(JournalOperation::HeartbeatV2)) ++heartbeats;
+    };
+    for (unsigned i = 0; i < 5; ++i) c.peer(i).checkpoint_write = [&, i](const auto& id, auto offset, std::string_view bytes) {
+        check(bytes.size() <= CheckpointIo::write_bytes, "snapshot emitted an unbounded write"); ++writes;
+        auto pending = std::make_unique<Pending>([&, i, id, offset, bytes] {
+            c.clock.advance(std::chrono::milliseconds(30));
+            if (fail && offset >= CheckpointIo::write_bytes && i < 3) throw Unavailable("partial snapshot fault");
+            c.peer(i).write(id, offset, bytes, false);
+        }, active, owner);
+        peak = std::max(peak, active); return pending;
+    };
+    leader.snapshot();
+    check(active == 0 && peak == 2 && writes > 5 && heartbeats >= 3, "snapshot failed to drain, bound concurrency or maintain lease");
+    leader.propose(encode_set("after", "committed"));
+    fail = true;
+    unit::expect<Unavailable>([&] { leader.snapshot(); });
+    check(active == 0, "failed checkpoint leaked transport or admission ownership");
+    for (unsigned i = 0; i < 5; ++i) c.peer(i).checkpoint_write = {};
+    Instance recovered(c.nodes, "root", "b", max_chunk_bytes, std::make_unique<KvFsm>(), &c.clock);
+    recovered.campaign();
+    check(recovered.get("large") == value && recovered.get("after") == "committed", "partial checkpoint replaced committed state");
+    recovered.snapshot(); // All admission credits must remain reusable.
+}
 }
 int main() { return unit::run({{"recovery failure and retry diagnostics", recovery_failure_diagnostics}, {"takeover progress and replay heartbeats", takeover_progress_and_replay_heartbeats},
+    {"bounded snapshot writes and partial failure", bounded_checkpoint_writes_and_partial_failure},
     {"recovery progress coalesces replay updates", recovery_progress_coalesces_replay_updates},
     {"GC partial retirement and retry counters", gc_counts_incomplete_retirement_and_retry},
     {"large checkpoint cold tail takeover GC", large_checkpoint_cold_tail_takeover_and_gc},

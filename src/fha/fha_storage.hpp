@@ -82,6 +82,10 @@ public:
 class Replica {
 public:
     virtual ~Replica() = default;
+    // Capture immutable configuration on the owner. Invoke on the background
+    // thread to construct/destroy its own transport. Empty means legacy-only.
+    using BackgroundFactory = std::function<std::shared_ptr<Replica>()>;
+    virtual BackgroundFactory background_factory() const { return {}; }
     virtual void create(const std::string& id, std::uint64_t capacity) = 0;
     virtual void bind_root(const std::string&, const std::array<std::string, 5>&) {}
     virtual bool uniform_placement() const { return true; }
@@ -123,6 +127,13 @@ public:
     // Only journal data uses an offset-ordered pipeline. Paxos retains CAS.
     virtual std::unique_ptr<PendingWrite> begin_append(const std::string& id, std::uint64_t offset,
                                                       std::string_view data, CompletionSignal& signal) {
+        return begin_write(id, offset, data, false, signal);
+    }
+    // Same durable conditional append, with a separate background RPC budget.
+    // A timeout remains an uncertain write; callers must never publish its
+    // staging checkpoint without a durable quorum and sealed verification.
+    virtual std::unique_ptr<PendingWrite> begin_checkpoint_write(const std::string& id, std::uint64_t offset,
+                                                                std::string_view data, CompletionSignal& signal) {
         return begin_write(id, offset, data, false, signal);
     }
 };

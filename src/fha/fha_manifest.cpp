@@ -1,4 +1,6 @@
+#include <cstdio>
 #include "fha/fha_manifest.hpp"
+#include "fha/fha_checkpoint_io.hpp"
 #include "common/async_mutex.hpp"
 
 #include <algorithm>
@@ -167,12 +169,63 @@ public:
     }
 
     void append(std::string_view bytes) { append_async(std::string(bytes)).get(); }
+    void append_checkpoint(std::string_view bytes, const std::function<void()>& maintenance) {
+        if (bytes.size() > capacity_ - size_) throw Conflict("checkpoint capacity exhausted");
+        while (!bytes.empty()) {
+            const auto piece = bytes.substr(0, CheckpointIo::write_bytes);
+            CheckpointIo::admit(piece.size() * std::count(writable_.begin(), writable_.end(), true), maintenance);
+            CompletionSignal signal; // Outlives all borrowed transport callbacks.
+            struct Slot {
+                std::unique_ptr<PendingWrite> call;
+                bool held = false;
+                void clear() { call.reset(); if (held) { held = false; CheckpointIo::release(); } }
+                ~Slot() { clear(); }
+            };
+            std::array<Slot, 5> calls;
+            std::array<bool, 5> started{};
+            unsigned acks = 0;
+            for (;;) {
+                bool unfinished = false;
+                for (unsigned i = 0; i < 5; ++i) {
+                    if (!writable_[i]) continue;
+                    try {
+                        auto& slot = calls[i];
+                        if (!started[i]) {
+                            if (!CheckpointIo::try_acquire()) { unfinished = true; continue; }
+                            slot.held = true; started[i] = true;
+                            slot.call = replicas_[i]->begin_checkpoint_write(id_, size_, piece, signal);
+                        }
+                        if (slot.held) {
+                            if (slot.call && !slot.call->ready()) { unfinished = true; continue; }
+                            if (slot.call) slot.call->finish();
+                            slot.clear(); ++acks;
+                        }
+                    } catch (const Unavailable& error) { calls[i].clear(); retire(i, error.what()); }
+                    catch (const NotFound& error) { calls[i].clear(); retire(i, error.what()); }
+                    catch (const Conflict& error) { calls[i].clear(); retire(i, error.what()); }
+                }
+                if (std::count(writable_.begin(), writable_.end(), true) < quorum)
+                    throw Unavailable(failure("checkpoint append did not reach quorum"));
+                if (!unfinished) break;
+                // Waiting for a background budget or a slow disk must not
+                // suppress the leader's independent log heartbeat.
+                CheckpointIo::pause(maintenance);
+            }
+            if (acks < quorum) throw Unavailable(failure("checkpoint append did not reach quorum"));
+            size_ += piece.size(); bytes.remove_prefix(piece.size());
+            if (maintenance) maintenance();
+        }
+    }
     async::Task<void> append_retained(std::shared_ptr<const std::string> bytes) {
         if (!pipelined_) throw std::logic_error("retained append requires a pipelined log");
         co_await append_pipeline(std::move(bytes));
     }
+    async::Mutex append_order_;
     async::Task<void> append_async(std::string bytes) {
         if (pipelined_) { co_await append_pipeline(std::make_shared<const std::string>(std::move(bytes))); co_return; }
+        // Snapshot publication and LogRef rollover may overlap on one owner.
+        // Reserve the non-pipelined Manifest offset only after the prior append.
+        auto ordered = co_await append_order_.lock();
         if (bytes.size() > capacity_ - size_) throw Conflict("metadata journal capacity exhausted");
         poll();
         auto batch = std::make_shared<Batch>(Batch{size_, std::move(bytes), 0});
@@ -665,14 +718,17 @@ Recovery recover_generation(const std::vector<std::shared_ptr<Replica>>& replica
     }
     if (plan.materialized && !plan.activated) { ancestors.erase(manifest); return result; }
     std::set<std::string> references;
-    bool stepped_down = false; std::size_t begin = 1, anchor = 0, last_log = 0;
+    bool stepped_down = false; std::size_t begin = 1, anchor = 0;
     for (std::size_t i = 1; i < records.size(); ++i) {
-        if (records[i].kind == Kind::LogRef) last_log = i;
         if (!snapshot_set(records[i].kind)) continue;
         const auto set = decode_snapshot(records[i].payload);
-        if (records[i].kind == Kind::CheckpointSet && (!last_log || decode_reference(records[last_log].payload).first != set.lsn + 1))
-            throw Corrupt("checkpoint set has no fresh continuation log");
-        anchor = i; begin = records[i].kind == Kind::BaseCheckpointSet ? i + 1 : last_log;
+        std::size_t continuation = i;
+        if (records[i].kind == Kind::CheckpointSet) {
+            while (--continuation && !(records[continuation].kind == Kind::LogRef &&
+                   decode_reference(records[continuation].payload).first == set.lsn + 1)) {}
+            if (!continuation) throw Corrupt("checkpoint set has no fresh continuation log");
+        }
+        anchor = i; begin = records[i].kind == Kind::BaseCheckpointSet ? i + 1 : continuation;
     }
     if (anchor) {
         const auto set = decode_snapshot(records[anchor].payload);
@@ -837,6 +893,14 @@ struct ShardJournal::Impl {
         ~DispatchDrain() { state.dispatch_draining = false; state.dispatch_changed.notify(); }
     };
     bool prepared = false, active = false, failed = false, log_closed = false;
+    std::array<char, 1024> failure_cause{};
+    void poison() noexcept {
+        failed = true;
+        if (failure_cause[0]) return;
+        try { throw; }
+        catch (const std::exception& e) { std::snprintf(failure_cause.data(), failure_cause.size(), "%s", e.what()); }
+        catch (...) { std::snprintf(failure_cause.data(), failure_cause.size(), "unknown journal failure"); }
+    }
     std::uint64_t checkpoint_lsn = 0, bytes_since_checkpoint = 0;
     std::uint64_t checkpoint_bytes = 0, checkpoint_parts = 0, gc_attempts = 0, gc_retired = 0, gc_retries = 0;
     std::set<std::string> live_chunks, garbage_seen, ancestors_seen;
@@ -854,7 +918,7 @@ struct ShardJournal::Impl {
         if (capacity < 64 || capacity > max_chunk_bytes) throw std::invalid_argument("metadata capacity must be in 64..8MiB");
     }
     void require_active() const {
-        if (!active || failed) throw Conflict("journal generation is not active; recover through a new election");
+        if (!active || failed) throw Conflict(std::string("journal generation is not active; recover through a new election") + (failure_cause[0] ? std::string("; cause=") + failure_cause.data() : std::string{}));
     }
     void require_idle() const {
         require_active();
@@ -936,7 +1000,7 @@ struct ShardJournal::Impl {
             std::string payload; u64(payload, lsn); payload.append(buffer); const auto record = frame(Kind::Checkpoint, payload);
             manifest.append(reference(Kind::StagingRef, lsn, name));
             live_chunks.insert(name);
-            Journal part(replicas, name, capacity, &available); part.create(); part.append(record);
+            Journal part(replicas, name, capacity, &available); part.create(); part.append_checkpoint(record, maintenance);
             if (seal_read(replicas, name) != record) throw Corrupt("checkpoint part contents disagree");
             set.parts.push_back({name, static_cast<std::uint32_t>(buffer.size())}); set.bytes += buffer.size(); buffer.clear();
             if (maintenance) maintenance();
@@ -1143,7 +1207,7 @@ async::Task<void> ShardJournal::append_batch_async(std::vector<LogEntry> entries
         auto drained = co_await impl_->commit.lock();
         impl_->require_active();
         if (impl_->needs_log(bytes)) {
-            try { co_await impl_->open_log_async(); } catch (...) { impl_->failed = true; throw; }
+            try { co_await impl_->open_log_async(); } catch (...) { impl_->poison(); throw; }
         }
     }
     std::string record; record.reserve(bytes);
@@ -1156,7 +1220,7 @@ async::Task<void> ShardJournal::append_batch_async(std::vector<LogEntry> entries
     impl_->reserved_last = expected; impl_->log_lsn = last_transport;
     async::Task<void> write;
     try { write = source->append_retained(retained); } // Submit before awaiting the commit turn.
-    catch (...) { impl_->failed = true; throw; }
+    catch (...) { impl_->poison(); throw; }
     admission.release();
     auto ordered = co_await impl_->commit.lock();
     try {
@@ -1189,7 +1253,7 @@ async::Task<void> ShardJournal::append_batch_async(std::vector<LogEntry> entries
         impl_->committed_bytes += bytes;
         if (impl_->last >= impl_->replay_until) impl_->replaying = false;
         impl_->bytes_since_checkpoint += bytes;
-    } catch (...) { impl_->failed = true; throw; }
+    } catch (...) { impl_->poison(); throw; }
 }
 
 void ShardJournal::heartbeat() { impl_->append_control(Kind::Heartbeat); }
@@ -1243,7 +1307,83 @@ void ShardJournal::checkpoint_stream(std::uint64_t lsn, const std::function<void
         impl_->live_chunks.swap(retained);
         impl_->checkpoint_lsn = lsn; impl_->bytes_since_checkpoint = 0;
         impl_->checkpoint_bytes = set.bytes; impl_->checkpoint_parts = set.parts.size();
-    } catch (...) { impl_->failed = true; throw; }
+    } catch (...) { impl_->poison(); throw; }
+}
+
+ShardJournal::CheckpointPlan ShardJournal::prepare_checkpoint(std::uint64_t lsn, std::uint64_t bytes) {
+    impl_->require_idle();
+    if (lsn != impl_->last) throw Conflict("checkpoint must cover applied tail");
+    const auto limit = std::min(impl_->capacity, journal_rollover_bytes) - 21;
+    const auto count = std::max<std::uint64_t>(1, (bytes + limit - 1) / limit);
+    if (count > 4096 || impl_->next_checkpoint == UINT64_MAX) throw Conflict("checkpoint segment/identity limit");
+    CheckpointPlan plan; plan.capacity = impl_->capacity; plan.bytes = bytes;
+    for (const auto& peer : impl_->replicas) {
+        auto factory = peer->background_factory();
+        if (!factory) throw Conflict("background checkpoint transport unsupported");
+        plan.factories.push_back(std::move(factory));
+    }
+    const auto sequence = impl_->next_checkpoint;
+    for (std::uint64_t i = 0; i < count; ++i)
+        plan.parts.push_back(impl_->allocate(impl_->id + "-c" + std::to_string(sequence) + "-s" + std::to_string(i)));
+    try {
+        plan.command = impl_->checkpoint_request(lsn);
+        ++impl_->next_checkpoint;
+        plan.covered_log_bytes = impl_->bytes_since_checkpoint;
+        // Capture precisely the pre-N history. Later LogRef rollovers must never
+        // be swept by this checkpoint's completion, even if many logs roll.
+        for (const auto& id : impl_->live_chunks) if (id != impl_->log->id()) plan.obsolete.push_back(id);
+        std::string staging;
+        for (const auto& id : plan.parts) staging += reference(Kind::StagingRef, lsn, id);
+        impl_->manifest.append(staging);
+        impl_->live_chunks.insert(plan.parts.begin(), plan.parts.end());
+    } catch (...) { impl_->poison(); throw; }
+    return plan;
+}
+void ShardJournal::write_checkpoint(const CheckpointPlan& plan, const SnapshotSource& producer,
+                                    const std::function<void()>& cancelled) {
+    std::vector<std::shared_ptr<Replica>> peers;
+    for (const auto& factory : plan.factories) peers.push_back(factory());
+    const auto limit = std::min(plan.capacity, journal_rollover_bytes) - 21;
+    std::string buffer; buffer.reserve(limit); std::size_t index = 0; std::uint64_t total = 0;
+    std::array<bool, 5> available{true, true, true, true, true};
+    const auto flush = [&] {
+        if (cancelled) cancelled();
+        if (index >= plan.parts.size()) throw Corrupt("checkpoint exceeded frozen length");
+        const auto& name = plan.parts[index++];
+        std::string payload; u64(payload, *plan.command.at_lsn); payload.append(buffer);
+        const auto record = frame(Kind::Checkpoint, payload);
+        Journal part(peers, name, plan.capacity, &available); part.create(); part.append_checkpoint(record, cancelled);
+        if (seal_read(peers, name) != record) throw Corrupt("checkpoint part contents disagree");
+        total += buffer.size(); buffer.clear();
+    };
+    producer([&](std::string_view bytes) {
+        while (!bytes.empty()) {
+            if (cancelled) cancelled();
+            const auto n = std::min<std::size_t>(bytes.size(), limit - buffer.size());
+            buffer.append(bytes.substr(0, n)); bytes.remove_prefix(n);
+            if (buffer.size() == limit) flush();
+        }
+    });
+    if (!buffer.empty() || !index) flush();
+    if (index != plan.parts.size() || total != plan.bytes) throw Corrupt("checkpoint differs from frozen length");
+}
+void ShardJournal::publish_checkpoint(const CheckpointPlan& plan, SnapshotDigest digest) {
+    impl_->require_idle();
+    if (plan.command.manifest != impl_->id || !plan.command.at_lsn || digest.bytes != plan.bytes)
+        throw Conflict("stale checkpoint completion");
+    SnapshotSet set; set.lsn = *plan.command.at_lsn; set.bytes = plan.bytes;
+    auto remaining = plan.bytes; const auto limit = std::min(impl_->capacity, journal_rollover_bytes) - 21;
+    for (const auto& id : plan.parts) {
+        const auto n = std::min(remaining, limit); set.parts.push_back({id, static_cast<std::uint32_t>(n)}); remaining -= n;
+    }
+    try {
+        impl_->manifest.append(frame(Kind::CheckpointDigest, encode_digest(plan.command.id, digest)));
+        impl_->manifest.append(frame(Kind::CheckpointSet, encode_snapshot(set)));
+        for (const auto& id : plan.obsolete) { impl_->queue_garbage(id); impl_->live_chunks.erase(id); }
+        impl_->checkpoint_lsn = set.lsn;
+        impl_->bytes_since_checkpoint -= plan.covered_log_bytes;
+        impl_->checkpoint_bytes = set.bytes; impl_->checkpoint_parts = set.parts.size();
+    } catch (...) { impl_->poison(); throw; }
 }
 
 bool ShardJournal::checkpoint_due() const {
@@ -1381,8 +1521,12 @@ Recovery ShardJournal::tail_incremental(const std::vector<std::shared_ptr<Replic
                 auto set = decode_snapshot(record.payload);
                 for (const auto& part : set.parts) if (part.id == manifest || !references.insert(part.id).second) throw Corrupt("duplicate checkpoint part reference");
                 if (checkpoint && set.lsn < checkpoint->lsn) throw Corrupt("checkpoint LSN moved backwards");
-                if (record.kind == Kind::CheckpointSet && (logs.empty() || logs.back().lsn != set.lsn + 1)) throw Corrupt("checkpoint continuation log missing");
-                log_floor = record.kind == Kind::CheckpointSet ? logs.size() - 1 : logs.size();
+                log_floor = logs.size();
+                if (record.kind == Kind::CheckpointSet) {
+                    const auto continuation = std::find_if(logs.rbegin(), logs.rend(), [&](const auto& log) { return log.lsn == set.lsn + 1; });
+                    if (continuation == logs.rend()) throw Corrupt("checkpoint continuation log missing");
+                    log_floor = logs.size() - 1 - std::distance(logs.rbegin(), continuation);
+                }
                 checkpoint = Ref{set.lsn, {}, end}; segmented = std::move(set); continue;
             }
             const auto [lsn, id] = decode_reference(record.payload);

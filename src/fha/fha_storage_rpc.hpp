@@ -54,6 +54,8 @@ struct RpcReplicaOptions {
     // A fixed OS owner consistently selects token % connection_lanes.
     // More lanes reduce sharing but consume more sockets; valid range 1..64.
     unsigned connection_lanes = 8;
+    // Background checkpoint append only; normal/Paxos/log RPCs keep timeout_ms.
+    int checkpoint_timeout_ms = 500;
 };
 
 class RpcReplica final : public Replica {
@@ -61,6 +63,7 @@ public:
     explicit RpcReplica(const std::string& endpoint, int timeout_ms = 1000, std::uint64_t epoch = 0);
     RpcReplica(const std::string& endpoint, int timeout_ms, std::uint64_t epoch, RpcReplicaOptions options);
     ~RpcReplica() override;
+    BackgroundFactory background_factory() const override;
     RpcReplica(const RpcReplica&) = delete;
     RpcReplica& operator=(const RpcReplica&) = delete;
     void create(const std::string& id, std::uint64_t capacity) override;
@@ -73,6 +76,7 @@ public:
     void write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal = false) override;
     std::unique_ptr<PendingWrite> begin_write(const std::string&, std::uint64_t, std::string_view, bool, CompletionSignal&) override;
     std::unique_ptr<PendingWrite> begin_append(const std::string&, std::uint64_t, std::string_view, CompletionSignal&) override;
+    std::unique_ptr<PendingWrite> begin_checkpoint_write(const std::string&, std::uint64_t, std::string_view, CompletionSignal&) override;
     async::Task<void> create_async(std::string id, std::uint64_t capacity) override;
     async::Task<void> create_paxos_async(std::string id, std::uint64_t capacity) override;
     async::Task<View> read_async(std::string id) override;
@@ -84,7 +88,7 @@ public:
     async::Task<void> write_async(std::string id, std::uint64_t offset, std::string data, bool seal = false) override;
     async::Task<void> retire_journal_async(std::string id) override;
 private:
-    std::unique_ptr<PendingWrite> start_write(const std::string&, std::uint64_t, std::string_view, bool, CompletionSignal&, bool ordered);
+    std::unique_ptr<PendingWrite> start_write(const std::string&, std::uint64_t, std::string_view, bool, CompletionSignal&, bool ordered, bool checkpoint = false);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -78,6 +78,30 @@ void epoch_and_discovery_quorum() {
     unit::expect<Corrupt>([&] { cold.update({changed}); });
 }
 
+void background_snapshot_routes_remain_fixed() {
+    Directory d; std::vector<std::unique_ptr<Peer>> nodes;
+    std::array<std::string, 5> seeds;
+    for (unsigned i = 0; i < 5; ++i) { nodes.push_back(std::make_unique<Peer>(d.path / std::to_string(i))); seeds[i] = nodes.back()->endpoint; }
+    RoutedStorage storage(seeds, 1000);
+    const std::string id = "checkpoint-route"; const auto pg = metaspace::pg(id);
+    const auto stale_factory = storage.journal(0)->background_factory();
+    const std::vector<std::string> endpoints(seeds.begin(), seeds.end());
+    for (auto& node : nodes) { node->service.store().fence_pg(pg, 0, 19, 1, endpoints); node->service.store().fence_pg(pg, 0, 19, 0); }
+    storage.update({StorageRoute{pg, 19, false, seeds, {}}});
+    const auto current_factory = storage.journal(0)->background_factory();
+    std::atomic<bool> checked{false};
+    std::thread worker([&] {
+        try {
+            auto stale = stale_factory();
+            // Repeated calls must not learn a new route on just one position.
+            for (unsigned i = 0; i < 3; ++i) unit::expect<Conflict>([&] { stale->create_journal(id, 8192); });
+            auto current = current_factory(); current->create_journal(id, 8192); current->write(id, 0, "FJM1-current");
+            checked = current->read(id).data == "FJM1-current";
+        } catch (...) { checked = false; }
+    });
+    worker.join(); unit::check(checked.load(), "background replicas mixed route epochs or could not retry with fresh configuration");
+}
+
 // Hold a real RPC completion at the exact point where an owner can install
 // configuration while an operation is suspended. No disk timing assumptions.
 struct DelayedRoutePeer {
@@ -286,4 +310,4 @@ void moved_root_restart() {
     unit::expect<Conflict>([&] { restarted.voter(seeds[4])->write("seed-root", archived.data.size(), "bad"); });
 }
 }
-int main() { return unit::run({{"persistent metadata PG fencing", fence_restart}, {"epoch pin and route-discovery quorum", epoch_and_discovery_quorum}, {"async route pins epoch across validation", async_route_epoch_is_pinned}, {"explicit recovery probe and epoch", explicit_probe_bypasses_cooldown_and_pins_epoch}, {"archived root recovery probe and epoch", archived_root_probe_bypasses_validation_cooldown}, {"late async discovery preserves newer config", async_discovery_cannot_replace_newer_config}, {"moved old Root discovers new Root after restart", moved_root_restart}}); }
+int main() { return unit::run({{"background snapshot routes stay fixed", background_snapshot_routes_remain_fixed}, {"persistent metadata PG fencing", fence_restart}, {"epoch pin and route-discovery quorum", epoch_and_discovery_quorum}, {"async route pins epoch across validation", async_route_epoch_is_pinned}, {"explicit recovery probe and epoch", explicit_probe_bypasses_cooldown_and_pins_epoch}, {"archived root recovery probe and epoch", archived_root_probe_bypasses_validation_cooldown}, {"late async discovery preserves newer config", async_discovery_cannot_replace_newer_config}, {"moved old Root discovers new Root after restart", moved_root_restart}}); }

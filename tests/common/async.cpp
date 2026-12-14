@@ -162,8 +162,27 @@ void inbox_notifications_between_empty_check_and_wait() {
     inbox.wait(begin + std::chrono::milliseconds(5));
     check(std::chrono::steady_clock::now() >= begin + std::chrono::milliseconds(5), "pending token was not consumed");
 }
+void deadline_loop_wakes_for_completion() {
+    auto& loop = a::Loop::current(); loop.poll();
+    const auto now = std::chrono::steady_clock::now();
+    check(!loop.run_one_until(now), "empty expired owner wait dispatched a phantom node");
+    struct Node : a::Loop::Node {
+        bool ran = false;
+        std::thread::id owner = std::this_thread::get_id();
+        Node() { run = [](a::Loop::Node* p) noexcept {
+            auto& n = *static_cast<Node*>(p);
+            if (std::this_thread::get_id() != n.owner) std::terminate();
+            n.ran = true;
+        }; }
+    } node;
+    std::jthread completion([&] { loop.post(node); });
+    check(loop.run_one_until(now + std::chrono::seconds(2)) && node.ran, "deadline owner wait lost a completion");
+    completion.join();
+    check(!loop.run_one_until(std::chrono::steady_clock::now()), "completed node was dispatched twice");
+}
 }
 int main() { return unit::run({{"eager_move_errors_and_affinity", eager_move_errors_and_affinity},
+    {"deadline loop completion and owner affinity", deadline_loop_wakes_for_completion},
     {"foreign_notifications_and_abandoned_task_drain", foreign_notifications_and_abandoned_task_drain},
     {"concurrent_and_reentrant_loop", concurrent_and_reentrant_loop},
     {"idle_wait_does_not_busy_loop", idle_wait_does_not_busy_loop},

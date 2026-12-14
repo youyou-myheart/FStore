@@ -175,6 +175,18 @@ public:
                            const std::function<void()>& maintenance = {},
                            const std::function<void(const ControlCommand&)>& started = {});
 
+    struct CheckpointPlan {
+        ControlCommand command;
+        std::uint64_t capacity = 0, bytes = 0, covered_log_bytes = 0;
+        std::vector<std::string> parts, obsolete;
+        std::vector<Replica::BackgroundFactory> factories;
+    };
+    // Owner prepares durable staging references; the worker only writes immutable
+    // parts. Publication is owner-only after revalidating the leader generation.
+    CheckpointPlan prepare_checkpoint(std::uint64_t lsn, std::uint64_t bytes);
+    static void write_checkpoint(const CheckpointPlan&, const SnapshotSource&, const std::function<void()>& cancelled = {});
+    void publish_checkpoint(const CheckpointPlan&, SnapshotDigest);
+
     // Bounded owner-thread maintenance. Retries incomplete retirement on all
     // five current PG positions; no foreground append depends on GC success.
     unsigned collect_garbage(unsigned budget = 1, const std::function<void()>& maintenance = {});

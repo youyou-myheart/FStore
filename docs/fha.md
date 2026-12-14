@@ -89,7 +89,7 @@ Prepare 必须保留最高已接受值。读取状态已经带回长度，无须
 | `CheckReadLease()` | 本地检查 leader、有效读 Lease 和 FSM 已追平，返回 `(config_epoch, slot)` |
 | `ValidateReadLease(term)` | 读后再次检查 leader、有效 Lease、FSM 已追平及 term 不变 |
 | `ReadBarrier()` | 兼容旧调用名，只做 `CheckReadLease()`，不发 RPC、不写日志 |
-| `Checkpoint()` | 持久保存当前 FSM 及精确 applied LSN；需要 leader |
+| `CheckpointAsync()` / `Checkpoint()` | 持久保存当前 FSM 及精确 applied LSN；需要 leader，后者为同步封装 |
 | `GetState()` | 查询本地角色和 applied LSN，仅用于诊断 |
 
 ```cpp
@@ -251,7 +251,7 @@ V5/V6 按显式提交水位计算前缀，旧格式仍读取 quorum；单个副�
 
 上述 `ProgressLease` 是 follower 的故障检测窗口，不授权读。独立的 `LeaderLease` 只在日志 quorum 持久化后授予 leader 本地强读权限，默认协议窗口 500 ms；leader 失效或窗口过期后拒绝强读。新候选封存前驱后还须等待 1 s 排空旧读 Lease，才能服务。检测超时可能误判，安全性依赖 Paxos、封存以及读 Lease 的时钟约束。1 s 检测阈值不是接管完成时间上限。维护任务执行完成后等待配置间隔，慢 I/O 会拉长实际心跳周期；慢到耗尽读 Lease 时不会降级返回旧数据。
 
-自动模式默认单次存储 RPC 超时 100 ms，并要求它不超过选举超时的十分之一，避免少数故障节点反复消耗整个检测窗口。一次激活开始时探测可用副本，前驱恢复、checkpoint 和日志复制、Activation/Ready 发布沿用本次可用集合，法定票数仍固定为 3，避免每复制一条记录都重复等待同一故障节点。这个探测集合只用于固定物理布局；动态 PG 路由按每个 Chunk 独立访问五个位置，避免把某个 PG 的故障位置套用到其他 PG。当前 Chunk 的失败位置仍持续排除，新 Chunk 才重新尝试配置中的五个位置。
+自动模式默认普通存储 RPC 超时 100 ms，并要求它不超过选举超时的十分之一，避免少数故障节点反复消耗整个检测窗口。一次激活开始时探测可用副本，前驱恢复、checkpoint 和日志复制、Activation/Ready 发布沿用本次可用集合，法定票数仍固定为 3，避免每复制一条记录都重复等待同一故障节点。这个探测集合只用于固定物理布局；动态 PG 路由按每个 Chunk 独立访问五个位置，避免把某个 PG 的故障位置套用到其他 PG。当前 Chunk 的失败位置仍持续排除，新 Chunk 才重新尝试配置中的五个位置。
 
 `status` 输出观察到的任期、日志序号/长度、无进度时间、剩余检测窗口、最后错误、自动选举计数，以及 `fsm_enabled`、`last_applied`。主节点成功写心跳后直接用本地缓存的已确认尾部更新这些指标。follower 在上述待激活场景可以只观察进度，其余追尾错误及 apply 失败不会据此续期。
 
@@ -272,7 +272,9 @@ V5/V6 按显式提交水位计算前缀，旧格式仍读取 quorum；单个副�
 
 新 Manifest 的头部保留前驱 ID，完成激活后，恢复只使用当前任期复制好的 checkpoint 和日志，不再递归重读前驱历史。这固定了接管时选定的日志边界，避免旧任期隐藏在少数副本上的未确认尾部后来重新出现、改变已经应用的历史。若候选在写出 Activation 前崩溃，接管者忽略未完成的复制，继续恢复前驱；follower 必须看到多数派 Activation 或带确认含义的 Ready，才应用新任期的数据。旧格式 Manifest 可以在接管时恢复并转换为新任期，但不能直接作为新 FSM 的实时追尾格式。
 
-checkpoint 数据先在多数派持久化并封存，再向 Manifest 发布引用。其 LSN 必须等于调用方当前已应用的日志尾部。日志满时滚动新 Chunk；引用必须先于其中的数据写入。
+Checkpoint 的分块发送、本地批次落盘、并发限制和独立 RPC 预算见 [Checkpoint I/O](checkpoint-io.md)。
+
+checkpoint 数据先在多数派持久化并封存，再向 Manifest 发布引用。其 LSN 等于开始切换 KV 代际时已应用的日志尾部；后台上传期间允许继续提交后续 LSN。日志满时滚动新 Chunk；引用必须先于其中的数据写入。
 
 `status.leader` 只是本地角色观察，`lease_remaining_ms` 仍表示进度检测窗口，都不能替代读授权。`LocalGet` 明确提供允许陈旧结果的本地读取；Blob 默认查询使用 `LeaderLease`，不使用 follower 的剩余检测时间授权读取。续约失败或 apply 失败立即撤销授权；仅仅时间到期会拒绝读，但不必立即把诊断角色改为 follower。
 
@@ -290,6 +292,7 @@ meta_endpoints: "10.0.0.4:8080"
 meta_endpoints: "10.0.0.5:8080"
 capacity: 8388608
 rpc_timeout_ms: 100
+checkpoint_rpc_timeout_ms: 500
 heartbeat_interval_ms: 100
 election_timeout_ms: 1000
 automatic_election: true
@@ -336,7 +339,7 @@ shards { id: 2 root_chunk_id: "paxos-shard-2" buckets { begin: 512 end: 1024 } }
 
 - 每个 Root 固定五个投票副本，正常提交与接管需三个；通过终止转移记录切换到新的五成员 Root。变更需至少三个保留且未被排除的旧成员确认；新配置准备与启用需三个有创建保护的副本，首次部署 bootstrap 仍需五个。变更计票按成员身份映射，follower 重试不会主动竞选。
 - 每个 metadata Chunk 最大 8 MiB；Log 滚动，Manifest 接近容量时切换世代，PaxosRoot 与 Manifest 历史仍没有压缩。
-- FSM Checkpoint 流式写入最多 4096 段；恢复仍拼装完整镜像，KvFsm 仍为 64 桶内存有序表，分桶不会消除总内存容量上限。
+- FSM Checkpoint 流式写入最多 4096 段，KvFsm 使用流式恢复；在线快照采用两代 64 桶内存有序表与删除墓碑，仍受总内存容量上限约束。
 - 未完成激活的前驱链最多 64 层；已完成快照覆盖的日志、旧快照和已物化前驱的数据可回收。协议 Manifest/Root、回收标记及未引用的失败候选 Manifest 仍保留。
 - Blob 序号、清单和游标已随 FHA 自动选主恢复；没有业务 SDK 主节点重定向或在线桶布局变更；投票成员可通过 ChangeMember RPC/CLI 显式变更。
 - FileReplica 已缓存 FD/尾部，Journal 并行提交 quorum，follower 增量追尾，业务写合并心跳。仍存在存储互斥锁、串行控制 RPC，未实现跨 RPC propose 合并或无锁 KV。

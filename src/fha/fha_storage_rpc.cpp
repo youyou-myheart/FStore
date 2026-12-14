@@ -552,8 +552,11 @@ void MetaService::InstallRoot(google::protobuf::RpcController* c, const wire::In
 }
 
 struct RpcReplica::Impl {
+    const std::string endpoint;
+    const RpcReplicaOptions options;
     const std::uint64_t epoch;
     const int timeout;
+    const int checkpoint_timeout;
     brpc::Channel channel;
     wire::MetaChunkService_Stub stub{&channel};
     std::atomic<std::int64_t> retry_after_ns{0};
@@ -573,20 +576,30 @@ struct RpcReplica::Impl {
     struct WriteCall final : PendingWrite, google::protobuf::Closure {
         Impl& owner; CompletionSignal& signal;
         wire::WriteRequest request; wire::WriteResponse response; brpc::Controller call;
-        std::atomic<bool> done{false}; bool started = false;
+        std::atomic<bool> done{false}; bool started = false, checkpoint = false;
         WriteCall(Impl& transport, CompletionSignal& completion) : owner(transport), signal(completion) {}
         ~WriteCall() override { if (started) brpc::Join(call.call_id()); }
         void Run() override { done.store(true, std::memory_order_release); signal.notify(); }
         bool ready() const override { return done.load(std::memory_order_acquire); }
-        void finish() override { brpc::Join(call.call_id()); owner.after(call); check_response(call, response); }
+        void finish() override {
+            brpc::Join(call.call_id());
+            // Snapshot lanes retire their own failed position. A background
+            // deadline must not put unrelated heartbeat/log owners on this
+            // endpoint into the one-second foreground transport cooldown.
+            if (!checkpoint) owner.after(call);
+            check_response(call, response);
+        }
     };
 
-    Impl(const std::string& endpoint, int timeout_ms, std::uint64_t e, RpcReplicaOptions transport) : epoch(e), timeout(timeout_ms) {
+    Impl(const std::string& endpoint, int timeout_ms, std::uint64_t e, RpcReplicaOptions transport)
+        : endpoint(endpoint), options(transport), epoch(e), timeout(timeout_ms), checkpoint_timeout(transport.checkpoint_timeout_ms) {
         if (endpoint.empty() || endpoint.size() > 1024 || endpoint.find('\0') != std::string::npos || timeout_ms <= 0) {
             throw std::invalid_argument("invalid metadata endpoint or timeout");
         }
         if (!transport.connection_lanes || transport.connection_lanes > 64)
             throw std::invalid_argument("metadata connection lanes must be 1..64");
+        if (checkpoint_timeout <= 0 || checkpoint_timeout > 60000)
+            throw std::invalid_argument("checkpoint RPC timeout must be 1..60000 ms");
         brpc::ChannelOptions options;
         options.protocol = brpc::PROTOCOL_BAIDU_STD;
         // Bound persistent connections per endpoint, sharing a lane among
@@ -610,6 +623,11 @@ RpcReplica::RpcReplica(const std::string& endpoint, int timeout_ms, std::uint64_
 RpcReplica::RpcReplica(const std::string& endpoint, int timeout_ms, std::uint64_t epoch, RpcReplicaOptions options)
     : impl_(std::make_unique<Impl>(endpoint, timeout_ms, epoch, options)) {}
 RpcReplica::~RpcReplica() = default;
+Replica::BackgroundFactory RpcReplica::background_factory() const {
+    return [endpoint = impl_->endpoint, timeout = impl_->timeout, epoch = impl_->epoch, options = impl_->options] {
+        return std::make_shared<RpcReplica>(endpoint, timeout, epoch, options);
+    };
+}
 
 void RpcReplica::create(const std::string& id, std::uint64_t capacity) { return create_async(id, capacity).get(); }
 async::Task<void> RpcReplica::create_async(std::string id, std::uint64_t capacity) {
@@ -743,9 +761,11 @@ std::unique_ptr<PendingWrite> RpcReplica::begin_append(const std::string& id, st
     return start_write(id, offset, data, false, signal, true);
 }
 std::unique_ptr<PendingWrite> RpcReplica::start_write(const std::string& id, std::uint64_t offset,
-                                                      std::string_view data, bool seal, CompletionSignal& signal, bool ordered) {
+                                                      std::string_view data, bool seal, CompletionSignal& signal, bool ordered, bool checkpoint) {
     valid_id(id); valid_write(offset, data.size(), data); impl_->before();
     auto pending = std::make_unique<Impl::WriteCall>(*impl_, signal);
+    pending->checkpoint = checkpoint;
+    if (checkpoint) pending->call.set_timeout_ms(impl_->checkpoint_timeout);
     auto& request = pending->request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id);
     request.set_offset(offset); request.set_length(data.size()); request.set_seal(seal);
@@ -754,6 +774,12 @@ std::unique_ptr<PendingWrite> RpcReplica::start_write(const std::string& id, std
     pending->started = true;
     impl_->stub.Write(&pending->call, &request, &pending->response, pending.get());
     return pending;
+}
+
+std::unique_ptr<PendingWrite> RpcReplica::begin_checkpoint_write(const std::string& id, std::uint64_t offset,
+                                                               std::string_view data, CompletionSignal& signal) {
+    if (data.size() > 128 * 1024) throw std::invalid_argument("checkpoint write exceeds 128 KiB I/O quantum");
+    return start_write(id, offset, data, false, signal, false, true);
 }
 
 void RpcReplica::write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) { return write_async(id, offset, std::string(data), seal).get(); }

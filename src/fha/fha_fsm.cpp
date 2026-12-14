@@ -326,10 +326,96 @@ struct KvFsm::OrderedCursor {
     }
 };
 
+// Merge generations without materializing a global view. Active values and
+// tombstones always shadow the immutable generation, in either scan direction.
+struct KvFsm::MergedCursor {
+    OrderedCursor active;
+    std::optional<OrderedCursor> old;
+    const KvFsm& fsm;
+    bool reverse;
+    MergedCursor(const KvFsm& state, std::string_view prefix = {},
+        std::optional<std::string_view> after = {}, std::optional<std::string_view> start = {},
+        std::optional<std::string_view> end = {}, bool backwards = false)
+        : active(state.buckets_, prefix, after, start, end, backwards), fsm(state), reverse(backwards) {
+        if (fsm.frozen_) old.emplace(fsm.frozen_->buckets_, prefix, after, start, end, backwards);
+        skip();
+    }
+    void skip() {
+        while (old && !old->empty()) {
+            const auto& key = old->front().first; const auto i = bucket_index(key);
+            if (!fsm.buckets_[i].contains(key) && !fsm.tombstones_[i].contains(key)) break;
+            old->advance();
+        }
+    }
+    bool use_old() const {
+        return old && !old->empty() && (active.empty() ||
+            (reverse ? old->front().first > active.front().first : old->front().first < active.front().first));
+    }
+    bool empty() const { return active.empty() && (!old || old->empty()); }
+    const Values::value_type& front() const { return use_old() ? old->front() : active.front(); }
+    void advance() { if (use_old()) old->advance(); else active.advance(); skip(); }
+};
+
+const std::string* KvFsm::lookup(std::string_view key) const {
+    const auto i = bucket_index(key);
+    const auto found = buckets_[i].find(key);
+    if (found != buckets_[i].end()) return &found->second;
+    if (!frozen_ || tombstones_[i].contains(key)) return nullptr;
+    const auto old = frozen_->buckets_[i].find(key);
+    return old == frozen_->buckets_[i].end() ? nullptr : &old->second;
+}
+void KvFsm::account_remove(std::string_view key, std::string_view value) {
+    --size_; key_bytes_ -= key.size(); value_bytes_ -= value.size();
+    if (dedup_key(key)) { --dedup_keys_; dedup_bytes_ -= key.size() + value.size(); }
+}
+void KvFsm::account_add(std::string_view key, std::string_view value) {
+    ++size_; key_bytes_ += key.size(); value_bytes_ += value.size();
+    if (dedup_key(key)) { ++dedup_keys_; dedup_bytes_ += key.size() + value.size(); }
+}
+std::uint64_t KvFsm::snapshot_bytes() const { check_owner(); return 28 + last_command_.size() + 8 * size_ + key_bytes_ + value_bytes_; }
+SnapshotSource KvFsm::freeze_snapshot() {
+    check_owner();
+    if (frozen_) throw Conflict("previous checkpoint generation is still retained");
+    auto old = std::make_unique<KvFsm>();
+    old->last_command_ = last_command_; // Allocate before the atomic generation switch.
+    old->last_applied_ = last_applied_; old->size_ = size_;
+    old->key_bytes_ = key_bytes_; old->value_bytes_ = value_bytes_;
+    old->dedup_keys_ = dedup_keys_; old->dedup_bytes_ = dedup_bytes_;
+    old->physical_bytes_ = physical_bytes_;
+    SnapshotSource source = [view = old.get()](const SnapshotSink& sink) { view->snapshot_unchecked(sink); };
+    old->buckets_.swap(buckets_); frozen_ = std::move(old);
+    physical_bytes_ = 0; merge_bucket_ = 0; frozen_reading_ = true;
+    return source;
+}
+void KvFsm::finish_snapshot() { check_owner(); frozen_reading_ = false; }
+bool KvFsm::snapshot_pending() const { check_owner(); return bool(frozen_); }
+bool KvFsm::merge_snapshot(std::size_t budget) {
+    check_owner();
+    if (!frozen_) return true;
+    if (frozen_reading_) return false;
+    std::uint64_t moved_bytes = 0;
+    while (merge_bucket_ < bucket_count) {
+        auto& old = frozen_->buckets_[merge_bucket_];
+        if (old.empty()) { ++merge_bucket_; continue; }
+        if (!budget--) return false;
+        auto it = old.begin(); const auto charge = estimated_entry_overhead + it->first.size() + it->second.size();
+        if (moved_bytes >= 256 * 1024) return false;
+        moved_bytes += charge;
+        auto& active = buckets_[merge_bucket_]; auto& tombs = tombstones_[merge_bucket_];
+        const auto tomb = tombs.find(it->first);
+        frozen_->physical_bytes_ -= charge;
+        if (tomb != tombs.end()) {
+            physical_bytes_ -= estimated_entry_overhead + tomb->size(); tombs.erase(tomb); old.erase(it);
+        } else if (active.contains(it->first)) old.erase(it);
+        else { active.insert(old.extract(it)); physical_bytes_ += charge; }
+    }
+    frozen_.reset(); return true;
+}
+
 KvFsm::KvFsm() : owner_(std::this_thread::get_id()) {}
 KvFsm::~KvFsm() {
     // Every bucket and its nodes must be destroyed on the allocating owner.
-    if (std::this_thread::get_id() != owner_) std::terminate();
+    if (std::this_thread::get_id() != owner_ || frozen_reading_) std::terminate();
 }
 void KvFsm::check_owner() const {
     if (std::this_thread::get_id() != owner_) throw Conflict("FSM must execute on its owner OS thread");
@@ -339,7 +425,7 @@ void KvFsm::validate(std::string_view command) const { check_owner(); validate_s
 KvFsm::Capacity KvFsm::capacity() const {
     check_owner();
     return {size_, key_bytes_, value_bytes_, dedup_keys_, dedup_bytes_,
-            key_bytes_ + value_bytes_ + size_ * estimated_entry_overhead, last_command_.size()};
+            physical_bytes_ + (frozen_ ? frozen_->physical_bytes_ : 0), last_command_.size()};
 }
 std::uint64_t KvFsm::reservation(std::string_view command, bool pending) const {
     check_owner();
@@ -347,6 +433,8 @@ std::uint64_t KvFsm::reservation(std::string_view command, bool pending) const {
     std::uint64_t added = 0, removed = 0;
     for (const auto& op : decoded.entries()) {
         if (!op.deleted) added += estimated_entry_overhead + op.key.size() + op.value.size();
+        else if (frozen_ && frozen_->buckets_[bucket_index(op.key)].contains(op.key) &&
+                 !tombstones_[bucket_index(op.key)].contains(op.key)) added += estimated_entry_overhead + op.key.size();
         if (!pending) {
             const auto& bucket = buckets_[bucket_index(op.key)];
             if (const auto found = bucket.find(op.key); found != bucket.end())
@@ -368,7 +456,7 @@ void KvFsm::load_watch_index() {
     if (watch_loaded_) return;
     std::deque<std::pair<std::uint64_t, std::uint64_t>> rebuilt; std::uint64_t bytes = 0;
     const std::string prefix = std::string(watch_root) + "events/";
-    OrderedCursor cursor(buckets_, prefix);
+    MergedCursor cursor(*this, prefix);
     while (!cursor.empty()) {
         const auto& entry = cursor.front(); const auto revision = watch_number(std::string_view(entry.first).substr(prefix.size()));
         rebuilt.emplace_back(revision, entry.first.size()+entry.second.size()); bytes += rebuilt.back().second;
@@ -389,18 +477,30 @@ void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
     // and its rollback bookkeeping are only needed by watched/batch commands.
     if (!decoded.watch && !decoded.is_batch) {
         std::string retry(command);
-        auto& bucket = buckets_[bucket_index(decoded.single.key)];
+        const auto index = bucket_index(decoded.single.key);
+        auto& bucket = buckets_[index];
         const auto existing = bucket.find(decoded.single.key);
         std::string value(decoded.single.value);
         if (existing == bucket.end()) {
-            bucket.emplace(std::string(decoded.single.key), std::move(value)); ++size_;
-            key_bytes_ += decoded.single.key.size(); value_bytes_ += decoded.single.value.size();
-            if (dedup_key(decoded.single.key)) { ++dedup_keys_; dedup_bytes_ += decoded.single.key.size() + decoded.single.value.size(); }
-        }
-        else {
+            const auto* prior = frozen_ ? lookup(decoded.single.key) : nullptr;
+            // Allocate first; an old-generation value remains immutable.
+            bucket.emplace(std::string(decoded.single.key), std::move(value));
+            if (prior) {
+                value_bytes_ = value_bytes_ - prior->size() + decoded.single.value.size();
+                if (dedup_key(decoded.single.key)) dedup_bytes_ = dedup_bytes_ - prior->size() + decoded.single.value.size();
+            } else account_add(decoded.single.key, decoded.single.value);
+            physical_bytes_ += estimated_entry_overhead + decoded.single.key.size() + decoded.single.value.size();
+        } else {
             value_bytes_ = value_bytes_ - existing->second.size() + value.size();
             if (dedup_key(existing->first)) dedup_bytes_ = dedup_bytes_ - existing->second.size() + value.size();
+            physical_bytes_ = physical_bytes_ - existing->second.size() + value.size();
             existing->second.swap(value);
+        }
+        if (frozen_) {
+            auto& tombs = tombstones_[index];
+            if (const auto tomb = tombs.find(decoded.single.key); tomb != tombs.end()) {
+                physical_bytes_ -= estimated_entry_overhead + tomb->size(); tombs.erase(tomb);
+            }
         }
         last_command_.swap(retry); last_applied_ = lsn; return;
     }
@@ -453,42 +553,57 @@ void KvFsm::apply(std::uint64_t lsn, std::string_view command) {
         // live state. All maps use the same allocator and nonthrowing byte
         // comparator: node transfer and string swap below cannot allocate.
         Buckets replacements;
-        for (const auto& operation : decoded.entries()) {
-            if (!operation.deleted) {
-                auto& bucket = replacements[bucket_index(operation.key)];
-                bucket.emplace_hint(bucket.end(), std::string(operation.key), std::string(operation.value));
+        std::optional<Tombstones> deleted;
+        if (frozen_) deleted.emplace();
+        for (const auto& op : decoded.entries()) {
+            const auto i = bucket_index(op.key);
+            if (!op.deleted) replacements[i].emplace(std::string(op.key), std::string(op.value));
+            else if (frozen_ && frozen_->buckets_[i].contains(op.key) && !tombstones_[i].contains(op.key))
+                (*deleted)[i].emplace(op.key);
+        }
+        for (const auto& op : decoded.entries()) if (op.deleted) {
+            const auto i = bucket_index(op.key); auto& bucket = buckets_[i]; auto& tombs = tombstones_[i];
+            const auto found = bucket.find(op.key);
+            const auto* prior = found != bucket.end() ? &found->second : frozen_ ? lookup(op.key) : nullptr;
+            if (prior) account_remove(op.key, *prior);
+            if (found != bucket.end()) {
+                physical_bytes_ -= estimated_entry_overhead + found->first.size() + found->second.size(); bucket.erase(found);
+            }
+            if (deleted) if (const auto tomb = (*deleted)[i].find(op.key); tomb != (*deleted)[i].end()) {
+                physical_bytes_ += estimated_entry_overhead + tomb->size(); tombs.insert((*deleted)[i].extract(tomb));
             }
         }
-        // All allocations are complete before either erasing or replacing live keys.
-        for (const auto& operation : decoded.entries()) {
-            if (operation.deleted) {
-                auto& bucket = buckets_[bucket_index(operation.key)];
-                const auto found = bucket.find(operation.key);
-                if (found != bucket.end()) {
-                    key_bytes_ -= found->first.size(); value_bytes_ -= found->second.size();
-                    if (dedup_key(found->first)) { --dedup_keys_; dedup_bytes_ -= found->first.size() + found->second.size(); }
-                    bucket.erase(found); --size_;
-                }
-            }
-        }
+        // Keep grouped bucket traversal and the one-lookup overwrite path.
+        // Ordinary batches should not pay another map lookup for layering.
         for (std::size_t i = 0; i < bucket_count; ++i) {
-            auto& staged = replacements[i]; auto& bucket = buckets_[i];
+            auto& bucket = buckets_[i]; auto& staged = replacements[i]; auto& tombs = tombstones_[i];
             for (auto current = staged.begin(); current != staged.end();) {
                 const auto existing = bucket.find(current->first);
                 if (existing != bucket.end()) {
                     value_bytes_ = value_bytes_ - existing->second.size() + current->second.size();
-                    if (dedup_key(existing->first)) dedup_bytes_ = dedup_bytes_ - existing->second.size() + current->second.size();
-                    existing->second.swap(current->second);
-                    ++current;
+                    physical_bytes_ = physical_bytes_ - existing->second.size() + current->second.size();
+                    if (dedup_key(current->first)) dedup_bytes_ = dedup_bytes_ - existing->second.size() + current->second.size();
+                    existing->second.swap(current->second); ++current;
                 } else {
-                    key_bytes_ += current->first.size(); value_bytes_ += current->second.size();
-                    if (dedup_key(current->first)) { ++dedup_keys_; dedup_bytes_ += current->first.size() + current->second.size(); }
-                    auto next = current++;
-                    bucket.insert(staged.extract(next)); ++size_;
+                    const std::string* prior = nullptr;
+                    if (frozen_ && !tombs.contains(current->first)) {
+                        const auto old = frozen_->buckets_[i].find(current->first);
+                        if (old != frozen_->buckets_[i].end()) prior = &old->second;
+                    }
+                    if (prior) {
+                        value_bytes_ = value_bytes_ - prior->size() + current->second.size();
+                        if (dedup_key(current->first)) dedup_bytes_ = dedup_bytes_ - prior->size() + current->second.size();
+                    } else account_add(current->first, current->second);
+                    if (frozen_) if (const auto tomb = tombs.find(current->first); tomb != tombs.end()) {
+                        physical_bytes_ -= estimated_entry_overhead + tomb->size(); tombs.erase(tomb);
+                    }
+                    physical_bytes_ += estimated_entry_overhead + current->first.size() + current->second.size();
+                    const auto next = current++; bucket.insert(staged.extract(next));
                 }
             }
         }
     }
+
     last_command_.swap(retry);
     last_applied_ = lsn;
     if (decoded.watch) { while (prune--) watch_index_.pop_front(); watch_bytes_ = history_bytes; }
@@ -503,6 +618,10 @@ std::string KvFsm::snapshot() const {
 
 void KvFsm::snapshot_to(const SnapshotSink& sink) const {
     check_owner();
+    snapshot_unchecked(sink);
+}
+
+void KvFsm::snapshot_unchecked(const SnapshotSink& sink) const {
     std::uint32_t checksum = ~0U;
     const auto emit = [&](std::string_view bytes) {
         while (!bytes.empty()) {
@@ -513,7 +632,7 @@ void KvFsm::snapshot_to(const SnapshotSink& sink) const {
     };
     std::string header(snapshot_magic); put64(header, last_applied_); put64(header, size_);
     put32(header, last_command_.size()); emit(header); emit(last_command_);
-    for (OrderedCursor cursor(buckets_); !cursor.empty(); cursor.advance()) {
+    for (MergedCursor cursor(*this); !cursor.empty(); cursor.advance()) {
         const auto& [key, value] = cursor.front();
         std::string sizes; put32(sizes, key.size()); put32(sizes, value.size()); emit(sizes); emit(key); emit(value);
     }
@@ -536,10 +655,12 @@ void KvFsm::restore(std::uint64_t lsn, std::string_view snapshot_bytes) {
 
 void KvFsm::restore_from(std::uint64_t lsn, std::uint64_t bytes, const SnapshotSource& source) {
     check_owner();
+    if (frozen_reading_) throw Conflict("cannot restore while checkpoint reader is active");
+    while (!merge_snapshot(4096)) {}
     if (lsn == 0 && bytes == 0) {
         source([](std::string_view part) { if (!part.empty()) throw Corrupt("nonempty initial checkpoint"); });
         for (auto& bucket : buckets_) bucket.clear();
-        size_ = 0; key_bytes_ = value_bytes_ = dedup_keys_ = dedup_bytes_ = 0;
+        physical_bytes_ = 0; size_ = 0; key_bytes_ = value_bytes_ = dedup_keys_ = dedup_bytes_ = 0;
         last_command_.clear(); last_applied_ = 0; watch_index_.clear(); watch_loaded_ = false; watch_bytes_ = 0;
         return;
     }
@@ -619,6 +740,7 @@ void KvFsm::restore_from(std::uint64_t lsn, std::uint64_t bytes, const SnapshotS
     }
     watch_index_.clear(); watch_loaded_ = false; watch_bytes_ = 0;
     buckets_.swap(restored);
+    physical_bytes_ = count * estimated_entry_overhead + keys_bytes + values_bytes;
     size_ = count; key_bytes_ = keys_bytes; value_bytes_ = values_bytes; dedup_keys_ = dedup_keys; dedup_bytes_ = dedup_bytes;
     last_command_.swap(retry); last_applied_ = lsn;
 }
@@ -626,10 +748,16 @@ void KvFsm::restore_from(std::uint64_t lsn, std::uint64_t bytes, const SnapshotS
 std::uint64_t KvFsm::last_applied() const { check_owner(); return last_applied_; }
 std::optional<std::string> KvFsm::get(std::string_view key) const {
     check_owner();
-    const auto& bucket = buckets_[bucket_index(key)];
+    // Keep the ordinary read on the original one-tree path. Only a miss in
+    // the writable generation needs to inspect checkpoint state.
+    const auto index = bucket_index(key);
+    const auto& bucket = buckets_[index];
     const auto found = bucket.find(key);
-    if (found == bucket.end()) return std::nullopt;
-    return found->second;
+    if (found != bucket.end()) return found->second;
+    if (!frozen_ || tombstones_[index].contains(key)) return std::nullopt;
+    const auto& old = frozen_->buckets_[index];
+    const auto prior = old.find(key);
+    return prior == old.end() ? std::nullopt : std::optional<std::string>(prior->second);
 }
 std::vector<SetEntry> KvFsm::scan(std::string_view prefix, std::optional<std::string_view> start_after,
                                  std::size_t limit, std::size_t max_bytes, bool* has_more,
@@ -640,17 +768,21 @@ std::vector<SetEntry> KvFsm::scan(std::string_view prefix, std::optional<std::st
     if (has_more) *has_more = false;
     if (!limit || !max_bytes) return result;
     result.reserve(std::min(limit, size_));
-    OrderedCursor cursor(buckets_, prefix, start_after, start, end, reverse);
-    std::size_t used = 0;
-    while (!cursor.empty() && result.size() < limit) {
-        const auto& current = cursor.front();
-        const auto bytes = current.first.size() + current.second.size() + 16;
-        if (!result.empty() && (used >= max_bytes || bytes > max_bytes - used)) break;
-        result.push_back({current.first, current.second});
-        used += bytes;
-        cursor.advance();
+    const auto consume = [&](auto& cursor) {
+        std::size_t used = 0;
+        while (!cursor.empty() && result.size() < limit) {
+            const auto& current = cursor.front();
+            const auto bytes = current.first.size() + current.second.size() + 16;
+            if (!result.empty() && (used >= max_bytes || bytes > max_bytes - used)) break;
+            result.push_back({current.first, current.second}); used += bytes; cursor.advance();
+        }
+        if (has_more) *has_more = !cursor.empty();
+    };
+    if (frozen_) {
+        MergedCursor cursor(*this, prefix, start_after, start, end, reverse); consume(cursor);
+    } else {
+        OrderedCursor cursor(buckets_, prefix, start_after, start, end, reverse); consume(cursor);
     }
-    if (has_more) *has_more = !cursor.empty();
     return result;
 }
 std::size_t KvFsm::size() const { check_owner(); return size_; }
@@ -658,6 +790,9 @@ std::array<std::size_t, KvFsm::bucket_count> KvFsm::bucket_sizes() const {
     check_owner();
     std::array<std::size_t, bucket_count> result{};
     for (std::size_t i = 0; i < bucket_count; ++i) result[i] = buckets_[i].size();
+    if (frozen_) for (std::size_t i = 0; i < bucket_count; ++i)
+        for (const auto& [key, value] : frozen_->buckets_[i])
+            if (!buckets_[i].contains(key) && !tombstones_[i].contains(key)) ++result[i];
     return result;
 }
 

@@ -125,6 +125,10 @@ public:
                                std::size_t limit, std::size_t max_bytes = SIZE_MAX, bool* has_more = nullptr) const;
     // Persists the current FSM snapshot and its exact applied LSN.
     void snapshot();
+    async::Task<void> snapshot_async();
+    // Owner-loop bounded reclamation and follower completion polling.
+    bool maintain_checkpoint();
+    bool checkpoint_pending() const;
     unsigned collect_garbage(unsigned budget = 1);
     bool checkpoint_due() const;
     // Legacy opaque operations are rejected when an FSM is attached.
@@ -135,6 +139,7 @@ public:
     bool has_kv_fsm() const;
 
 private:
+    void snapshot_legacy();
     void rotate_if_needed();
     std::unique_ptr<PaxosRoot> prepare_destination(const MembershipChange& change);
     void finish_change(const MembershipChange& change, std::unique_ptr<PaxosRoot> next = nullptr);

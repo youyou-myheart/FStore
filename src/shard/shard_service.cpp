@@ -154,6 +154,11 @@ control::Config validate_control_config(control::Config config) {
         config.set_rpc_timeout_ms(config.automatic_election() ? std::min(100u, config.heartbeat_interval_ms()) : 1000);
     }
     if (!config.rpc_timeout_ms() || config.rpc_timeout_ms() > 60000) throw std::invalid_argument("FHA RPC timeout must be 1..60000 ms");
+    if (!config.has_checkpoint_rpc_timeout_ms())
+        config.set_checkpoint_rpc_timeout_ms(std::min(500u, config.election_timeout_ms() / 2));
+    if (!config.checkpoint_rpc_timeout_ms() || config.checkpoint_rpc_timeout_ms() > 60000 ||
+        (config.automatic_election() && config.checkpoint_rpc_timeout_ms() > config.election_timeout_ms() / 2))
+        throw std::invalid_argument("checkpoint RPC budget must be positive and <= election timeout / 2");
     if (config.automatic_election() && config.rpc_timeout_ms() > config.election_timeout_ms() / 10) {
         throw std::invalid_argument("automatic FHA election requires RPC timeout <= election timeout / 10");
     }
@@ -262,6 +267,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
         google::protobuf::Message* output = nullptr;
         void (*reply)(Job&) = nullptr;
         rpc::Completion completion;
+        const Impl* service = nullptr;
 
         std::mutex mutex;
         std::condition_variable changed;
@@ -518,7 +524,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
                         value = co_await db->GetAsync(std::string(job.data), {kv::ReadConsistency::Local}); job.lsn = db->GetState().last_applied; break;
                     case Operation::Snapshot:
                         if (!db) throw Conflict("KV Checkpoint requires kv_fsm:true");
-                        db->Checkpoint(); job.lsn = db->GetState().last_applied; break;
+                        co_await db->CheckpointAsync(); job.lsn = instance.status().local_checkpoint_lsn; break;
                     case Operation::PutKV:
                         if (!catalog) throw Conflict("KV API requires a business shard");
                         kv_written = co_await catalog->put_kv_async(*static_cast<const meta_wire::KVPutRequest*>(job.blob_request));
@@ -647,7 +653,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
         }
         void maintain(Instance& instance, Runtime& runtime) {
             refresh_routes();
-            const auto interval = std::chrono::milliseconds(config.heartbeat_interval_ms());
+            const auto interval = std::chrono::milliseconds(instance.checkpoint_pending() ? std::min(100u, config.heartbeat_interval_ms()) : config.heartbeat_interval_ms());
             if (provisioning.load()) { runtime.next_tick = Clock::now() + interval; return; }
             if (parent.authorized && !parent.authorized()) {
                 // Fence locally before attempting the terminal log record;
@@ -712,11 +718,12 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 std::array<std::string, 5> members;
                 std::copy(config.meta_endpoints().begin(), config.meta_endpoints().end(), members.begin());
                 std::optional<fha::RoutedStorage> routed;
+                fha::RpcReplicaOptions transport; transport.checkpoint_timeout_ms = config.checkpoint_rpc_timeout_ms();
                 if (store && parent.role != ServiceRole::LegacyCombined) {
-                    routed.emplace(members, config.rpc_timeout_ms()); routing = &*routed; refresh_routes();
+                    routed.emplace(members, config.rpc_timeout_ms(), transport); routing = &*routed; refresh_routes();
                 }
                 std::vector<std::shared_ptr<Replica>> replicas;
-                for (const auto& endpoint : config.meta_endpoints()) replicas.push_back(routing ? routing->voter(endpoint) : std::make_shared<RpcReplica>(endpoint, config.rpc_timeout_ms()));
+                for (const auto& endpoint : config.meta_endpoints()) replicas.push_back(routing ? routing->voter(endpoint) : std::make_shared<RpcReplica>(endpoint, config.rpc_timeout_ms(), 0, transport));
                 std::unique_ptr<Fsm> fsm;
                 if (config.kv_fsm()) fsm = std::make_unique<KvFsm>();
                 Instance instance(std::move(replicas), spec.root_chunk_id(), config.node_id(), config.capacity(), std::move(fsm));
@@ -727,8 +734,8 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 if (!config.local_checkpoint_directory().empty())
                     instance.configure_local_checkpoints(std::filesystem::path(config.local_checkpoint_directory()) /
                         ("shard-" + std::to_string(spec.id())));
-                instance.configure_membership(std::move(members), [this, timeout = config.rpc_timeout_ms()](const std::string& endpoint) -> std::shared_ptr<Replica> {
-                    return routing ? routing->voter(endpoint) : std::make_shared<RpcReplica>(endpoint, timeout);
+                instance.configure_membership(std::move(members), [this, transport, timeout = config.rpc_timeout_ms()](const std::string& endpoint) -> std::shared_ptr<Replica> {
+                    return routing ? routing->voter(endpoint) : std::make_shared<RpcReplica>(endpoint, timeout, 0, transport);
                 });
                 if (routing) {
                     std::vector<std::shared_ptr<Replica>> journals;
@@ -760,7 +767,8 @@ struct ShardService::Impl : master::ConfigurationReplication {
                     Worker& worker;
                     ~Registration() { std::lock_guard lock(worker.mutex); worker.incoming = nullptr; }
                 } registration{*this};
-                std::optional<async::Task<void>> blob_gc;
+                std::optional<async::Task<void>> blob_gc, checkpoint;
+                unsigned snapshot_calls = 0;
                 auto next_blob_gc=Clock::now();
                 struct Running { Job* job = nullptr; std::optional<async::Task<void>> task; };
                 std::vector<Running> running(queue_capacity);
@@ -772,7 +780,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 const auto concurrent = [](const Job& job) {
                     if (!job.reply) return false; // Legacy borrowed-stack handoff is a barrier.
                     switch (job.operation) {
-                    case Operation::Propose: case Operation::LocalGet:
+                    case Operation::Status: case Operation::Propose: case Operation::LocalGet:
                     case Operation::PutKV: case Operation::DeleteKV: case Operation::WriteKV: case Operation::ConditionalWriteKV:
                     case Operation::GetKV: case Operation::ScanKV:
                     case Operation::CreateBlob: case Operation::AllocateBlobs: case Operation::AllocateChunks:
@@ -810,6 +818,12 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 { std::lock_guard lock(mutex); incoming = &arrivals; started = true; }
                 changed.notify_all();
                 for (;;) {
+                    bool merging = false;
+                    try { merging = instance.maintain_checkpoint(); } catch (const std::exception& e) { runtime.error(e); }
+                    if (checkpoint && checkpoint->ready()) {
+                        try { checkpoint->get(); } catch (const std::exception& e) { runtime.error(e); }
+                        checkpoint.reset();
+                    }
                     if(blob_gc && blob_gc->ready()) {
                         try {blob_gc->get();}catch(const std::exception& e){runtime.error(e);}
                         blob_gc.reset();
@@ -819,13 +833,15 @@ struct ShardService::Impl : master::ConfigurationReplication {
                         const auto index = occupied[i]; auto& call = running[index];
                         if (!call.task->ready()) { ++i; continue; }
                         call.task->get(); call.task.reset(); // Reclaim on owner before replying.
-                        finish(*std::exchange(call.job, nullptr)); --active;
+                        if (call.job->operation == Operation::Snapshot) --snapshot_calls; else --active;
+                        finish(*std::exchange(call.job, nullptr));
                         available.push_back(index); occupied[i] = occupied.back(); occupied.pop_back();
                     }
+                    if (instance.checkpoint_pending()) runtime.next_tick = std::min(runtime.next_tick, Clock::now() + std::chrono::milliseconds(100));
                     Job* job = nullptr;
                     {
                         std::unique_lock lock(mutex);
-                        if (!first && stopping && !active && !blob_gc) break;
+                        if (!first && stopping && !active && !blob_gc && !snapshot_calls && !checkpoint) break;
                         const bool maintenance_due = !stopping && Clock::now() >= runtime.next_tick;
                         if (maintenance_due && !active && !blob_gc) {
                             lock.unlock();
@@ -833,7 +849,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
                             if (instance.status().leader) try {
                                 if (config.checkpoint_interval_ms()) next_checkpoint = std::min(next_checkpoint, Clock::now() + std::chrono::milliseconds(config.checkpoint_interval_ms()));
                                 if (db && config.checkpoint_interval_ms() && Clock::now() >= next_checkpoint) {
-                                    if (instance.checkpoint_due()) db->Checkpoint();
+                                    if (!checkpoint && !instance.checkpoint_pending() && instance.checkpoint_due()) checkpoint.emplace(db->CheckpointAsync());
                                     next_checkpoint = Clock::now() + std::chrono::milliseconds(config.checkpoint_interval_ms());
                                 }
                                 if (catalog) { catalog->collect_expired_requests(); catalog->maintain_coordination(); }
@@ -850,19 +866,20 @@ struct ShardService::Impl : master::ConfigurationReplication {
                         // A control command or a due maintenance tick drains
                         // all earlier business tasks before changing topology,
                         // leadership, checkpoint or dedup collection state.
-                        if (first && (!maintenance_due || blob_gc) && active < running.size() && ((!active && !blob_gc) || concurrent(*first))) {
+                        if (first && (!maintenance_due || blob_gc) && active + snapshot_calls < running.size() && ((!active && !blob_gc && !snapshot_calls && !checkpoint) || concurrent(*first))) {
                             job = first; first = first->next; if (!first) last = nullptr; --pending;
-                        } else if (!active && !blob_gc) {
+                        } else if (!active && !blob_gc && !snapshot_calls && !checkpoint && !instance.checkpoint_pending()) {
                             changed.wait_until(lock, runtime.next_tick, [&] { return stopping || first; });
                             continue;
                         }
                     }
-                    if (!job) { async::Loop::current().run_one(true); admissions = 0; continue; }
-                    if (concurrent(*job)) {
+                    if (!job) { async::Loop::current().run_one_until(merging ? Clock::now() : runtime.next_tick); admissions = 0; continue; }
+                    if (concurrent(*job) || job->operation == Operation::Snapshot) {
                         const auto index = available.back(); available.pop_back(); occupied.push_back(index);
                         auto& call = running[index]; call.job = job;
                         call.task.emplace(process_async(instance, db.get(), catalog.get(), runtime, *job));
-                        ++active; ++admissions;
+                        if (job->operation == Operation::Snapshot) ++snapshot_calls; else ++active;
+                        ++admissions;
                     } else {
                         { auto operation = process_async(instance, db.get(), catalog.get(), runtime, *job); operation.get(); }
                         finish(*job);
@@ -885,6 +902,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
             job->message[0] = 0; job->lsn = 0;
             job->blob_request = request; job->blob_response = nullptr;
             job->output = response; job->completion = completion; job->reply = reply;
+            job->service = &parent;
             if (last) last->next = job; else first = job;
             last = job; ++pending; changed.notify_one(); if (incoming) incoming->notify();
         }
@@ -1081,7 +1099,9 @@ struct ShardService::Impl : master::ConfigurationReplication {
             auto& output = *static_cast<Response*>(job.output);
             output.mutable_status()->set_code(job.error);
             if (job.error != wire::OK) { output.mutable_status()->set_message(job.message.data()); return; }
-            if constexpr (std::is_same_v<Response, control::LocalGetResponse>) {
+            if constexpr (std::is_same_v<Response, control::StatusResponse>) {
+                job.service->copy_status(job.shard, *job.status, *job.diagnostics, output.mutable_shard());
+            } else if constexpr (std::is_same_v<Response, control::LocalGetResponse>) {
                 output.set_found(job.result_value != nullptr);
                 if (job.result_value) output.set_value(*job.result_value);
                 output.set_last_applied(job.lsn);
@@ -1293,12 +1313,28 @@ void ShardService::TransferLeader(google::protobuf::RpcController* controller, c
 }
 void ShardService::Status(google::protobuf::RpcController* controller, const control::ShardRequest* request,
                            control::StatusResponse* response, google::protobuf::Closure* done) {
-    complete(controller, done, response, [&] {
-        Impl::Job job(Impl::Operation::Status);
-        impl_->execute(request->shard_id(), job, response->mutable_status(), [&](const Impl::Job& completed) {
-            impl_->copy_status(request->shard_id(), *completed.status, *completed.diagnostics, response->mutable_shard());
-        });
+    if (done) { StatusAsync(controller, request, response, {done}); return; }
+    // Direct synchronous callers use the same asynchronous admission path.
+    // Keep this caller-owned closure alive until the producer leaves Run().
+    struct Waiter final : google::protobuf::Closure {
+        std::mutex mutex;
+        bthread::CountdownEvent completed{1};
+        void Run() override { std::lock_guard lock(mutex); completed.signal(); }
+        void wait() { completed.wait(); std::lock_guard lock(mutex); }
+    } waiter;
+    StatusAsync(controller, request, response, {&waiter});
+    waiter.wait();
+}
+void ShardService::StatusAsync(google::protobuf::RpcController* controller, const control::ShardRequest* request,
+                              control::StatusResponse* response, rpc::Completion completion) {
+    bool accepted = false;
+    complete(controller, nullptr, response, [&] {
+        // Read-only diagnostics must not fence a background Snapshot or the
+        // business requests queued behind this periodic FMaster probe.
+        impl_->submit_data(request->shard_id(), Impl::Operation::Status, response, completion, {});
+        accepted = true;
     });
+    if (!accepted) completion.run();
 }
 void ShardService::RecoveryStatus(google::protobuf::RpcController* controller, const control::ShardRequest* request,
                                  control::RecoveryStatusResponse* response, google::protobuf::Closure* done) {

@@ -84,6 +84,7 @@ public:
     // Compatibility name: now only checks the local lease, never writes IO.
     void ReadBarrier();
     void Checkpoint();
+    async::Task<void> CheckpointAsync();
     State GetState() const;
     void ConfigureWatch(fha::WatchPolicy policy);
     struct WatchBatch { std::uint64_t revision; std::vector<fha::KvMutation> mutations; std::vector<std::uint32_t> indexes; };

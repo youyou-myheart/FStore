@@ -41,6 +41,7 @@ void defaults_and_fragmented_ranges() {
     auto config = valid(); save(path, config);
     const auto loaded = chunkstore::fha::load_control_config(path);
     check(loaded.capacity() == chunkstore::fha::max_chunk_bytes && loaded.rpc_timeout_ms() == 100 &&
+          loaded.checkpoint_rpc_timeout_ms() == 500 &&
           loaded.heartbeat_interval_ms() == 100 && loaded.election_timeout_ms() == 1000 && loaded.automatic_election() &&
           loaded.kv_fsm() && loaded.replicate_configuration() && loaded.configuration_shard_id() == 1,
           "missing bootstrap defaults");
@@ -49,7 +50,8 @@ void defaults_and_fragmented_ranges() {
     check(!manual.automatic_election() && manual.rpc_timeout_ms() == 1000 && !manual.kv_fsm() && !manual.replicate_configuration(), "manual opaque mode defaults changed");
     config.set_automatic_election(true); config.set_heartbeat_interval_ms(20); config.set_election_timeout_ms(300);
     save(path, config);
-    check(chunkstore::fha::load_control_config(path).rpc_timeout_ms() == 20, "automatic RPC budget exceeds heartbeat interval");
+    const auto fast = chunkstore::fha::load_control_config(path);
+    check(fast.rpc_timeout_ms() == 20 && fast.checkpoint_rpc_timeout_ms() == 150, "RPC budgets exceed their lease windows");
     auto* first = config.mutable_shards(0); first->clear_buckets();
     auto* range = first->add_buckets(); range->set_begin(0); range->set_end(4);
     range = first->add_buckets(); range->set_begin(12); range->set_end(16);
@@ -78,6 +80,9 @@ void invalid_membership_and_mapping() {
         [](auto& c) { c.set_capacity(chunkstore::fha::max_chunk_bytes + 1); },
         [](auto& c) { c.set_rpc_timeout_ms(0); }, [](auto& c) { c.set_rpc_timeout_ms(60001); },
         [](auto& c) { c.set_rpc_timeout_ms(101); },
+        [](auto& c) { c.set_checkpoint_rpc_timeout_ms(0); },
+        [](auto& c) { c.set_checkpoint_rpc_timeout_ms(501); },
+        [](auto& c) { c.set_checkpoint_rpc_timeout_ms(60001); },
         [](auto& c) { c.set_heartbeat_interval_ms(0); }, [](auto& c) { c.set_heartbeat_interval_ms(60001); },
         [](auto& c) { c.set_heartbeat_interval_ms(UINT32_MAX); },
         [](auto& c) { c.set_election_timeout_ms(299); }, [](auto& c) { c.set_election_timeout_ms(3600001); },
