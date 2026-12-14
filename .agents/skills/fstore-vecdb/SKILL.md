@@ -32,12 +32,12 @@ export DATA_BACKEND=txn
 
 ## 一致性检查
 
-- 先核对 vecdb `docs/fstore.md` 与 `docs/blob-state.md`。Blob 状态日志改造后，数据/Collection/Graph 日志及状态批次走 Blob，内存 FSM 提供读视图；FMeta KV 仅保存日志域根/写入者索引。不是在崩溃后原地续写旧 Blob。
+- 先核对 vecdb `docs/fstore.md` 与 `docs/blob-state.md`。数据、Collection 和 Graph 日志及状态批次走 Blob，内存 FSM 提供读视图。FMeta KV 保存日志域根及写入者索引，新版还在独立域登记临时分配名称。接管要封住旧链并验证引用后才能清理未发布候选。
 - 同一 namespace/Collection 的 head、receipt、数据与 fencing key 使用同一个 route group；不同 Collection 可分布到不同 Shard。跨组访问报错，不能拆批伪装原子事务。
 - 内存版本保护读改写、范围幻读与分页一致性；业务条件写在日志 owner 内完成，不调用 FMeta 条件写。只有安装日志 writer epoch/root（含 Checkpoint 换代）使用 KV CAS，没有历史 MVCC/PD TSO。
 - 原本依赖 TiKV 时间戳的缓存租约、RawKV 等捷径必须按后端能力关闭或重新证明；epoch/fencing 在实际写入时验证。
 - 不可变 Blob 完成 Finalize 后发布引用；活跃日志段必须先持久化可发现链接，才能确认其业务写。接管关闭完整旧链、恢复 CRC 正确帧，再开放新主。Catalog 删除、对象前缀 fencing、GC intent、Checkpoint 后 GC 重试须跨重启有效。
-- 超时结果未知时使用同一 request_id/同一参数按协议恢复；不能直接重放不具备该契约的 Append。旧 KV namespace/Bucket 必须离线迁移，新版明确拒绝将它当空库；保留历史数据，不使用旧联调集群测试破坏性迁移。
+- 超时结果未知时按协议使用相同 request_id 和参数恢复。旧 KV namespace/Bucket 必须离线迁移，使用新建隔离集群验证 `cmd/fstore-migrate` 的只读预检、重复执行、对象和 WAL 读回。保留历史数据，禁止对正在运行的库执行迁移。
 
 ## 验证
 
