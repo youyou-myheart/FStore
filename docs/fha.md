@@ -1,5 +1,7 @@
 # FHA：分片选主、日志与 KV 状态机
 
+应用自定义状态机可直接使用 [FHA 的 Go SDK 与 C ABI](fha-sdk.md)。该入口采用固定的五个 FServer，不依赖上层分布式 KV 接口。
+
 普通元数据 Chunk 现已接入 [在线副本巡检](chunk-scrub.md)：写入达到固定 3/5 quorum 后确认，失败位置从当前 Chunk 的后续写入集合移除，LogChunk 到 4 MiB 再轮换；封存后由 RecoveryMonitor 补齐。LogChunk 轮换仍使用当前 Manifest，不触发 Paxos 选主。PaxosChunk 的投票历史独立管理，不使用普通复制修复；成员替换通过 [ChangeMember](fha-membership.md) 的 Manifest 意图、旧 Root 终止记录和新 Root 初始化完成。
 
 部署已拆分：FMaster 使用一组 FHA 保存集群资源，FMeta 每个 shard 使用独立 FHA 保存 Blob/Chunk；FConfigSync 负责推送资源投影。下文历史 FMaster 多 shard 启动/控制示例须显式加 `--role=legacy`。新部署见 [FMaster/FMeta 说明](fmeta.md)。

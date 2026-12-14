@@ -2,6 +2,8 @@
 
 Linux、C++20、Apache bRPC、protobuf、Go 1.20+ 与 `CGO_ENABLED=1`。没有网关；线上使用 bRPC `baidu_std`。Go module：`github.com/youyou-myheart/FStore/bindings/go`。
 
+应用还可以单独引入 `github.com/youyou-myheart/FStore/bindings/go/fha`，为自定义 FSM 使用五副本 FHA。见 [FHA 接入说明](../../docs/fha-sdk.md)和 [Go 示例](fha/example_test.go)。
+
 ## 构建与使用
 
 先按仓库根目录说明安装 bRPC/protobuf，并配置 PKG_CONFIG_PATH：
@@ -16,7 +18,7 @@ go test -race ./...
 ```
 
 C ABI 位于 `src/sdk/c/fstore.h`，可单独 `cmake --build build --target fstore_c`。
-`cmake --install build --prefix /your/prefix` 安装库与 `include/fstore/fstore.h`。
+`cmake --install build --prefix /your/prefix` 安装库与 `include/fstore/` 下的 `fstore.h`、`fstore_fha.h`。
 部署保留 `.so` 的 SONAME 链接及依赖库；不要求 vecdb 编译 C++ 源文件或生成 protobuf 绑定。
 
 在独立 vecdb 工程中通过 Go module 引用时，父目录的 C++ 头文件不在 Go module 压缩包内，

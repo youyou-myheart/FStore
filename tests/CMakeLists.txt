@@ -385,7 +385,23 @@ if(FSTORE_GO_EXECUTABLE)
         add_custom_target(fstore_go_tests ALL DEPENDS "${CMAKE_BINARY_DIR}/fstore_go_test")
         add_test(NAME go_sdk COMMAND "${CMAKE_BINARY_DIR}/fstore_go_test" -test.v)
         set_tests_properties(go_sdk PROPERTIES LABELS "unit" TIMEOUT 30)
+        file(GLOB FHA_GO_SOURCES CONFIGURE_DEPENDS
+            "${PROJECT_SOURCE_DIR}/bindings/go/fha/*.go" "${PROJECT_SOURCE_DIR}/bindings/go/fha/*.c")
+        add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/fstore_fha_go_test"
+            COMMAND ${CMAKE_COMMAND} -E env
+                "GOCACHE=${CMAKE_BINARY_DIR}/go-cache" "GOPATH=${CMAKE_BINARY_DIR}/go-path"
+                "CGO_LDFLAGS=-L${CMAKE_BINARY_DIR} -Wl,-rpath,${CMAKE_BINARY_DIR}"
+                "${FSTORE_GO_EXECUTABLE}" test -c -o "${CMAKE_BINARY_DIR}/fstore_fha_go_test" ./fha
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/bindings/go"
+            DEPENDS fstore_c ${FHA_GO_SOURCES} "${PROJECT_SOURCE_DIR}/bindings/go/go.mod"
+                "${PROJECT_SOURCE_DIR}/src/sdk/c/fstore_fha.h")
+        add_custom_target(fstore_fha_go_tests ALL DEPENDS "${CMAKE_BINARY_DIR}/fstore_fha_go_test")
+        add_test(NAME fha_go_sdk COMMAND "${CMAKE_BINARY_DIR}/fstore_fha_go_test" -test.v -test.run=^Test\(Invalid|Queue\))
+        set_tests_properties(fha_go_sdk PROPERTIES LABELS "unit" TIMEOUT 30)
         if(Python3_Interpreter_FOUND)
+            add_test(NAME fha_sdk_onebox COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/integration/fha_sdk_onebox.py" "${CMAKE_BINARY_DIR}")
+            set_tests_properties(fha_sdk_onebox PROPERTIES LABELS "integration;e2e" TIMEOUT 120 RUN_SERIAL TRUE)
             add_test(NAME vecdb_onebox COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/integration/vecdb_onebox.py" "${CMAKE_BINARY_DIR}")
             set_tests_properties(vecdb_onebox PROPERTIES LABELS "integration;e2e" TIMEOUT 180 RUN_SERIAL TRUE)

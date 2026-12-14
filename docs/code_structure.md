@@ -11,7 +11,7 @@
 | `src/fha` | Paxos、Manifest、日志、FSM、租约、条件写存储和 RPC 适配 | `fha`、`fha_storage`、`fha_storage_rpc` |
 | `src/kv` | RocksDB 风格复制 KV 与 WriteBatch | `replicated_kv` |
 | `src/shard` | 共享的 Shard RPC、owner 工作线程及 FHA/KV/业务实例生命周期 | `shard_service` |
-| `src/sdk` | 单副本/多副本 Chunk、FMaster、FMeta、Space、分布式 KV 客户端和连接缓存 | `chunk_client`、`fmaster_client`、`fmeta_client`、`space_client` |
+| `src/sdk` | Chunk、FMaster、FMeta、Space、分布式 KV 客户端和 [FHA 应用接口](fha-sdk.md) | `chunk_client`、`fmaster_client`、`fmeta_client`、`space_client`、`fstore_c` |
 | `src/cli` | 各服务及 KV 的命令行程序 | `chunk_cli`、`fmaster_cli`、`fmeta_cli`、`fkv_cli`、`fha_cli` |
 | `proto` | 共享 RPC 协议与生成规则 | `chunk_rpc`、`fmaster_rpc`、`fmeta_rpc`、`fha_storage_proto`、`fha_control_proto` |
 
@@ -44,6 +44,8 @@ flowchart TD
   Meta --> Common
   Server[FServer] --> Storage[Chunk 本地存储]
   SDK[SDK / CLI] --> Types[Common 类型与路由 / Proto]
+  GoFHA[Go FHA SDK] --> ABI[libfstore_c]
+  ABI --> FHA
   Storage --> Types
   Common --> Types
 ```

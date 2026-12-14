@@ -13,7 +13,7 @@ src/
   fha/       Paxos、Manifest、日志、FSM、租约及元数据存储适配
   kv/        FHA 上层的复制 KV 接口
   shard/     FMaster/FMeta 共用的 RPC 与 owner 线程组装
-  sdk/       Chunk、FMaster、FMeta、Space 和分布式 KV 客户端
+  sdk/       Chunk、FMaster、FMeta、Space、分布式 KV 客户端与 FHA 应用接口
   cli/       命令行程序
 proto/       共享 protobuf 协议
 tests/       按模块划分的 C++ 测试、integration 脚本和 support 夹具
@@ -26,6 +26,8 @@ docs/        设计和使用文档
 各模块有独立 `CMakeLists.txt`，顶层只组织构建。可执行文件继续输出到 `build/`，现有启动和 onebox 命令保持不变。公共边界、头文件用法与构建目标见 [代码结构](docs/code_structure.md)。
 
 vecdb 接入：支持 C ABI/Go SDK、route_key 同分片条件批写、范围/反向扫描、Blob 分段恢复和持久删除。使用方法见 [Go SDK](bindings/go/README.md)，一致性与迁移边界见 [vecdb 接入说明](docs/vecdb-integration.md)。
+
+需要自己实现复制状态机的应用可以通过 [FHA SDK](docs/fha-sdk.md) 使用选主、租约读、异步提交、追尾和快照恢复。提供 C ABI 和独立 Go 子包。
 
 开发与本地运维流程已整理为 [仓库 Skills](docs/skills.md)，从 [AGENTS.md](AGENTS.md) 按任务选择：本地 onebox、开发设计、故障测试、异步内存、性能定位、vecdb 联调和提交合并。
 

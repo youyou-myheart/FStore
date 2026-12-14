@@ -1,0 +1,299 @@
+// Package fha embeds one FStore replicated state machine per group. Its five
+// voter positions are FServers. Application processes are leader candidates
+// and followers, not additional storage voters.
+package fha
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	ErrClosed      = errors.New("FHA group closed")
+	ErrBusy        = errors.New("FHA queue full")
+	ErrInvalid     = errors.New("invalid FHA request")
+	ErrNotLeader   = errors.New("not FHA leader")
+	ErrNoLease     = errors.New("invalid FHA read lease")
+	ErrConflict    = errors.New("FHA conflict")
+	ErrUnavailable = errors.New("FHA unavailable")
+	ErrCorrupt     = errors.New("corrupt FHA state")
+	ErrFSM         = errors.New("FHA callback failed")
+)
+
+const (
+	// MaxCommandBytes leaves room for the FHA framing in one log chunk.
+	MaxCommandBytes = (4 << 20) - 45
+	maxPendingBytes = 64 << 20
+	maxBatch        = 2048
+)
+
+// FSM callbacks are serialized on the native group's owner. Do not call back
+// into the group. Apply must be atomic. Snapshot must produce identical bytes
+// on all replicas for a given LSN. Restore(0,nil or empty) resets all state.
+type FSM interface {
+	Apply(lsn uint64, command []byte) error
+	Snapshot(lsn uint64) ([]byte, error)
+	Restore(lsn uint64, snapshot []byte) error
+}
+
+// Validator may reject malformed input before logging. Validation must be
+// independent of mutable state: earlier proposals may still be in flight.
+type Validator interface{ Validate(command []byte) error }
+
+type Options struct {
+	Group, NodeID string
+	Voters        [5]string     // same ordered list of distinct FServer IPv4:port endpoints
+	RPCTimeout    time.Duration // default 100ms
+	AutoElection  bool          // only after explicit provisioning, never auto-bootstrap
+}
+
+type Status struct {
+	Leader, Readable                                      bool
+	ConfigEpoch, Slot, LastLSN, AppliedLSN, CheckpointLSN uint64
+	MaintenanceError                                      error // latest periodic follow/renewal error, cleared on success
+}
+type Result struct {
+	LSN    uint64
+	Value  []byte
+	Err    error
+	status Status
+}
+
+const (
+	propose = 100 + iota
+	inspect
+	read
+)
+
+type request struct {
+	op    int
+	ctx   context.Context
+	data  []byte
+	term  *Term
+	read  func() ([]byte, error)
+	reply chan Result
+}
+
+type Group struct {
+	mu       sync.RWMutex
+	closed   bool
+	pending  atomic.Int64
+	queue    chan request
+	done     chan struct{}
+	closeErr error
+}
+
+// Open starts a pinned owner, automatic heartbeat renewal and follower tailing.
+// Provision a new group once with Bootstrap, then Campaign or use AutoElection.
+// Reopen an existing group without Bootstrap. The caller owns request dedup.
+func Open(o Options, fsm FSM) (*Group, error) {
+	if fsm == nil {
+		return nil, ErrInvalid
+	}
+	g := &Group{queue: make(chan request, maxBatch), done: make(chan struct{})}
+	ready := make(chan error, 1)
+	go g.run(o, fsm, ready)
+	if err := <-ready; err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+func (g *Group) enqueue(r request) <-chan Result {
+	r.reply = make(chan Result, 1)
+	reject := func(err error) <-chan Result { r.reply <- Result{Err: err}; return r.reply }
+	if err := r.ctx.Err(); err != nil {
+		return reject(err)
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.closed {
+		return reject(ErrClosed)
+	}
+	size := int64(len(r.data))
+	if r.op == propose && (size == 0 || size > MaxCommandBytes) || r.op == read && r.read == nil {
+		return reject(ErrInvalid)
+	}
+	if g.pending.Add(size) > maxPendingBytes {
+		g.pending.Add(-size)
+		return reject(ErrBusy)
+	}
+	r.data = bytes.Clone(r.data)
+	select {
+	case g.queue <- r:
+		return r.reply
+	default:
+		g.pending.Add(-size)
+		return reject(ErrBusy)
+	}
+}
+func (g *Group) finish(r request, v Result) {
+	g.pending.Add(-int64(len(r.data)))
+	r.reply <- v
+}
+
+// Drain proposals ahead of a read/control, preserving the submission order.
+// The native queue retains the original 128-entry aggregation and pipelining.
+func (g *Group) run(o Options, fsm FSM, ready chan<- error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer close(g.done)
+	n, err := newNative(o, fsm)
+	ready <- err
+	if err != nil {
+		return
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	var maintenance error
+	var ids [maxBatch]uint64
+	var jobs [maxBatch]request
+	count := 0
+	drain := func() {
+		for j := 0; j < count; j++ {
+			id, v := n.poll()
+			if id != ids[j] {
+				v = Result{Err: ErrUnavailable}
+			}
+			g.finish(jobs[j], v)
+			jobs[j] = request{}
+		}
+		count = 0
+	}
+	for {
+		var r request
+		var ok bool
+		if count > 0 {
+			select {
+			case <-ticker.C:
+				drain()
+				maintenance = n.control(tick)
+				continue
+			case r, ok = <-g.queue:
+			default:
+				drain()
+				continue
+			}
+		} else {
+			select {
+			case <-ticker.C:
+				maintenance = n.control(tick)
+				continue
+			case r, ok = <-g.queue:
+			}
+		}
+		if !ok {
+			drain()
+			g.closeErr = n.close()
+			return
+		}
+		if err := r.ctx.Err(); err != nil {
+			g.finish(r, Result{Err: err})
+			continue
+		}
+		if r.op == propose {
+			// Compare on the group owner immediately before native submission.
+			// No tick, election or control can interleave with this check.
+			if r.term != nil {
+				if err := n.checkTerm(*r.term); err != nil {
+					g.finish(r, Result{Err: err})
+					continue
+				}
+			}
+			id, err := n.submit(r.data)
+			if err != nil {
+				g.finish(r, Result{Err: err})
+				continue
+			}
+			ids[count], jobs[count] = id, r
+			count++
+			if count == len(jobs) {
+				drain()
+			}
+			continue
+		}
+		drain()
+		var res Result
+		if res.Err = r.ctx.Err(); res.Err == nil {
+			switch r.op {
+			case read:
+				res.Value, res.Err = n.read(r.read)
+			case inspect:
+				res.status, res.Err = n.status()
+				res.status.MaintenanceError = maintenance
+			default:
+				res.Err = n.control(r.op)
+			}
+		}
+		g.finish(r, res)
+	}
+}
+
+// Close stops admission and drains outstanding proposals before destroying the
+// FSM handle. It does not append a voluntary step-down.
+func (g *Group) Close() error {
+	g.mu.Lock()
+	if !g.closed {
+		g.closed = true
+		close(g.queue)
+	}
+	g.mu.Unlock()
+	<-g.done
+	return g.closeErr
+}
+
+func wait(ctx context.Context, ch <-chan Result) Result {
+	select {
+	case v := <-ch:
+		return v
+	case <-ctx.Done():
+		return Result{Err: ctx.Err()}
+	}
+}
+func (g *Group) control(ctx context.Context, op int) Result {
+	return wait(ctx, g.enqueue(request{ctx: ctx, op: op}))
+}
+func (g *Group) Bootstrap(ctx context.Context) error  { return g.control(ctx, bootstrap).Err }
+func (g *Group) Campaign(ctx context.Context) error   { return g.control(ctx, campaign).Err }
+func (g *Group) StepDown(ctx context.Context) error   { return g.control(ctx, stepDown).Err }
+func (g *Group) CatchUp(ctx context.Context) error    { return g.control(ctx, catchUp).Err }
+func (g *Group) Checkpoint(ctx context.Context) error { return g.control(ctx, checkpoint).Err }
+func (g *Group) Status(ctx context.Context) (Status, error) {
+	r := g.control(ctx, inspect)
+	return r.status, r.Err
+}
+
+// ProposeAsync copies the command and sends exactly one completion. Once sent
+// to storage, cancellation cannot undo a durable command.
+func (g *Group) ProposeAsync(ctx context.Context, command []byte) <-chan Result {
+	return g.enqueue(request{ctx: ctx, op: propose, data: command})
+}
+
+// Term identifies a leadership generation within a group. Slot zero is valid.
+type Term struct{ ConfigEpoch, Slot uint64 }
+
+// ProposeInTermAsync rejects delayed work when this process has since been
+// re-elected. The group must also have a valid read lease at admission.
+func (g *Group) ProposeInTermAsync(ctx context.Context, term Term, command []byte) <-chan Result {
+	return g.enqueue(request{ctx: ctx, op: propose, term: &term, data: command})
+}
+func (g *Group) Propose(ctx context.Context, command []byte) (uint64, error) {
+	r := wait(ctx, g.ProposeAsync(ctx, command))
+	return r.LSN, r.Err
+}
+
+// ReadAsync invokes a pure, nonblocking local FSM lookup. Its result is copied
+// and returned only after a second check of the complete term and read lease.
+// Once started, lookup may run to completion after ctx is canceled.
+func (g *Group) ReadAsync(ctx context.Context, lookup func() ([]byte, error)) <-chan Result {
+	return g.enqueue(request{ctx: ctx, op: read, read: lookup})
+}
+func (g *Group) Read(ctx context.Context, lookup func() ([]byte, error)) ([]byte, error) {
+	r := wait(ctx, g.ReadAsync(ctx, lookup))
+	return r.Value, r.Err
+}
