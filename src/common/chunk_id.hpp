@@ -1,6 +1,6 @@
 #pragma once
 
-#include <charconv>
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -8,6 +8,13 @@
 
 namespace chunkstore {
 inline constexpr std::string_view chunk_id_hex = "0123456789abcdef";
+inline constexpr auto chunk_id_digits = [] {
+    std::array<std::uint8_t, 256> digits{};
+    digits.fill(0xff);
+    for (unsigned i = 0; i < chunk_id_hex.size(); ++i)
+        digits[static_cast<unsigned char>(chunk_id_hex[i])] = i;
+    return digits;
+}();
 inline constexpr std::uint32_t global_pg_count = 10000000;
 
 // Full-width mixer for names, bucket selection and seeds.
@@ -68,13 +75,26 @@ struct ChunkId {
         }
         return result;
     }
-    static ChunkId parse(std::string_view text) {
-        if (text.size() != 32 || text.find_first_not_of(chunk_id_hex) != text.npos)
-            throw std::invalid_argument("Chunk ID must be 32 lowercase hex digits");
+    static bool try_parse(std::string_view text, ChunkId& result) noexcept {
+        if (text.size() != 32) return false;
         std::uint64_t sequence = 0, low = 0;
-        std::from_chars(text.data(), text.data() + 16, sequence, 16);
-        std::from_chars(text.data() + 16, text.data() + 32, low, 16);
-        return {sequence, static_cast<std::uint8_t>(low >> 56), low & max_index};
+        unsigned invalid = 0;
+        for (unsigned i = 0; i < 16; ++i) {
+            const auto hi = chunk_id_digits[static_cast<unsigned char>(text[i])];
+            const auto lo = chunk_id_digits[static_cast<unsigned char>(text[i + 16])];
+            invalid |= hi | lo;
+            sequence = (sequence << 4) | hi;
+            low = (low << 4) | lo;
+        }
+        if (invalid > 15) return false;
+        result = {sequence, static_cast<std::uint8_t>(low >> 56), low & max_index};
+        return true;
+    }
+    static ChunkId parse(std::string_view text) {
+        ChunkId id;
+        if (!try_parse(text, id))
+            throw std::invalid_argument("Chunk ID must be 32 lowercase hex digits");
+        return id;
     }
     std::uint64_t cursor() const { return hash_index56(index); }
     std::uint32_t pg() const {
@@ -84,6 +104,7 @@ struct ChunkId {
 };
 
 inline bool valid_storage_chunk_id(std::string_view id) {
-    return id.size() == 32 && id.find_first_not_of(chunk_id_hex) == id.npos;
+    ChunkId decoded;
+    return ChunkId::try_parse(id, decoded);
 }
 } // namespace chunkstore

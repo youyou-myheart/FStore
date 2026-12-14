@@ -167,6 +167,10 @@ public:
     }
 
     void append(std::string_view bytes) { append_async(std::string(bytes)).get(); }
+    void append_heartbeat(std::string record) {
+        if (!pipelined_) throw std::logic_error("heartbeat requires LogChunk");
+        append_pipeline(std::make_shared<const std::string>(std::move(record)), true).get();
+    }
     void append_checkpoint(std::string_view bytes, const std::function<void()>& maintenance) {
         if (bytes.size() > capacity_ - size_) throw Conflict("checkpoint capacity exhausted");
         while (!bytes.empty()) {
@@ -305,7 +309,7 @@ private:
         CompletionSignal signal; // Outlives every transport callback below.
         std::array<std::unique_ptr<PendingWrite>, 5> calls;
         unsigned acks = 0;
-        bool returned = false;
+        bool returned = false, heartbeat = false;
     };
     bool pipelined_ = false;
     std::size_t reserved_ = 0;
@@ -315,12 +319,18 @@ private:
         for (unsigned i = 0; i < 5; ++i) if (b.calls[i] && b.calls[i]->ready()) {
             auto call = std::move(b.calls[i]);
             try { call->finish(); ++b.acks; }
-            catch (const Unavailable& e) { retire(i, e.what()); }
+            catch (const Unavailable& e) {
+                // Only an idle, serialized heartbeat can require an exact tail.
+                // A probe replaces a failed vote, never adds a second one.
+                if (b.heartbeat && !b.returned && b.acks < quorum && call->confirm_timeout())
+                    b.calls[i] = std::move(call);
+                else retire(i, e.what());
+            }
             catch (const NotFound& e) { retire(i, e.what()); }
             catch (const Conflict& e) { retire(i, e.what()); }
         }
     }
-    async::Task<void> append_pipeline(std::shared_ptr<const std::string> bytes) {
+    async::Task<void> append_pipeline(std::shared_ptr<const std::string> bytes, bool heartbeat = false) {
         if (bytes->size() > capacity_ - reserved_) throw Conflict("metadata journal capacity exhausted");
         for (auto it = pipeline_.begin(); it != pipeline_.end();) {
             poll_pipeline(**it);
@@ -331,7 +341,7 @@ private:
         // Bound late RPC ownership even when the quorum is consistently fast.
         if (pipeline_.size() >= 64) throw Unavailable("journal outstanding RPC window exhausted");
         auto batch = std::make_unique<PipelineBatch>();
-        batch->offset = reserved_; batch->bytes = std::move(bytes);
+        batch->offset = reserved_; batch->bytes = std::move(bytes); batch->heartbeat = heartbeat;
         reserved_ += batch->bytes->size();
         auto& b = *batch; pipeline_.push_back(std::move(batch));
         try {
@@ -844,7 +854,7 @@ struct ShardJournal::Impl {
                                        {log_lsn + 1, committed_log_lsn, last, last});
         failed = true;
         if (needs_log(record.size())) open_log();
-        log->append(record); bytes_since_checkpoint += record.size();
+        log->append_heartbeat(record); bytes_since_checkpoint += record.size();
         committed_log_lsn = ++log_lsn;
         committed_bytes = log->size();
         failed = false;

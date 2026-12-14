@@ -53,7 +53,7 @@ struct RpcReplicaOptions {
     // Chosen when the channel is created, never changed for in-flight RPCs.
     // A fixed OS owner consistently selects token % connection_lanes.
     // More lanes reduce sharing but consume more sockets; valid range 1..64.
-    unsigned connection_lanes = 8;
+    unsigned connection_lanes = 16;
     // Background checkpoint append only; normal/Paxos/log RPCs keep timeout_ms.
     int checkpoint_timeout_ms = 500;
 };

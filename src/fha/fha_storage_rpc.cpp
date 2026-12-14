@@ -19,16 +19,11 @@
 #include <chrono>
 #include <atomic>
 #include "common/metaspace.hpp"
+#include <brpc/errno.pb.h>
 
 namespace chunkstore::fha {
 namespace {
 namespace wire = ::fstore::fha::v1;
-
-void valid_id(const std::string& id) {
-    if (!metaspace::valid_chunk_id(id)) {
-        throw std::invalid_argument("expected a 128-bit metaspace ID");
-    }
-}
 
 void valid_capacity(std::uint64_t capacity) {
     if (!capacity || capacity > max_chunk_bytes) {
@@ -47,7 +42,6 @@ template<class Request>
 void valid_request(const Request& request) {
     if (request.space() != metaspace::name)
         throw std::invalid_argument("FHA storage requires metaspace");
-    valid_id(request.chunk_id());
     if (!request.has_pg_id() || request.pg_id() != metaspace::pg(request.chunk_id()))
         throw std::invalid_argument("FHA Chunk does not belong to the requested metaspace PG");
 }
@@ -282,9 +276,13 @@ struct MetaService::IoExecutor : ChunkOwner {
                 if (auto* batch = inbox.take()) {
                     do {
                         auto* job = batch; batch = batch->next;
-                        if (job->poll_after) idle_poll_us = poll_budget;
-                        else { idle_poll_us = 0; dispatch_has_more = batch != nullptr; }
+                        const bool end_of_group = job->ordered_append && batch && !batch->ordered_append;
+                        idle_poll_us = job->poll_after ? poll_budget : 0;
+                        dispatch_has_more = batch && batch->ordered_append;
                         job->run(*job); // borrowed Call can be destroyed here
+                        // Flush contiguous log writes before unrelated snapshot
+                        // I/O in this batch. Never move a job across a fence.
+                        if (end_of_group && !gaps.empty()) drain_gaps();
                     } while (batch);
                     // A single sequential reader benefits from avoiding the
                     // sleep/wake round trip. With readers on several owners,
@@ -374,7 +372,8 @@ struct MetaService::IoExecutor : ChunkOwner {
         std::construct_at(reinterpret_cast<Command*>(job->capture.data()), Command{operation, response, done, call, &worker});
         job->bytes = bytes;
         job->poll_after = std::is_same_v<Response, wire::ReadResponse>;
-        if (!ordered || !ordered->wait_timeout_ms()) {
+        job->ordered_append = ordered && ordered->wait_timeout_ms();
+        if (!job->ordered_append) {
             // Ordinary RPCs retain the direct owner dispatch. They do not pay
             // for an ordered-write callback, deadline, or exception mailbox.
             job->run = [](Call& call) noexcept {
@@ -471,7 +470,10 @@ void MetaService::Read(google::protobuf::RpcController* controller, const wire::
     complete(*io_, FileReplica::metadata_bucket(request->chunk_id()), request->ByteSizeLong() + 4096 + 2 * result_bytes,
              controller, response, done, [this, request](auto* response) {
         valid_request(*request);
-        store_.access(request->chunk_id(), request->pg_epoch(), false, [&] {
+        store_.access(request->chunk_id(), request->pg_epoch(), request->confirm_append(), [&] {
+        if (request->confirm_append() && (!request->has_offset() || !request->length() ||
+                !store_.journal_head(request->chunk_id())))
+            throw Conflict("confirmation requires a journal range");
         if (request->head_only() && request->has_offset()) throw std::invalid_argument("head cannot specify range");
         if (request->has_offset()) {
             if (request->length() > max_chunk_bytes) throw std::invalid_argument("metadata range too large");
@@ -575,12 +577,38 @@ struct RpcReplica::Impl {
         Impl& owner; CompletionSignal& signal;
         wire::WriteRequest request; wire::WriteResponse response; brpc::Controller call;
         std::atomic<bool> done{false}; bool started = false, checkpoint = false;
+        struct Probe { wire::ReadRequest query; wire::ReadResponse result; };
+        std::unique_ptr<Probe> probe;
         WriteCall(Impl& transport, CompletionSignal& completion) : owner(transport), signal(completion) {}
         ~WriteCall() override { if (started) brpc::Join(call.call_id()); }
         void Run() override { done.store(true, std::memory_order_release); signal.notify(); }
         bool ready() const override { return done.load(std::memory_order_acquire); }
+        bool confirm_timeout() override {
+            if (probe || !request.wait_timeout_ms() || call.ErrorCode() != brpc::ERPCTIMEDOUT) return false;
+            // finish() joined the original closure. Bind the read to that
+            // exact Chunk, endpoint and epoch, bypassing cooldown once.
+            probe = std::make_unique<Probe>();
+            auto& q = probe->query;
+            q.set_space(request.space()); q.set_chunk_id(request.chunk_id());
+            q.set_pg_id(request.pg_id()); q.set_pg_epoch(request.pg_epoch());
+            q.set_offset(request.offset()); q.set_length(request.length()); q.set_confirm_append(true);
+            call.Reset();
+            done.store(false, std::memory_order_release);
+            owner.stub.Read(&call, &q, &probe->result, this);
+            return true;
+        }
         void finish() override {
             brpc::Join(call.call_id());
+            if (probe) {
+                const auto& r = probe->result;
+                check_response(call, r);
+                if (!r.has_offset() || r.offset() != request.offset() || !r.has_logical_length() ||
+                    r.logical_length() != request.offset() + request.length() || r.sealed() ||
+                    r.capacity() < r.logical_length() || r.capacity() > max_chunk_bytes || r.data() != request.data())
+                    throw Unavailable("journal heartbeat tail not confirmed");
+                owner.retry_after_ns.store(0, std::memory_order_relaxed);
+                return;
+            }
             // Snapshot lanes retire their own failed position. A background
             // deadline must not put unrelated heartbeat/log owners on this
             // endpoint into the one-second foreground transport cooldown.
@@ -629,7 +657,6 @@ Replica::BackgroundFactory RpcReplica::background_factory() const {
 
 void RpcReplica::create(const std::string& id, std::uint64_t capacity) { return create_async(id, capacity).get(); }
 async::Task<void> RpcReplica::create_async(std::string id, std::uint64_t capacity) {
-    valid_id(id);
     valid_capacity(capacity);
     wire::CreateRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_capacity(capacity);
@@ -641,7 +668,7 @@ async::Task<void> RpcReplica::create_async(std::string id, std::uint64_t capacit
 
 void RpcReplica::create_paxos(const std::string& id, std::uint64_t capacity) { return create_paxos_async(id, capacity).get(); }
 async::Task<void> RpcReplica::create_paxos_async(std::string id, std::uint64_t capacity) {
-    valid_id(id); valid_capacity(capacity);
+    valid_capacity(capacity);
     wire::CreateRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id));
     request.set_chunk_id(id); request.set_capacity(capacity); request.set_paxos(true);
@@ -653,7 +680,6 @@ async::Task<void> RpcReplica::create_paxos_async(std::string id, std::uint64_t c
 
 View RpcReplica::read(const std::string& id) { return read_async(id).get(); }
 async::Task<View> RpcReplica::read_async(std::string id) {
-    valid_id(id);
     wire::ReadRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id);
     wire::ReadResponse response;
@@ -668,7 +694,6 @@ async::Task<View> RpcReplica::read_async(std::string id) {
 }
 
 async::Task<View> RpcReplica::probe_read_async(std::string id) {
-    valid_id(id);
     wire::ReadRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id);
     wire::ReadResponse response; brpc::Controller controller;
@@ -686,7 +711,6 @@ async::Task<View> RpcReplica::probe_read_async(std::string id) {
 
 RangeView RpcReplica::read_range(const std::string& id, std::uint64_t offset, std::uint64_t length) { return read_range_async(id, offset, length).get(); }
 async::Task<RangeView> RpcReplica::read_range_async(std::string id, std::uint64_t offset, std::uint64_t length) {
-    valid_id(id);
     if (length > max_chunk_bytes || offset > max_chunk_bytes) throw std::invalid_argument("invalid metadata range");
     wire::ReadRequest request; request.set_pg_epoch(impl_->epoch); request.set_space(std::string(metaspace::name));
     request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_offset(offset); request.set_length(length);
@@ -700,7 +724,7 @@ async::Task<RangeView> RpcReplica::read_range_async(std::string id, std::uint64_
 
 void RpcReplica::create_journal(const std::string& id, std::uint64_t capacity) { return create_journal_async(id, capacity).get(); }
 async::Task<void> RpcReplica::create_journal_async(std::string id, std::uint64_t capacity) {
-    valid_id(id); valid_capacity(capacity);
+    valid_capacity(capacity);
     wire::CreateRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id);
     request.set_capacity(capacity); request.set_journal(true);
@@ -710,7 +734,6 @@ async::Task<void> RpcReplica::create_journal_async(std::string id, std::uint64_t
 
 Head RpcReplica::head(const std::string& id) { return head_async(id).get(); }
 async::Task<Head> RpcReplica::head_async(std::string id) {
-    valid_id(id);
     wire::ReadRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_head_only(true);
     wire::ReadResponse response;
@@ -727,7 +750,6 @@ async::Task<Head> RpcReplica::head_async(std::string id) {
 }
 
 async::Task<Head> RpcReplica::probe_head_async(std::string id) {
-    valid_id(id);
     wire::ReadRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_head_only(true);
     wire::ReadResponse response; brpc::Controller controller;
@@ -753,7 +775,7 @@ std::unique_ptr<PendingWrite> RpcReplica::begin_append(const std::string& id, st
 }
 std::unique_ptr<PendingWrite> RpcReplica::start_write(const std::string& id, std::uint64_t offset,
                                                       std::string_view data, bool seal, CompletionSignal& signal, bool ordered, bool checkpoint) {
-    valid_id(id); valid_write(offset, data.size(), data); impl_->before();
+    valid_write(offset, data.size(), data); impl_->before();
     auto pending = std::make_unique<Impl::WriteCall>(*impl_, signal);
     pending->checkpoint = checkpoint;
     if (checkpoint) pending->call.set_timeout_ms(impl_->checkpoint_timeout);
@@ -775,7 +797,6 @@ std::unique_ptr<PendingWrite> RpcReplica::begin_checkpoint_write(const std::stri
 
 void RpcReplica::write(const std::string& id, std::uint64_t offset, std::string_view data, bool seal) { return write_async(id, offset, std::string(data), seal).get(); }
 async::Task<void> RpcReplica::write_async(std::string id, std::uint64_t offset, std::string data, bool seal) {
-    valid_id(id);
     valid_write(offset, data.size(), data);
     wire::WriteRequest request; request.set_pg_epoch(impl_->epoch);
     request.set_space(std::string(metaspace::name)); request.set_pg_id(metaspace::pg(id)); request.set_chunk_id(id); request.set_offset(offset);

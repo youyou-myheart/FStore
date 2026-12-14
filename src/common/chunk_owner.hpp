@@ -22,6 +22,7 @@ public:
     struct Call {
         Call* next = nullptr;
         bool poll_after = false;
+        bool ordered_append = false;
         void (*run)(Call&) noexcept = nullptr;
     };
     class Scope {

@@ -68,7 +68,7 @@ struct DistributedClient::Impl {
             auto expected=view;cached.compare_exchange_strong(expected,std::shared_ptr<const Routes>(std::move(next)));
         } catch(...) { /* A cache optimization cannot turn a committed write into an error. */ }
     }
-    template<class Route, class Call> auto invoke_async(Route route, bool mutation, Call call) const -> decltype(call(std::declval<Client&>())) {
+    template<class Route, class Call> auto invoke_async(Route route, bool mutation, Call call, bool replay_safe = false) const -> decltype(call(std::declval<Client&>())) {
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
             const auto view = co_await routes_async(); const auto id = route(view->pool);
             const auto found = view->hosts.find(id);
@@ -82,8 +82,10 @@ struct DistributedClient::Impl {
                 }
                 catch (const master::RemoteError& error) {
                     if (error.code() != data::NOT_LEADER && error.code() != data::WRONG_SHARD) throw;
-                } catch (const master::RpcError&) {
-                    if(mutation) {
+                } catch (const master::RpcError& error) {
+                    // Only explicit, idempotent operations may follow an
+                    // ambiguous transport failure to a different replica.
+                    if (mutation && (!replay_safe || error.code() == EPROTO)) {
                         // Never resend an ambiguous write. Its explicit retry
                         // must rediscover topology instead of pinning a dead host.
                         auto expected=view;cached.compare_exchange_strong(expected,{});throw;
@@ -142,7 +144,7 @@ async::Task<wire::KVScanResponse> DistributedClient::ScanAsync(std::uint32_t id,
 data::CreateBlobResponse DistributedClient::create_blob(std::string_view name, std::uint32_t count, std::string_view token) const { return create_blob_async(std::string(name), count, std::string(token)).get(); }
 async::Task<data::CreateBlobResponse> DistributedClient::create_blob_async(std::string name, std::uint32_t count, std::string token) const {
     validate_blob_name(name); data::CreateBlobRequest r; r.set_pool(impl_->pool); r.set_blob_name(std::string(name)); r.set_preallocate_chunks(count); r.set_request_id(std::string(token));
-    co_return co_await impl_->invoke_async([&](const auto& s) { return name_shard(s, name); }, true, [&](const auto& c) { return c.create_blob_async(r); });
+    co_return co_await impl_->invoke_async([&](const auto& s) { return name_shard(s, name); }, true, [&](const auto& c) { return c.create_blob_async(r); }, !token.empty());
 }
 data::GetBlobResponse DistributedClient::get_blob(std::string_view name, bool stale) const { return get_blob_async(std::string(name), stale).get(); }
 async::Task<data::GetBlobResponse> DistributedClient::get_blob_async(std::string name, bool stale) const {
@@ -177,7 +179,7 @@ async::Task<wire::DeleteBlobResponse> DistributedClient::delete_blob_async(std::
 wire::FinalizeBlobResponse DistributedClient::finalize_blob(std::uint64_t seq) const {return finalize_blob_async(seq).get();}
 async::Task<wire::FinalizeBlobResponse> DistributedClient::finalize_blob_async(std::uint64_t seq) const {
     wire::DeleteBlobRequest request;request.set_pool(impl_->pool);request.set_seq_id(seq);
-    co_return co_await impl_->invoke_async([&](const auto&) { return sequence_shard(seq); },true,[&](const auto& c){return c.finalize_blob_async(request);});
+    co_return co_await impl_->invoke_async([&](const auto&) { return sequence_shard(seq); },true,[&](const auto& c){return c.finalize_blob_async(request);}, true);
 }
 wire::DeleteBlobResponse DistributedClient::get_blob_deletion(std::uint64_t seq) const {return get_blob_deletion_async(seq).get();}
 async::Task<wire::DeleteBlobResponse> DistributedClient::get_blob_deletion_async(std::uint64_t seq) const {

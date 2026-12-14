@@ -120,6 +120,7 @@ public:
                          : ordered ? transport_->begin_append(id_, offset, data, signal)
                                : transport_->begin_write(id_, offset, data, seal, signal)) {}
         bool ready() const override { return request_->ready(); }
+        bool confirm_timeout() override { return request_->confirm_timeout(); }
         void finish() override {
             try { request_->finish(); }
             catch (const Conflict&) { position_.owner_.refresh(id_); throw; }

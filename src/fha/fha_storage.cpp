@@ -42,9 +42,7 @@ struct File {
     File& operator=(const File&) = delete;
 };
 void valid_id(const std::string& id) {
-    if (!metaspace::valid_chunk_id(id)) {
-        throw std::invalid_argument("expected a 128-bit metaspace ID");
-    }
+    (void)metaspace::pg(id);
 }
 void valid_capacity(std::uint64_t capacity) {
     if (!capacity || capacity > max_chunk_bytes) throw std::invalid_argument("metadata Chunk capacity must be 1..8 MiB");
@@ -392,7 +390,11 @@ struct FileReplica::Impl {
         auto& cache_tick = owner.cache_tick;
         if (is_retired(id)) throw NotFound("metadata journal retired");
         struct stat st{};
-        if (::fstatat(chunk_directory(id), (id + ".meta").c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0) {
+        // All callers hold ChunkGuard for a validated 32-byte ID.
+        char filename[32 + sizeof(".meta")];
+        std::memcpy(filename, id.data(), 32);
+        std::memcpy(filename + 32, ".meta", sizeof(".meta"));
+        if (::fstatat(chunk_directory(id), filename, &st, AT_SYMLINK_NOFOLLOW) < 0) {
             if (errno == ENOENT) throw NotFound("metadata Chunk does not exist: " + id);
             io_error("stat cached metadata path");
         }

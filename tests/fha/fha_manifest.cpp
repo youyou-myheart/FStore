@@ -15,7 +15,8 @@ public:
     bool offline = false, delay = false;
     unsigned started_async = 0, released_async = 0;
     std::string reject_writes;
-    bool lose_ack = false;
+    bool lose_ack = false, timed_out = false, landed = false;
+    unsigned confirmations = 0;
     unsigned reject_kind = 0;
     unsigned writes = 0, creates = 0, heads = 0, reads = 0, offline_calls = 0;
     std::map<std::string, View> chunks;
@@ -26,11 +27,32 @@ public:
             : replica(r), id(std::move(name)), data(bytes), offset(at), seal(end) { ++replica.started_async; }
         ~Delayed() override { if (owner != std::this_thread::get_id()) std::terminate(); ++replica.released_async; }
         bool ready() const override { return !replica.delay; }
-        void finish() override { replica.write(id, offset, data, seal); }
+        CompletionSignal* signal = nullptr;
+        bool probing = false;
+        bool confirm_timeout() override {
+            if (!replica.timed_out || probing) return false;
+            probing = true;
+            ++replica.confirmations; signal->notify();
+            return true;
+        }
+        void finish() override {
+            if (probing) {
+                const auto& bytes = replica.chunks.at(id).data;
+                if (bytes.size() != offset + data.size() || bytes.substr(offset) != data)
+                    throw Unavailable("no matching durable suffix");
+                return;
+            }
+            if (!replica.timed_out || replica.landed) replica.write(id, offset, data, seal);
+            if (replica.timed_out) throw Unavailable("timed out");
+        }
     };
     std::unique_ptr<PendingWrite> begin_write(const std::string& id, std::uint64_t offset, std::string_view data,
-                                             bool seal, CompletionSignal&) override {
-        if (delay) return std::make_unique<Delayed>(*this, id, offset, data, seal);
+                                             bool seal, CompletionSignal& signal) override {
+        if (delay || timed_out) {
+            auto call = std::make_unique<Delayed>(*this, id, offset, data, seal);
+            call->signal = &signal;
+            return call;
+        }
         write(id, offset, data, seal); return {};
     }
     void create(const std::string& id, std::uint64_t capacity) override {
@@ -258,6 +280,29 @@ void divergent_prefixes_fail_closed() {
     Cluster c; ShardJournal first(c.replicas, test::manifest("corruption")); first.prepare(); first.activate(); first.append(1, "valid");
     c.nodes[0]->chunks.at(test::part("corruption", 0)).data.back() ^= 1;
     unit::expect<Corrupt>([&] { ShardJournal::recover(c.replicas, test::manifest("corruption")); });
+}
+
+void heartbeat_timeout_requires_three_durable_positions() {
+    for (unsigned durable : {2u, 3u}) {
+        Cluster c; ShardJournal log(c.replicas, test::manifest("confirm"));
+        log.prepare(); log.activate();
+        const auto before = log.current_tail();
+        for (unsigned i = 0; i < 5; ++i) {
+            c.nodes[i]->timed_out = true;
+            c.nodes[i]->landed = i < durable;
+        }
+        if (durable == 2) {
+            unit::expect<Unavailable>([&] { log.heartbeat(); });
+            unit::expect<Conflict>([&] { log.heartbeat(); });
+        } else {
+            log.heartbeat();
+            check(log.current_tail().length == before.length + 45, "heartbeat not confirmed once");
+            for (auto& node : c.nodes) node->timed_out = false;
+            log.append(1, "after");
+            check(log.last_lsn() == 1, "heartbeat consumed a business LSN");
+        }
+        for (auto& node : c.nodes) check(node->confirmations == 1, "unexpected probe count");
+    }
 }
 
 void heartbeat_preserves_business_lsn_and_replay() {
@@ -502,6 +547,7 @@ int main() {
         {"checkpoint_publish_order", checkpoint_publish_order_and_bounds},
         {"rollover_and_unavailable_majority", rollover_and_unavailable_majority},
         {"divergent_prefixes", divergent_prefixes_fail_closed},
+        {"heartbeat timeout requires three durable positions", heartbeat_timeout_requires_three_durable_positions},
         {"heartbeat_lsn_and_replay", heartbeat_preserves_business_lsn_and_replay},
         {"observer_quorum_and_no_writes", observer_requires_quorum_progress_and_never_writes},
         {"heartbeat_rollover_and_seal", heartbeat_rollover_identity_and_sealed_observation},

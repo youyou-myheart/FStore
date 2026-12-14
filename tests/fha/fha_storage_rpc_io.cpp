@@ -119,6 +119,36 @@ std::string lane_id(unsigned lane, unsigned workers) {
     }
 }
 
+void confirm_timeout_requires_exact_durable_tail() {
+    Node node;
+    fha::RpcReplica admin(node.endpoint, 2000);
+    const auto id = test::part("confirmation", 0, 2);
+    admin.create_journal(id, 8192);
+    for (bool superseded : {false, true}) {
+        fha::RpcReplica peer(node.endpoint, 100);
+        const auto offset = admin.head(id).length;
+        fha::CompletionSignal signal;
+        GateScope hold;
+        auto call = peer.begin_append(id, offset, "FJM1-heartbeat", signal);
+        gate.wait(1);
+        signal.wait(0);
+        unit::expect<fha::Unavailable>([&] { call->finish(); });
+        gate.release();
+        pending(node, 0);
+        if (superseded) admin.write(id, offset + 14, "extra");
+        const auto observed = signal.generation();
+        check(call->confirm_timeout(), "timeout did not allow a probe");
+        signal.wait(observed);
+        if (superseded) unit::expect<fha::Unavailable>([&] { call->finish(); });
+        else {
+            call->finish();
+            check(peer.head(id).length == 14, "verified replica remained in cooldown");
+        }
+        check(!call->confirm_timeout(), "repeated confirmation");
+        check(admin.head(id).length == offset + (superseded ? 19 : 14), "probe mutated log");
+    }
+}
+
 void disk_saturation_leaves_dispatch_and_timeouts_live() {
     constexpr unsigned workers = 12, owners = 16;
     check(bthread_getconcurrency() < static_cast<int>(workers), "fixture must exceed all network workers");
@@ -433,6 +463,7 @@ int main() {
     if (bthread_setconcurrency(8) != 0) return 1;
     return unit::run({
         {"disk saturation leaves dispatch and timeouts live", disk_saturation_leaves_dispatch_and_timeouts_live},
+        {"confirm only exact durable heartbeat tail", confirm_timeout_requires_exact_durable_tail},
         {"bounded FIFO preserves CAS and reclaims credits", bounded_fifo_preserves_cas_and_reclaims_credits},
         {"byte limit counts executing and queued requests", byte_limit_counts_executing_and_queued_requests},
         {"shutdown drains accepted requests", shutdown_drains_accepted_requests},

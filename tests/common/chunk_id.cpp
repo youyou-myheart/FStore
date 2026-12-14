@@ -53,6 +53,21 @@ int main() {
         }
         for (auto bad : {"manifest-a", "root-0", "00000000000000ff00000000000000", ""})
             reject([&] { meta::pg(bad); });
+        auto reused = meta::root(7);
+        for (unsigned i = 0; i < 32; ++i) {
+            const auto expected = ChunkId::parse(reused).pg();
+            check(meta::pg(reused) == expected);
+            const char original = reused[i];
+            for (char invalid : {'G', 'F', '/', char(0), char(255)}) {
+                reused[i] = invalid;
+                check(!chunkstore::valid_storage_chunk_id(reused));
+                reject([&] { meta::pg(reused); });
+            }
+            reused[i] = original;
+            check(meta::pg(reused) == expected);
+        }
+        reused[16] = '0';
+        reject([&] { meta::pg(reused); });
         std::uint64_t value = 1234567;
         for (int i = 0; i < 10000; ++i) {
             value = value * 6364136223846793005ULL + 1442695040888963407ULL;

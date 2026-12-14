@@ -2,6 +2,7 @@
 
 #include "common/chunk_id.hpp"
 #include <array>
+#include <cstring>
 
 namespace chunkstore::metaspace {
 inline constexpr std::string_view name = "metaspace";
@@ -57,8 +58,18 @@ inline std::string transfer_root(std::string_view current, std::uint64_t epoch, 
 // All stored FHA IDs are 128-bit IDs in Space 255.
 inline bool valid_chunk_id(std::string_view id) noexcept { return encoded(id); }
 inline std::uint32_t pg(std::string_view id) {
-    if (!encoded(id)) throw std::invalid_argument("expected a 128-bit metaspace ID");
-    return ChunkId::parse(id).pg();
+    // The RPC and nested FileReplica gates run on the same owner. Reuse only
+    // the immutable ID -> PG calculation, never a pointer, epoch or PG state.
+    struct LastRoute { std::array<char, 32> key; std::uint32_t pg; };
+    static thread_local LastRoute last{};
+    if (id.size() == last.key.size() && last.pg && !std::memcmp(last.key.data(), id.data(), last.key.size()))
+        return last.pg;
+    ChunkId decoded;
+    if (!ChunkId::try_parse(id, decoded) || decoded.space_id != space_id)
+        throw std::invalid_argument("expected a 128-bit metaspace ID");
+    std::memcpy(last.key.data(), id.data(), last.key.size());
+    last.pg = decoded.pg();
+    return last.pg;
 }
 inline bool contains(std::uint32_t id) { return id >= pg_begin && id < global_pg_count; }
 } // namespace chunkstore::metaspace

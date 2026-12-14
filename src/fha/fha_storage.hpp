@@ -74,6 +74,9 @@ class PendingWrite {
 public:
     virtual ~PendingWrite() = default;
     virtual bool ready() const = 0;
+    // After a timed-out finish(), optionally start one read-only confirmation
+    // on the original position. Completion uses the same signal and finish().
+    virtual bool confirm_timeout() { return false; }
     virtual void finish() = 0; // Owner only; throws exactly the synchronous write errors.
 };
 

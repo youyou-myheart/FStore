@@ -23,6 +23,8 @@ message ReadRequest {
   uint64 pg_epoch = 5;
   optional uint64 offset = 6;
   uint64 length = 7;
+  // Verify an ambiguous append under the original mutation fence.
+  bool confirm_append = 8;
 }
 message ReadResponse {
   Status status = 1;

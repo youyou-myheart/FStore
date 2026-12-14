@@ -31,9 +31,9 @@ python3 benchmarks/fha_rpc_gate.py build --rounds 5 --output /tmp/fha-gate-run1
 - 读写按完整 ID 的元数据桶固定到同一 OS owner，空闲后不迁移；PG 范围任务在独立协调线程执行，单 Chunk I/O 回到 owner。预分配槽位通过原子位图管理，MPSC 交接保留请求数/字节背压。参见 [固定 Chunk 线程](chunk-owner.md)。
 - 同一 owner 连续完成短读后，MetaService 最多一个 owner 短时轮询；多个 owner 交替完成批次时跳过本次忙等。客户端只在进程中只有一个 owner Loop 时短时轮询，多 owner 走通知等待。空闲后会睡眠。
 - 正常异步 RPC 完成去掉重复的 `brpc::Join()`，发布计数保护 owner 退出时的邮箱生命周期。具有不同借用关系的 PendingWrite 仍保留 Join。
-- FHA 客户端按创建它的 OS owner 分到 8 个命名长连接组，避免 endpoint 的单连接竞争和逐 RPC 借还连接池的互斥操作。多个 owner 可以共享一个组，组数不会随线程或 Chunk 数量无限增长。
+- FHA 客户端按创建它的 OS owner 分到 16 个按需建立的命名长连接组，避免 endpoint 的单连接竞争和逐 RPC 借还连接池的互斥操作。多个 owner 可以共享一个组，组数不会随线程或 Chunk 数量无限增长。
 - 小范围读取合并相邻帧的 pread，并调用平台优化 CRC32C。磁盘格式、完整相交帧校验、文件变更检测和恢复规则不变。
-- RPC 和存储入口共享固定 ASCII 字符表校验 Chunk ID，避免每个字符重复搜索完整合法字符集合；长度、路径字符、NUL 和高位字节的拒绝规则不变。
+- RPC 和存储入口一次查表校验并解码 Chunk ID。每个线程只复用最近一个合法 ID 的 PG，按全部 32 字节匹配。每次访问仍检查 epoch、PG 围栏、回收状态和文件属性。
 - Journal 在 owner 内移动已经编码的字符串，减少重复复制。
 
 没有关闭 fsync，没有降低 quorum、跳过 CRC、提前返回写成功，也没有把 POSIX I/O 重新放回网络分发线程。参数范围及资源预算见 [FHA 存储接口](fha.md)，业务接口和线程退出契约见 [异步接口](async-data-path.md)。
