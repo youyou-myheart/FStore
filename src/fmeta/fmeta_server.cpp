@@ -1,3 +1,4 @@
+#include "common/admin_http.hpp"
 #include "fmeta/fmeta_runtime.hpp"
 #include <array>
 #include <brpc/closure_guard.h>
@@ -5,6 +6,8 @@
 #include <charconv>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <sstream>
 
 namespace {
 namespace meta = chunkstore::meta;
@@ -128,7 +131,7 @@ int main(int argc, char** argv) {
         }
         for (const auto& [key, value] : args) {
             (void)value;
-            if (key != "--data-dir" && key != "--node-id" && key != "--cluster-id" && key != "--listen" && key != "--advertise" && key != "--config-timeout-ms") throw std::invalid_argument("unknown option " + key);
+            if (key != "--data-dir" && key != "--node-id" && key != "--cluster-id" && key != "--listen" && key != "--advertise" && key != "--config-timeout-ms" && key != "--admin-listen" && key != "--admin-token") throw std::invalid_argument("unknown option " + key);
         }
         if (args["--data-dir"].empty() || args["--node-id"].empty() || args["--cluster-id"].empty()) throw std::invalid_argument("data-dir, node-id and cluster-id required");
         unsigned timeout = 5000;
@@ -144,6 +147,66 @@ int main(int argc, char** argv) {
             if (server.AddService(service, brpc::SERVER_DOESNT_OWN_SERVICE)) return 1;
         brpc::ServerOptions options; options.has_builtin_services = false; options.enabled_protocols = "baidu_std"; options.max_concurrency = 256;
         if (server.Start(listen.c_str(), &options)) return 1;
+        std::unique_ptr<chunkstore::admin::Server> admin;
+        if (args.contains("--admin-listen") && !args["--admin-listen"].empty()) {
+            admin = std::make_unique<chunkstore::admin::Server>(
+                args["--admin-listen"], "fmeta", args["--node-id"],
+                args.contains("--admin-token") ? args["--admin-token"] : "");
+            admin->route("GET", "/readyz", [&runtime](const chunkstore::admin::HttpRequest&) {
+                meta::wire::MetaStatus st;
+                runtime.status(st);
+                return chunkstore::admin::HttpResponse::json(st.ready() ? 200 : 503,
+                    std::string("{\"ready\":") + (st.ready() ? "true" : "false") + "}\n");
+            });
+            admin->route("GET", "/v1/status", [&runtime, &admin](const chunkstore::admin::HttpRequest&) {
+                meta::wire::MetaStatus st;
+                runtime.status(st);
+                std::ostringstream out;
+                out << "{\"role\":\"fmeta\",\"node_id\":" << chunkstore::admin::json_quote(st.node_id())
+                    << ",\"ready\":" << (st.ready() ? "true" : "false")
+                    << ",\"configuration_revision\":" << st.configuration_revision()
+                    << ",\"need_snapshot\":" << (st.need_snapshot() ? "true" : "false")
+                    << ",\"full_pushes\":" << st.full_pushes()
+                    << ",\"delta_pushes\":" << st.delta_pushes()
+                    << ",\"refresh_pushes\":" << st.refresh_pushes()
+                    << ",\"sync_bytes\":" << st.sync_bytes()
+                    << ",\"uptime_seconds\":" << admin->uptime_seconds()
+                    << ",\"local_shards\":[";
+                for (int i = 0; i < st.local_shards_size(); ++i) {
+                    if (i > 0) out << ',';
+                    out << st.local_shards(i);
+                }
+                out << "]}\n";
+                return chunkstore::admin::HttpResponse::json(200, out.str());
+            });
+            admin->route("GET", "/metrics", [&runtime, &admin](const chunkstore::admin::HttpRequest&) {
+                meta::wire::MetaStatus st;
+                runtime.status(st);
+                std::ostringstream m;
+                m << "# TYPE fstore_fmeta_ready gauge\n"
+                  << "fstore_fmeta_ready " << (st.ready() ? 1 : 0) << "\n"
+                  << "# TYPE fstore_fmeta_config_revision gauge\n"
+                  << "fstore_fmeta_config_revision " << st.configuration_revision() << "\n"
+                  << "# TYPE fstore_fmeta_local_shards gauge\n"
+                  << "fstore_fmeta_local_shards " << st.local_shards_size() << "\n"
+                  << "# TYPE fstore_fmeta_full_pushes_total counter\n"
+                  << "fstore_fmeta_full_pushes_total " << st.full_pushes() << "\n"
+                  << "# TYPE fstore_fmeta_delta_pushes_total counter\n"
+                  << "fstore_fmeta_delta_pushes_total " << st.delta_pushes() << "\n"
+                  << "# TYPE fstore_fmeta_refresh_pushes_total counter\n"
+                  << "fstore_fmeta_refresh_pushes_total " << st.refresh_pushes() << "\n"
+                  << "# TYPE fstore_fmeta_sync_bytes_total counter\n"
+                  << "fstore_fmeta_sync_bytes_total " << st.sync_bytes() << "\n"
+                  << "# TYPE fstore_admin_requests_total counter\n"
+                  << "fstore_admin_requests_total " << admin->total_requests() << "\n"
+                  << "# TYPE fstore_uptime_seconds gauge\n"
+                  << "fstore_uptime_seconds " << admin->uptime_seconds() << "\n";
+                return chunkstore::admin::HttpResponse::text(200, m.str());
+            });
+            admin->start();
+            std::cerr << "admin-http=" << admin->bound_address() << '\n';
+        }
         server.RunUntilAskedToQuit();
+        if (admin) admin->stop();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

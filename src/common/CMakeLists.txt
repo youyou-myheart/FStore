@@ -13,3 +13,6 @@ target_link_libraries(fconfig_delta PUBLIC fmeta_rpc)
 
 add_library(fstore_capacity STATIC disk_capacity.cpp)
 target_link_libraries(fstore_capacity PUBLIC fstore_common Threads::Threads)
+
+add_library(fstore_admin_http STATIC admin_http.cpp)
+target_link_libraries(fstore_admin_http PUBLIC fstore_common Threads::Threads)

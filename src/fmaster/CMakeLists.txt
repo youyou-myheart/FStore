@@ -5,4 +5,4 @@ target_link_libraries(fconfig_sync PUBLIC fconfig_delta shard_service fmaster_st
 add_library(chunk_scrubber STATIC fmaster_scrub.cpp)
 target_link_libraries(chunk_scrubber PUBLIC fmaster_store chunk_rpc fha_storage_proto)
 add_executable(fmaster fmaster_server.cpp fmaster_monitor.cpp fmaster_recovery.cpp fmaster_metadata_recovery.cpp)
-target_link_libraries(fmaster PRIVATE fmaster_store chunk_rpc shard_service fconfig_sync chunk_scrubber)
+target_link_libraries(fmaster PRIVATE fmaster_store chunk_rpc shard_service fconfig_sync chunk_scrubber fstore_admin_http)

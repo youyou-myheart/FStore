@@ -1,3 +1,4 @@
+#include "common/admin_http.hpp"
 #include "fserver/chunk_store.hpp"
 #include "common/rpc/chunk_rpc_limits.hpp"
 #include "fserver/chunk_service.hpp"
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -98,6 +100,8 @@ int main(int argc, char** argv) {
     try {
         std::optional<std::string> server_id;
         std::optional<std::string> advertised_endpoint;
+        std::optional<std::string> admin_listen;
+        std::string admin_token;
         std::optional<chunkstore::AppendSync> append_sync;
         chunkstore::fha::MetaIoOptions meta_io;
         chunkstore::DiskCapacity::Options disk_options;
@@ -124,6 +128,10 @@ int main(int argc, char** argv) {
                 server_id = argument.substr(id_flag.size());
             } else if (argument.starts_with(advertise_flag) && !advertised_endpoint) {
                 advertised_endpoint = argument.substr(advertise_flag.size());
+            } else if (argument.starts_with("--admin-listen=") && !admin_listen) {
+                admin_listen = argument.substr(std::string_view("--admin-listen=").size());
+            } else if (argument.starts_with("--admin-token=")) {
+                admin_token = std::string(argument.substr(std::string_view("--admin-token=").size()));
             } else if (argument.starts_with(sync_flag)) {
                 if (append_sync) throw std::invalid_argument("duplicate --append-sync");
                 const auto value = argument.substr(sync_flag.size());
@@ -211,7 +219,97 @@ int main(int argc, char** argv) {
         if (server.Start(endpoint, &options) != 0) {
             return EXIT_FAILURE;
         }
+        std::unique_ptr<chunkstore::admin::Server> admin;
+        if (admin_listen && !admin_listen->empty()) {
+            admin = std::make_unique<chunkstore::admin::Server>(
+                *admin_listen, "chunk_server", server_id.value_or("standalone"), admin_token);
+            admin->route("GET", "/readyz", [disk_capacity](const chunkstore::admin::HttpRequest&) {
+                const bool ok = !disk_capacity || (disk_capacity->status().healthy && disk_capacity->status().write_allowed);
+                return chunkstore::admin::HttpResponse::json(ok ? 200 : 503,
+                    std::string("{\"ready\":") + (ok ? "true" : "false") + "}\n");
+            });
+            admin->route("GET", "/v1/status", [server_id, endpoint, traffic, disk_capacity, &admin](const chunkstore::admin::HttpRequest&) {
+                const auto ts = traffic->stats();
+                std::ostringstream out;
+                out << "{\"role\":\"chunk_server\",\"server_id\":" << chunkstore::admin::json_quote(server_id.value_or("standalone"))
+                    << ",\"endpoint\":" << chunkstore::admin::json_quote(endpoint)
+                    << ",\"uptime_seconds\":" << admin->uptime_seconds()
+                    << ",\"traffic\":{\"bytes_per_second\":" << ts.bytes_per_second
+                    << ",\"granted_online\":" << ts.granted[0]
+                    << ",\"granted_trash\":" << ts.granted[1]
+                    << ",\"granted_copy_normal\":" << ts.granted[2]
+                    << ",\"granted_copy_high\":" << ts.granted[3]
+                    << ",\"granted_copy_low\":" << ts.granted[4]
+                    << ",\"pending_online\":" << ts.pending[0] << "}";
+                if (disk_capacity) {
+                    const auto ds = disk_capacity->status();
+                    out << ",\"disk\":{\"healthy\":" << (ds.healthy ? "true" : "false")
+                        << ",\"write_allowed\":" << (ds.write_allowed ? "true" : "false")
+                        << ",\"total_bytes\":" << ds.total_bytes
+                        << ",\"available_bytes\":" << ds.available_bytes
+                        << ",\"allocated_bytes\":" << ds.allocated_bytes
+                        << ",\"trash_bytes\":" << ds.trash_bytes
+                        << ",\"meta_bytes\":" << ds.meta_bytes
+                        << ",\"files\":" << ds.files
+                        << ",\"rejections\":" << ds.rejections << "}";
+                }
+                out << "}\n";
+                return chunkstore::admin::HttpResponse::json(200, out.str());
+            });
+            admin->route("GET", "/metrics", [traffic, disk_capacity, &admin](const chunkstore::admin::HttpRequest&) {
+                const auto ts = traffic->stats();
+                static constexpr const char* lanes[5] = {"online", "trash", "copy_normal", "copy_high", "copy_low"};
+                std::ostringstream m;
+                m << "# TYPE fstore_fserver_traffic_rate_bytes_per_second gauge\n"
+                  << "fstore_fserver_traffic_rate_bytes_per_second " << ts.bytes_per_second << "\n"
+                  << "# TYPE fstore_fserver_traffic_granted_bytes_total counter\n";
+                for (int i = 0; i < 5; ++i) {
+                    m << "fstore_fserver_traffic_granted_bytes_total{lane=\"" << lanes[i] << "\"} " << ts.granted[i] << "\n";
+                }
+                m << "# TYPE fstore_fserver_traffic_pending_bytes gauge\n";
+                for (int i = 0; i < 5; ++i) {
+                    m << "fstore_fserver_traffic_pending_bytes{lane=\"" << lanes[i] << "\"} " << ts.pending[i] << "\n";
+                }
+                if (disk_capacity) {
+                    const auto ds = disk_capacity->status();
+                    m << "# TYPE fstore_fserver_disk_healthy gauge\n"
+                      << "fstore_fserver_disk_healthy " << (ds.healthy ? 1 : 0) << "\n"
+                      << "# TYPE fstore_fserver_disk_write_allowed gauge\n"
+                      << "fstore_fserver_disk_write_allowed " << (ds.write_allowed ? 1 : 0) << "\n"
+                      << "# TYPE fstore_fserver_disk_total_bytes gauge\n"
+                      << "fstore_fserver_disk_total_bytes " << ds.total_bytes << "\n"
+                      << "# TYPE fstore_fserver_disk_available_bytes gauge\n"
+                      << "fstore_fserver_disk_available_bytes " << ds.available_bytes << "\n"
+                      << "# TYPE fstore_fserver_disk_allocated_bytes gauge\n"
+                      << "fstore_fserver_disk_allocated_bytes " << ds.allocated_bytes << "\n"
+                      << "# TYPE fstore_fserver_disk_trash_bytes gauge\n"
+                      << "fstore_fserver_disk_trash_bytes " << ds.trash_bytes << "\n"
+                      << "# TYPE fstore_fserver_disk_meta_bytes gauge\n"
+                      << "fstore_fserver_disk_meta_bytes " << ds.meta_bytes << "\n"
+                      << "# TYPE fstore_fserver_disk_rejections_total counter\n"
+                      << "fstore_fserver_disk_rejections_total " << ds.rejections << "\n";
+                }
+                m << "# TYPE fstore_admin_requests_total counter\n"
+                  << "fstore_admin_requests_total " << admin->total_requests() << "\n"
+                  << "# TYPE fstore_uptime_seconds gauge\n"
+                  << "fstore_uptime_seconds " << admin->uptime_seconds() << "\n";
+                return chunkstore::admin::HttpResponse::text(200, m.str());
+            });
+            admin->route("POST", "/v1/ops/traffic", [traffic, server_id, &admin](const chunkstore::admin::HttpRequest& req) {
+                const auto next_rate = chunkstore::admin::json_get_u64(req.body, "bytes_per_second");
+                if (!next_rate || *next_rate == 0) {
+                    return chunkstore::admin::HttpResponse::error(400, "positive bytes_per_second required");
+                }
+                traffic->set_rate(*next_rate);
+                admin->audit().record(req.remote_addr, "local_set_traffic", server_id.value_or("standalone"),
+                                      "bytes_per_second=" + std::to_string(*next_rate), true);
+                return chunkstore::admin::HttpResponse::json(200, "{\"ok\":true,\"bytes_per_second\":" + std::to_string(*next_rate) + "}\n");
+            });
+            admin->start();
+            std::cerr << "admin-http=" << admin->bound_address() << '\n';
+        }
         server.RunUntilAskedToQuit();
+        if (admin) admin->stop();
         return EXIT_SUCCESS;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

@@ -1,3 +1,4 @@
+#include "common/admin_http.hpp"
 #include "common/topology/fmaster_store.hpp"
 #include "fmaster/fmaster_monitor.hpp"
 #include "fmaster/fmaster_recovery.hpp"
@@ -9,7 +10,9 @@
 
 #include <charconv>
 #include <iostream>
+#include <map>
 #include <set>
+#include <sstream>
 
 namespace {
 namespace master = chunkstore::master;
@@ -239,6 +242,8 @@ struct Options {
     std::filesystem::path config;
     std::filesystem::path fha_config;
     std::string endpoint = "127.0.0.1:8090";
+    std::string admin_listen;
+    std::string admin_token;
     bool legacy = false;
     std::chrono::milliseconds timeout{10000};
     std::chrono::milliseconds interval{2000};
@@ -277,6 +282,8 @@ Options parse(int argc, char** argv) {
             options.legacy = value == "legacy";
         }
         else if (name == "--listen") options.endpoint = value;
+        else if (name == "--admin-listen") options.admin_listen = value;
+        else if (name == "--admin-token") options.admin_token = value;
         else if (name == "--heartbeat-timeout-ms") options.timeout = duration(value);
         else if (name == "--heartbeat-interval-ms") options.interval = duration(value);
         else if (name == "--recovery-grace-ms") options.recovery_grace = duration(value);
@@ -295,6 +302,351 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("heartbeat interval must be shorter than heartbeat timeout");
     }
     return options;
+}
+
+std::string build_fmaster_status_json(const master::Store& store, const chunkstore::admin::Server& admin) {
+    using chunkstore::admin::json_quote;
+    wire::ListResponse listed;
+    store.list(listed);
+    wire::ListSpacesResponse spaces;
+    store.list_spaces(wire::ListSpacesRequest{}, spaces);
+    wire::ListPoolsResponse pools;
+    store.list_pools(wire::ListPoolsRequest{}, pools);
+    wire::ListRecoveriesResponse recoveries;
+    store.list_recoveries(wire::ListRecoveriesRequest{}, recoveries);
+
+    std::map<std::string, const wire::FServer*> cfg_servers;
+    for (const auto& s : listed.topology().servers()) cfg_servers[s.id()] = &s;
+    std::map<std::string, const wire::FMeta*> cfg_fmetas;
+    for (const auto& m : listed.topology().fmetas()) cfg_fmetas[m.id()] = &m;
+
+    std::uint64_t online_servers = 0, disabled_servers = 0, total_disks = 0, healthy_disks = 0, error_disks = 0;
+    std::uint64_t total_bytes = 0, avail_bytes = 0;
+    std::ostringstream srv_json;
+    srv_json << '[';
+    for (int i = 0; i < listed.servers_size(); ++i) {
+        const auto& st = listed.servers(i);
+        const auto* cfg = cfg_servers.count(st.server_id()) ? cfg_servers[st.server_id()] : nullptr;
+        const bool disabled = cfg && cfg->disabled();
+        if (st.online()) ++online_servers;
+        if (disabled) ++disabled_servers;
+        if (i > 0) srv_json << ',';
+        srv_json << "{\"id\":" << json_quote(st.server_id())
+                 << ",\"endpoint\":" << json_quote(cfg ? cfg->endpoint() : "")
+                 << ",\"datacenter\":" << json_quote(cfg ? cfg->datacenter() : "")
+                 << ",\"online\":" << (st.online() ? "true" : "false")
+                 << ",\"disabled\":" << (disabled ? "true" : "false")
+                 << ",\"chunk_count\":" << st.chunk_count()
+                 << ",\"traffic_bytes_per_second\":" << st.traffic_bytes_per_second()
+                 << ",\"error\":" << json_quote(st.error())
+                 << ",\"disks\":[";
+        for (int j = 0; j < st.disks_size(); ++j) {
+            const auto& d = st.disks(j);
+            ++total_disks;
+            if (d.healthy()) ++healthy_disks;
+            else ++error_disks;
+            total_bytes += d.total_bytes();
+            avail_bytes += d.available_bytes();
+            if (j > 0) srv_json << ',';
+            srv_json << "{\"id\":" << json_quote(d.id())
+                     << ",\"healthy\":" << (d.healthy() ? "true" : "false")
+                     << ",\"total_bytes\":" << d.total_bytes()
+                     << ",\"available_bytes\":" << d.available_bytes()
+                     << ",\"error\":" << json_quote(d.error()) << '}';
+        }
+        srv_json << "]}";
+    }
+    srv_json << ']';
+
+    std::uint64_t online_fmetas = 0, ready_fmetas = 0, draining_fmetas = 0;
+    std::set<std::uint32_t> all_shards, leader_shards;
+    std::ostringstream meta_json;
+    meta_json << '[';
+    for (int i = 0; i < listed.fmetas_size(); ++i) {
+        const auto& m = listed.fmetas(i);
+        const auto* cfg = cfg_fmetas.count(m.node_id()) ? cfg_fmetas[m.node_id()] : nullptr;
+        const bool draining = cfg && cfg->draining();
+        const bool disabled = cfg && cfg->disabled();
+        if (m.online()) ++online_fmetas;
+        if (m.ready()) ++ready_fmetas;
+        if (draining) ++draining_fmetas;
+        if (i > 0) meta_json << ',';
+        meta_json << "{\"node_id\":" << json_quote(m.node_id())
+                  << ",\"endpoint\":" << json_quote(cfg ? cfg->endpoint() : "")
+                  << ",\"online\":" << (m.online() ? "true" : "false")
+                  << ",\"ready\":" << (m.ready() ? "true" : "false")
+                  << ",\"draining\":" << (draining ? "true" : "false")
+                  << ",\"disabled\":" << (disabled ? "true" : "false")
+                  << ",\"config_revision\":" << m.configuration_revision()
+                  << ",\"error\":" << json_quote(m.error())
+                  << ",\"shards\":[";
+        for (int j = 0; j < m.shards_size(); ++j) {
+            const auto& sh = m.shards(j);
+            all_shards.insert(sh.shard_id());
+            if (sh.leader() && sh.error().empty()) leader_shards.insert(sh.shard_id());
+            if (j > 0) meta_json << ',';
+            meta_json << "{\"shard_id\":" << sh.shard_id()
+                      << ",\"leader\":" << (sh.leader() ? "true" : "false")
+                      << ",\"last_lsn\":" << sh.last_lsn()
+                      << ",\"last_applied\":" << sh.last_applied()
+                      << ",\"error\":" << json_quote(sh.error()) << '}';
+        }
+        meta_json << "]}";
+    }
+    meta_json << ']';
+
+    std::ostringstream out;
+    out << "{\"role\":\"fmaster\""
+        << ",\"cluster_id\":" << json_quote(listed.topology().cluster_id())
+        << ",\"writable\":" << (store.configuration_writable() ? "true" : "false")
+        << ",\"topology_revision\":" << listed.topology().revision()
+        << ",\"uptime_seconds\":" << admin.uptime_seconds()
+        << ",\"recovery_paused\":" << (listed.topology().recovery_scheduling().paused() ? "true" : "false")
+        << ",\"summary\":{"
+        << "\"servers_total\":" << listed.servers_size()
+        << ",\"servers_online\":" << online_servers
+        << ",\"servers_disabled\":" << disabled_servers
+        << ",\"disks_total\":" << total_disks
+        << ",\"disks_healthy\":" << healthy_disks
+        << ",\"disks_error\":" << error_disks
+        << ",\"capacity_total_bytes\":" << total_bytes
+        << ",\"capacity_available_bytes\":" << avail_bytes
+        << ",\"fmetas_total\":" << listed.fmetas_size()
+        << ",\"fmetas_online\":" << online_fmetas
+        << ",\"fmetas_ready\":" << ready_fmetas
+        << ",\"fmetas_draining\":" << draining_fmetas
+        << ",\"shards_total\":" << all_shards.size()
+        << ",\"shards_with_leader\":" << leader_shards.size()
+        << ",\"spaces_total\":" << spaces.spaces_size()
+        << ",\"pools_total\":" << pools.pools_size()
+        << ",\"recoveries_active\":" << recoveries.recoveries_size()
+        << ",\"chunk_repairs_pending\":" << recoveries.chunk_repairs_size()
+        << "}"
+        << ",\"servers\":" << srv_json.str()
+        << ",\"fmetas\":" << meta_json.str()
+        << "}\n";
+    return out.str();
+}
+
+std::string build_fmaster_metrics(const master::Store& store, const chunkstore::admin::Server& admin) {
+    wire::ListResponse listed;
+    store.list(listed);
+    wire::ListSpacesResponse spaces;
+    store.list_spaces(wire::ListSpacesRequest{}, spaces);
+    wire::ListPoolsResponse pools;
+    store.list_pools(wire::ListPoolsRequest{}, pools);
+    wire::ListRecoveriesResponse recoveries;
+    store.list_recoveries(wire::ListRecoveriesRequest{}, recoveries);
+
+    std::uint64_t online_servers = 0, disabled_servers = 0, total_disks = 0, healthy_disks = 0, error_disks = 0;
+    std::uint64_t total_bytes = 0, avail_bytes = 0;
+    for (const auto& s : listed.topology().servers()) if (s.disabled()) ++disabled_servers;
+    for (const auto& st : listed.servers()) {
+        if (st.online()) ++online_servers;
+        for (const auto& d : st.disks()) {
+            ++total_disks;
+            if (d.healthy()) ++healthy_disks; else ++error_disks;
+            total_bytes += d.total_bytes();
+            avail_bytes += d.available_bytes();
+        }
+    }
+    std::uint64_t online_fmetas = 0, ready_fmetas = 0, draining_fmetas = 0;
+    std::set<std::uint32_t> all_shards, leader_shards;
+    for (const auto& m : listed.topology().fmetas()) if (m.draining()) ++draining_fmetas;
+    for (const auto& m : listed.fmetas()) {
+        if (m.online()) ++online_fmetas;
+        if (m.ready()) ++ready_fmetas;
+        for (const auto& sh : m.shards()) {
+            all_shards.insert(sh.shard_id());
+            if (sh.leader() && sh.error().empty()) leader_shards.insert(sh.shard_id());
+        }
+    }
+    std::ostringstream m;
+    m << "# TYPE fstore_fmaster_writable gauge\n"
+      << "fstore_fmaster_writable " << (store.configuration_writable() ? 1 : 0) << "\n"
+      << "# TYPE fstore_fmaster_topology_revision gauge\n"
+      << "fstore_fmaster_topology_revision " << listed.topology().revision() << "\n"
+      << "# TYPE fstore_fmaster_servers_total gauge\n"
+      << "fstore_fmaster_servers_total " << listed.servers_size() << "\n"
+      << "# TYPE fstore_fmaster_servers_online gauge\n"
+      << "fstore_fmaster_servers_online " << online_servers << "\n"
+      << "# TYPE fstore_fmaster_servers_disabled gauge\n"
+      << "fstore_fmaster_servers_disabled " << disabled_servers << "\n"
+      << "# TYPE fstore_fmaster_disks_total gauge\n"
+      << "fstore_fmaster_disks_total " << total_disks << "\n"
+      << "# TYPE fstore_fmaster_disks_healthy gauge\n"
+      << "fstore_fmaster_disks_healthy " << healthy_disks << "\n"
+      << "# TYPE fstore_fmaster_disks_error gauge\n"
+      << "fstore_fmaster_disks_error " << error_disks << "\n"
+      << "# TYPE fstore_fmaster_capacity_total_bytes gauge\n"
+      << "fstore_fmaster_capacity_total_bytes " << total_bytes << "\n"
+      << "# TYPE fstore_fmaster_capacity_available_bytes gauge\n"
+      << "fstore_fmaster_capacity_available_bytes " << avail_bytes << "\n"
+      << "# TYPE fstore_fmaster_fmetas_total gauge\n"
+      << "fstore_fmaster_fmetas_total " << listed.fmetas_size() << "\n"
+      << "# TYPE fstore_fmaster_fmetas_online gauge\n"
+      << "fstore_fmaster_fmetas_online " << online_fmetas << "\n"
+      << "# TYPE fstore_fmaster_fmetas_ready gauge\n"
+      << "fstore_fmaster_fmetas_ready " << ready_fmetas << "\n"
+      << "# TYPE fstore_fmaster_fmetas_draining gauge\n"
+      << "fstore_fmaster_fmetas_draining " << draining_fmetas << "\n"
+      << "# TYPE fstore_fmaster_shards_total gauge\n"
+      << "fstore_fmaster_shards_total " << all_shards.size() << "\n"
+      << "# TYPE fstore_fmaster_shards_with_leader gauge\n"
+      << "fstore_fmaster_shards_with_leader " << leader_shards.size() << "\n"
+      << "# TYPE fstore_fmaster_spaces_total gauge\n"
+      << "fstore_fmaster_spaces_total " << spaces.spaces_size() << "\n"
+      << "# TYPE fstore_fmaster_pools_total gauge\n"
+      << "fstore_fmaster_pools_total " << pools.pools_size() << "\n"
+      << "# TYPE fstore_fmaster_recoveries_active gauge\n"
+      << "fstore_fmaster_recoveries_active " << recoveries.recoveries_size() << "\n"
+      << "# TYPE fstore_fmaster_chunk_repairs_pending gauge\n"
+      << "fstore_fmaster_chunk_repairs_pending " << recoveries.chunk_repairs_size() << "\n"
+      << "# TYPE fstore_fmaster_recovery_paused gauge\n"
+      << "fstore_fmaster_recovery_paused " << (listed.topology().recovery_scheduling().paused() ? 1 : 0) << "\n"
+      << "# TYPE fstore_admin_requests_total counter\n"
+      << "fstore_admin_requests_total " << admin.total_requests() << "\n"
+      << "# TYPE fstore_uptime_seconds gauge\n"
+      << "fstore_uptime_seconds " << admin.uptime_seconds() << "\n";
+    return m.str();
+}
+
+void register_fmaster_admin(chunkstore::admin::Server& admin, master::Store& store, master::Monitor& monitor) {
+    using namespace chunkstore::admin;
+    admin.route("GET", "/readyz", [&store](const HttpRequest&) {
+        const bool ok = store.configuration_writable();
+        return HttpResponse::json(ok ? 200 : 503, std::string("{\"ready\":") + (ok ? "true" : "false") + "}\n");
+    });
+    admin.route("GET", "/metrics", [&store, &admin](const HttpRequest&) {
+        return HttpResponse::text(200, build_fmaster_metrics(store, admin));
+    });
+    auto status_handler = [&store, &admin](const HttpRequest&) {
+        return HttpResponse::json(200, build_fmaster_status_json(store, admin));
+    };
+    admin.route("GET", "/v1/status", status_handler);
+    admin.route("GET", "/v1/cluster", status_handler);
+
+    admin.route("POST", "/v1/ops/server/state", [&store, &admin](const HttpRequest& req) {
+        const auto sid = json_get_string(req.body, "server_id");
+        const auto disabled = json_get_bool(req.body, "disabled");
+        if (!sid || sid->empty() || !disabled) {
+            return HttpResponse::error(400, "server_id and disabled (bool) required");
+        }
+        try {
+            wire::SetServerStateRequest r;
+            r.set_id(*sid);
+            r.set_disabled(*disabled);
+            const auto rev = store.set_server_state(r);
+            admin.audit().record(req.remote_addr, "fserver_set_state", *sid,
+                                 std::string("disabled=") + (*disabled ? "true" : "false"), true);
+            return HttpResponse::json(200, "{\"ok\":true,\"server_id\":" + json_quote(*sid) +
+                                               ",\"disabled\":" + (*disabled ? "true" : "false") +
+                                               ",\"revision\":" + std::to_string(rev) + "}\n");
+        } catch (const std::exception& e) {
+            admin.audit().record(req.remote_addr, "fserver_set_state", *sid,
+                                 std::string("disabled=") + (*disabled ? "true" : "false"), false, e.what());
+            return HttpResponse::error(409, e.what());
+        }
+    });
+
+    admin.route("POST", "/v1/ops/server/traffic", [&store, &admin](const HttpRequest& req) {
+        const auto sid = json_get_string(req.body, "server_id");
+        const auto rate = json_get_u64(req.body, "bytes_per_second");
+        if (!sid || sid->empty() || !rate || *rate == 0) {
+            return HttpResponse::error(400, "server_id and positive bytes_per_second required");
+        }
+        try {
+            wire::ListResponse listed;
+            store.list(listed);
+            wire::ApplyConfigRequest apply;
+            *apply.mutable_topology() = listed.topology();
+            apply.set_expected_revision(listed.topology().revision());
+            bool found = false;
+            for (int i = 0; i < apply.mutable_topology()->servers_size(); ++i) {
+                auto* s = apply.mutable_topology()->mutable_servers(i);
+                if (s->id() == *sid) {
+                    s->set_traffic_bytes_per_second(*rate);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return HttpResponse::error(404, "server not found");
+            const auto rev = store.apply_config(apply);
+            admin.audit().record(req.remote_addr, "fserver_set_traffic", *sid,
+                                 "bytes_per_second=" + std::to_string(*rate), true);
+            return HttpResponse::json(200, "{\"ok\":true,\"server_id\":" + json_quote(*sid) +
+                                               ",\"bytes_per_second\":" + std::to_string(*rate) +
+                                               ",\"revision\":" + std::to_string(rev) + "}\n");
+        } catch (const std::exception& e) {
+            admin.audit().record(req.remote_addr, "fserver_set_traffic", *sid,
+                                 "bytes_per_second=" + std::to_string(*rate), false, e.what());
+            return HttpResponse::error(409, e.what());
+        }
+    });
+
+    admin.route("POST", "/v1/ops/fmeta/drain", [&store, &admin](const HttpRequest& req) {
+        const auto nid = json_get_string(req.body, "node_id");
+        const auto draining = json_get_bool(req.body, "draining");
+        const auto disabled = json_get_bool(req.body, "disabled");
+        if (!nid || nid->empty() || !draining) {
+            return HttpResponse::error(400, "node_id and draining (bool) required");
+        }
+        try {
+            wire::ListResponse listed;
+            store.list(listed);
+            const wire::FMeta* existing = nullptr;
+            for (const auto& m : listed.topology().fmetas()) {
+                if (m.id() == *nid) { existing = &m; break; }
+            }
+            if (!existing) return HttpResponse::error(404, "fmeta node not found");
+            wire::SetMetaRequest r;
+            *r.mutable_meta() = *existing;
+            r.mutable_meta()->set_draining(*draining);
+            if (disabled) r.mutable_meta()->set_disabled(*disabled);
+            r.set_expected_revision(listed.topology().revision());
+            const auto rev = store.set_meta(r);
+            admin.audit().record(req.remote_addr, "fmeta_set_drain", *nid,
+                                 std::string("draining=") + (*draining ? "true" : "false"), true);
+            return HttpResponse::json(200, "{\"ok\":true,\"node_id\":" + json_quote(*nid) +
+                                               ",\"draining\":" + (*draining ? "true" : "false") +
+                                               ",\"revision\":" + std::to_string(rev) + "}\n");
+        } catch (const std::exception& e) {
+            admin.audit().record(req.remote_addr, "fmeta_set_drain", *nid,
+                                 std::string("draining=") + (*draining ? "true" : "false"), false, e.what());
+            return HttpResponse::error(409, e.what());
+        }
+    });
+
+    admin.route("POST", "/v1/ops/recovery/pause", [&store, &admin](const HttpRequest& req) {
+        const auto paused = json_get_bool(req.body, "paused");
+        if (!paused) return HttpResponse::error(400, "paused (bool) required");
+        try {
+            wire::ListResponse listed;
+            store.list(listed);
+            wire::ApplyConfigRequest apply;
+            *apply.mutable_topology() = listed.topology();
+            apply.set_expected_revision(listed.topology().revision());
+            apply.mutable_topology()->mutable_recovery_scheduling()->set_paused(*paused);
+            const auto rev = store.apply_config(apply);
+            admin.audit().record(req.remote_addr, "recovery_set_paused", "cluster",
+                                 std::string("paused=") + (*paused ? "true" : "false"), true);
+            return HttpResponse::json(200, std::string("{\"ok\":true,\"paused\":") +
+                                               (*paused ? "true" : "false") +
+                                               ",\"revision\":" + std::to_string(rev) + "}\n");
+        } catch (const std::exception& e) {
+            admin.audit().record(req.remote_addr, "recovery_set_paused", "cluster",
+                                 std::string("paused=") + (*paused ? "true" : "false"), false, e.what());
+            return HttpResponse::error(409, e.what());
+        }
+    });
+
+    admin.route("POST", "/v1/ops/probe", [&monitor, &admin](const HttpRequest& req) {
+        const auto sid = json_get_string(req.body, "server_id").value_or("");
+        const auto scheduled = monitor.request_probe(sid);
+        admin.audit().record(req.remote_addr, "probe_now", sid.empty() ? "all" : sid,
+                             "scheduled=" + std::to_string(scheduled), true);
+        return HttpResponse::json(200, "{\"ok\":true,\"scheduled_servers\":" + std::to_string(scheduled) + "}\n");
+    });
 }
 }
 
@@ -320,10 +672,18 @@ int main(int argc, char** argv) {
         options.enabled_protocols = "baidu_std";
         options.max_concurrency = 64;
         if (server.Start(config.endpoint.c_str(), &options) != 0) return EXIT_FAILURE;
+        std::unique_ptr<chunkstore::admin::Server> admin;
+        if (!config.admin_listen.empty()) {
+            admin = std::make_unique<chunkstore::admin::Server>(config.admin_listen, "fmaster", "master", config.admin_token);
+            register_fmaster_admin(*admin, store, monitor);
+            admin->start();
+            std::cerr << "admin-http=" << admin->bound_address() << '\n';
+        }
         server.RunUntilAskedToQuit();
+        if (admin) admin->stop();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n'
-                  << "usage: fmaster --data-dir=DIR [--listen=HOST:PORT] [--config=FILE] [--fha-config=FILE] [--role=topology|legacy]"
+                  << "usage: fmaster --data-dir=DIR [--listen=HOST:PORT] [--admin-listen=HOST:PORT] [--admin-token=SECRET] [--config=FILE] [--fha-config=FILE] [--role=topology|legacy]"
                      " [--heartbeat-timeout-ms=10000] [--heartbeat-interval-ms=2000] [--probe-timeout-ms=1000] [--recovery-grace-ms=600000] [--recovery-interval-ms=1000] [--recovery-rpc-timeout-ms=300000] [--scrub-interval-ms=1000] [--scrub-pages-per-round=8]\n";
         return EXIT_FAILURE;
     }
