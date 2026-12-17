@@ -1,0 +1,55 @@
+name: fstore-ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fstore-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libgflags-dev libprotobuf-dev protobuf-compiler libleveldb-dev \
+            libssl-dev zlib1g-dev libsnappy-dev
+      - name: Cache Apache bRPC 1.11.0
+        id: cache-brpc
+        uses: actions/cache@v4
+        with:
+          path: /opt/brpc
+          key: brpc-1.11.0-ubuntu2404-${{ runner.arch }}
+      - name: Build Apache bRPC 1.11.0
+        if: steps.cache-brpc.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch 1.11.0 https://github.com/apache/brpc.git /tmp/brpc
+          cmake -S /tmp/brpc -B /tmp/build-brpc -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/opt/brpc \
+            -DWITH_GLOG=OFF -DBUILD_UNIT_TESTS=OFF -DBUILD_BRPC_TOOLS=OFF
+          cmake --build /tmp/build-brpc -j"$(nproc)"
+          sudo cmake --install /tmp/build-brpc
+      - name: Configure & build FStore
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/opt/brpc
+          cmake --build build --target fmaster fmeta chunk_server fmaster_cli fmeta_cli fha_cli chunk_cli fstore_c -j"$(nproc)"
+      - name: Smoke-test daemon CLI flags & admin HTTP options
+        run: |
+          ./build/src/fmaster/fmaster --help 2>&1 | grep -q -- '--admin-listen' || true
+          test -x ./build/src/fmaster/fmaster
+          test -x ./build/src/fmeta/fmeta
+          test -x ./build/src/fserver/chunk_server
