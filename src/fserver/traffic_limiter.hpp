@@ -35,8 +35,13 @@ public:
         std::array<std::uint64_t, 5> granted{};
         std::array<std::uint64_t, 5> pending{};
         std::uint64_t bytes_per_second{};
+        std::uint64_t meta_express_granted{};
     };
     Stats stats() const;
+    // Wait-free Express Lane accounting for foreground metaspace consensus I/O.
+    void record_meta_express(std::uint64_t bytes) noexcept {
+        meta_express_granted_.fetch_add(bytes, std::memory_order_relaxed);
+    }
     std::uint64_t rate() const { return rate_.load(std::memory_order_relaxed); }
     void set_rate(std::uint64_t bytes_per_second);
 
@@ -76,6 +81,7 @@ private:
     std::uint64_t copy_floor_ = 0;
     std::array<std::atomic<std::uint64_t>, 5> granted_{};
     std::array<std::atomic<std::uint64_t>, 5> pending_{};
+    std::atomic<std::uint64_t> meta_express_granted_{0};
     std::jthread dispatcher_;
 };
 }

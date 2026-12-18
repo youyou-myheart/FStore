@@ -439,10 +439,14 @@ void failure_latch_requires_restart_even_after_repair() {
     Directory root;
     {
         fha::FileReplica replica(root.path); replica.create(test::part("log"), 16); replica.write(test::part("log"), 0, "payload");
-        const auto complete = bytes(root.path / (test::part("log") + ".meta"));
-        auto damaged = complete; damaged.back() ^= 1; save(root.path / (test::part("log") + ".meta"), damaged);
+        const auto file = root.path / (test::part("log") + ".meta");
+        const auto saved = fs::last_write_time(file);
+        const auto complete = bytes(file);
+        auto damaged = complete; damaged.back() ^= 1; save(file, damaged);
+        fs::last_write_time(file, saved + std::chrono::seconds(1));
         unit::expect<fha::Corrupt>([&] { replica.head(test::part("log")); });
-        save(root.path / (test::part("log") + ".meta"), complete);
+        save(file, complete);
+        fs::last_write_time(file, saved + std::chrono::seconds(2));
         unit::expect<fha::Unavailable>([&] { replica.create(test::part("new"), 16); });
         unit::expect<fha::Unavailable>([&] { replica.read(test::part("log")); });
         unit::expect<fha::Unavailable>([&] { replica.head(test::part("log")); });

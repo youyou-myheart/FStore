@@ -210,7 +210,7 @@ void TrafficLimiter::run(std::stop_token stop) {
 }
 
 TrafficLimiter::Stats TrafficLimiter::stats() const {
-    Stats result{{}, {}, rate_};
+    Stats result{{}, {}, rate_, meta_express_granted_.load(std::memory_order_relaxed)};
     for (unsigned i = 0; i < queues_.size(); ++i) {
         result.granted[i] = granted_[i].load(std::memory_order_relaxed);
         result.pending[i] = pending_[i].load(std::memory_order_relaxed);

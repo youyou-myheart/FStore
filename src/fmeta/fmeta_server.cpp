@@ -131,17 +131,40 @@ int main(int argc, char** argv) {
         }
         for (const auto& [key, value] : args) {
             (void)value;
-            if (key != "--data-dir" && key != "--node-id" && key != "--cluster-id" && key != "--listen" && key != "--advertise" && key != "--config-timeout-ms" && key != "--admin-listen" && key != "--admin-token") throw std::invalid_argument("unknown option " + key);
+            if (key != "--data-dir" && key != "--node-id" && key != "--cluster-id" &&
+                key != "--listen" && key != "--advertise" && key != "--config-timeout-ms" &&
+                key != "--fha-heartbeat-interval-ms" && key != "--fha-election-timeout-ms" && key != "--fha-rpc-timeout-ms" &&
+                key != "--admin-listen" && key != "--admin-token") {
+                throw std::invalid_argument("unknown option " + key);
+            }
         }
         if (args["--data-dir"].empty() || args["--node-id"].empty() || args["--cluster-id"].empty()) throw std::invalid_argument("data-dir, node-id and cluster-id required");
-        unsigned timeout = 5000;
-        if (args.contains("--config-timeout-ms")) {
-            const auto& text = args.at("--config-timeout-ms"); auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), timeout);
-            if (error != std::errc{} || end != text.data() + text.size() || timeout < 500 || timeout > 3600000) throw std::invalid_argument("invalid config timeout");
+        auto parse_ms = [&](const char* opt, unsigned min_val, unsigned max_val, unsigned fallback) -> unsigned {
+            if (!args.contains(opt)) return fallback;
+            unsigned v = 0;
+            const auto& text = args.at(opt);
+            auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), v);
+            if (error != std::errc{} || end != text.data() + text.size() || v < min_val || v > max_val)
+                throw std::invalid_argument(std::string("invalid ") + opt);
+            return v;
+        };
+        const unsigned timeout = parse_ms("--config-timeout-ms", 500, 3600000, 5000);
+        // Anti-jitter production defaults for dynamic Pool shards: 200ms heartbeat,
+        // 2500ms election lease (>= 3 * heartbeat), and 250ms storage RPC budget
+        // (<= election_timeout / 10), absorbing transient NVMe/fsync tail spikes.
+        const unsigned fha_hb_ms = parse_ms("--fha-heartbeat-interval-ms", 1, 60000, 200);
+        const unsigned fha_elect_ms = parse_ms("--fha-election-timeout-ms", 3, 3600000,
+                                               std::max(2500u, 10u * std::min(fha_hb_ms, 250u)));
+        const unsigned fha_rpc_ms = parse_ms("--fha-rpc-timeout-ms", 1, 60000,
+                                             std::min(fha_hb_ms, fha_elect_ms / 10));
+        if (fha_elect_ms < 3ULL * fha_hb_ms || fha_rpc_ms > fha_elect_ms / 10) {
+            throw std::invalid_argument("invalid FHA timeout relationship: require election >= 3*heartbeat and rpc <= election/10");
         }
         const auto listen = args.contains("--listen") ? args["--listen"] : "127.0.0.1:8091";
         const auto advertise = args.contains("--advertise") ? args["--advertise"] : listen;
-        meta::Runtime runtime(args["--data-dir"], args["--node-id"], args["--cluster-id"], advertise, std::chrono::milliseconds(timeout));
+        meta::Runtime::FhaOptions fha_opts{fha_hb_ms, fha_elect_ms, fha_rpc_ms};
+        meta::Runtime runtime(args["--data-dir"], args["--node-id"], args["--cluster-id"], advertise,
+                              std::chrono::milliseconds(timeout), fha_opts);
         Sync sync(runtime); Data data(runtime); FhaProxy fha(runtime); brpc::Server server;
         for (google::protobuf::Service* service : std::array<google::protobuf::Service*, 3>{&sync, &data, &fha})
             if (server.AddService(service, brpc::SERVER_DOESNT_OWN_SERVICE)) return 1;
@@ -158,7 +181,7 @@ int main(int argc, char** argv) {
                 return chunkstore::admin::HttpResponse::json(st.ready() ? 200 : 503,
                     std::string("{\"ready\":") + (st.ready() ? "true" : "false") + "}\n");
             });
-            admin->route("GET", "/v1/status", [&runtime, &admin](const chunkstore::admin::HttpRequest&) {
+            admin->route("GET", "/v1/status", [&runtime, &admin, fha_hb_ms, fha_elect_ms, fha_rpc_ms](const chunkstore::admin::HttpRequest&) {
                 meta::wire::MetaStatus st;
                 runtime.status(st);
                 std::ostringstream out;
@@ -170,6 +193,9 @@ int main(int argc, char** argv) {
                     << ",\"delta_pushes\":" << st.delta_pushes()
                     << ",\"refresh_pushes\":" << st.refresh_pushes()
                     << ",\"sync_bytes\":" << st.sync_bytes()
+                    << ",\"fha_heartbeat_interval_ms\":" << fha_hb_ms
+                    << ",\"fha_election_timeout_ms\":" << fha_elect_ms
+                    << ",\"fha_rpc_timeout_ms\":" << fha_rpc_ms
                     << ",\"uptime_seconds\":" << admin->uptime_seconds()
                     << ",\"local_shards\":[";
                 for (int i = 0; i < st.local_shards_size(); ++i) {

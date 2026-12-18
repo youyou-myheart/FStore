@@ -618,6 +618,7 @@ State ChunkStore::create_chunk(std::string_view id, std::uint64_t capacity, std:
     }
 
     auto space = reserve_disk(4096);
+    MetaspaceQoS::DataSyncGuard qos_guard(qos_.get(), true);
     impl_->ensure_shard(id, chunk.directory);
     auto staging = chunk.open_path;
     staging.replace_extension(".creating");
@@ -703,6 +704,7 @@ void ChunkStore::append_group(std::string_view id, std::span<AppendGroupItem> re
     }
 
     auto space = reserve_disk(end - offset);
+    MetaspaceQoS::DataSyncGuard qos_guard(qos_.get(), impl_->append_sync == AppendSync::Always);
     // Build bounded vectors on the stack, preserving progress across short writes.
     std::array<iovec, 64> vectors;
     std::span<const std::string_view> buffers;
@@ -775,6 +777,7 @@ std::uint64_t ChunkStore::sync_chunk(std::string_view id, std::optional<std::uin
                              ", stored length " + std::to_string(length));
     }
     // Do not turn a previous failed write/sync into a successful acknowledgement.
+    MetaspaceQoS::DataSyncGuard qos_guard(qos_.get(), true);
     chunk.write_failed = true;
     sync_file(chunk.version->file.get(), true);
     chunk.write_failed = false;
@@ -963,6 +966,7 @@ std::uint64_t ChunkStore::close_chunk(std::string_view id, std::optional<std::ui
                              ", stored length " + std::to_string(length));
     }
     if (chunk.state == State::Open) {
+        MetaspaceQoS::DataSyncGuard qos_guard(qos_.get(), true);
         chunk.write_failed = true;
         // The reason and selected bytes become durable before the rename.
         // A crash before rename leaves an OPEN file; its stale reason is ignored.

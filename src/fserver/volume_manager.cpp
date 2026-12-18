@@ -109,7 +109,11 @@ struct VolumeState {
         volume->filesystem_device = filesystem_device;
         volume->store = std::make_unique<ChunkStore>(path, traffic->rate(), sync, traffic);
         const auto guard = capacity(path); volume->store->configure_capacity(guard);
+        auto qos = std::make_shared<MetaspaceQoS>();
+        volume->store->configure_qos(qos);
         fha::MetaIoOptions io; io.workers = 4; io.idle_poll_us = 0;
+        io.qos = qos;
+        io.express_accounting = [limiter = traffic](std::uint64_t bytes) { limiter->record_meta_express(bytes); };
         volume->meta = std::make_unique<fha::MetaService>(path / ".meta_space",
             [limiter = traffic](std::uint64_t bytes, std::stop_token stop) { return limiter->acquire(TrafficLane::Trash, bytes, stop); }, io);
         volume->meta->store().configure_capacity(guard);

@@ -1,7 +1,10 @@
 #pragma once
 
+#include "common/metaspace_qos.hpp"
 #include "fha/fha_storage.hpp"
 #include "fha_storage.pb.h"
+#include <functional>
+#include <memory>
 #include <thread>
 
 namespace chunkstore::fha {
@@ -15,6 +18,10 @@ struct MetaIoOptions {
     unsigned read_workers = 0;
     // At most one reader owner spins, and competing read owners disable it.
     unsigned idle_poll_us = 50;
+    // Optional Express-Lane QoS coordinator shared with ChunkStore.
+    std::shared_ptr<MetaspaceQoS> qos = {};
+    // Optional wait-free traffic counter callback for foreground metaspace I/O.
+    std::function<void(std::uint64_t)> express_accounting = {};
 };
 struct MetaIoStats {
     std::uint64_t pending_requests = 0, pending_bytes = 0, rejected_requests = 0;

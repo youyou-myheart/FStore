@@ -7,13 +7,21 @@
 #include <chrono>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 namespace chunkstore::meta {
 namespace wire = ::fstore::meta::v1;
 class Runtime {
 public:
+    struct FhaOptions {
+        std::optional<std::uint32_t> heartbeat_interval_ms;
+        std::optional<std::uint32_t> election_timeout_ms;
+        std::optional<std::uint32_t> rpc_timeout_ms;
+    };
     Runtime(const std::filesystem::path& directory, std::string node, std::string cluster, std::string endpoint,
             std::chrono::milliseconds timeout = std::chrono::seconds(5));
+    Runtime(const std::filesystem::path& directory, std::string node, std::string cluster, std::string endpoint,
+            std::chrono::milliseconds timeout, FhaOptions fha_options);
     ~Runtime();
     void push(const wire::PushConfigurationRequest&, wire::MetaStatus&);
     void status(wire::MetaStatus&);
@@ -35,6 +43,7 @@ private:
     const std::string node_, cluster_, endpoint_;
     const std::filesystem::path checkpoint_directory_;
     const std::chrono::milliseconds timeout_;
+    const FhaOptions fha_options_;
     bthread::Mutex mutex_;
     bthread::ConditionVariable idle_;
     bool updating_ = false;

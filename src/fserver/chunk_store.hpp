@@ -1,5 +1,6 @@
 #pragma once
 #include "common/disk_capacity.hpp"
+#include "common/metaspace_qos.hpp"
 
 #include "common/chunk_owner.hpp"
 
@@ -96,6 +97,8 @@ public:
     ReplicaInfo inspect_chunk(std::string_view id, std::uint64_t epoch = 0);
     // Startup only; use one shared guard for stores on the same filesystem.
     void configure_capacity(std::shared_ptr<DiskCapacity> capacity) { capacity_ = std::move(capacity); }
+    void configure_qos(std::shared_ptr<MetaspaceQoS> qos) { qos_ = std::move(qos); }
+    const std::shared_ptr<MetaspaceQoS>& qos() const noexcept { return qos_; }
     DiskCapacity::Status capacity_status() const { return capacity_ ? capacity_->status() : DiskCapacity::Status{}; }
     DiskCapacity::Reservation reserve_disk(std::uint64_t bytes) { return capacity_ ? capacity_->reserve(bytes) : DiskCapacity::Reservation{}; }
     ~ChunkStore();
@@ -137,6 +140,7 @@ private:
     std::uint64_t close_chunk(std::string_view id, std::optional<std::uint64_t> expected_length,
                               std::uint64_t epoch, std::uint64_t recovery_token, State state, bool online_repair = false);
     std::shared_ptr<DiskCapacity> capacity_;
+    std::shared_ptr<MetaspaceQoS> qos_;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

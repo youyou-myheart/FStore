@@ -124,12 +124,15 @@ struct MetaService::IoExecutor : ChunkOwner {
     struct Job : Call {
         std::uint64_t bytes = 0;
         // Reserve room for ordered-write bookkeeping without growing every
-        // slot beyond the original 160 bytes on 64-bit platforms. submit()
-        // checks every concrete RPC capture at compile time.
+        // slot beyond a compact cache-friendly footprint. submit() checks
+        // every concrete RPC capture at compile time.
         alignas(std::max_align_t) std::array<std::byte, 96> capture;
         const wire::WriteRequest* ordered = nullptr;
         Clock::time_point deadline = Clock::time_point::max();
         void (*finish)(Job&, std::exception_ptr, bool) noexcept = nullptr;
+        std::int64_t qos_start_ns = 0;
+        bool qos_write = false;
+        bool qos_active = false;
     };
     struct alignas(64) Worker {
         MpscInbox<Call> inbox;
@@ -141,6 +144,7 @@ struct MetaService::IoExecutor : ChunkOwner {
         std::atomic<std::uint64_t> ordered_waiting{0};
         std::atomic<bool> stopping{false};
         FileReplica* store = nullptr;
+        MetaspaceQoS* qos = nullptr;
         // All nodes are allocated/freed by this fixed owner. Queued jobs keep
         // their admission credits and borrowed RPC objects until completion.
         std::map<std::string, std::multimap<std::uint64_t, Job*>> gaps;
@@ -235,7 +239,17 @@ struct MetaService::IoExecutor : ChunkOwner {
                     auto it = queued.begin(); auto* job = it->second; std::exception_ptr error; Head head{};
                     try {
                         if (Clock::now() >= job->deadline) throw Unavailable("journal append gap deadline expired");
-                        if (!writable(*job, &head)) break;
+                        if (!writable(*job, &head)) {
+                            if (qos) {
+                                for (auto& [_, parked] : queued) {
+                                    if (parked->qos_active) {
+                                        qos->pause_meta_write();
+                                        parked->qos_active = false;
+                                    }
+                                }
+                            }
+                            break;
+                        }
                     } catch (...) { error = std::current_exception(); }
                     if (error || head.sealed || job->ordered->offset() != head.length) {
                         queued.erase(it); ordered_waiting.fetch_sub(1, std::memory_order_relaxed); job->finish(*job, error, false); continue;
@@ -255,6 +269,14 @@ struct MetaService::IoExecutor : ChunkOwner {
                     if (count < 2) { queued.erase(it); ordered_waiting.fetch_sub(1, std::memory_order_relaxed); job->finish(*job, {}, false); continue; }
                     for (std::size_t i = 0; i < count; ++i) queued.erase(queued.begin());
                     ordered_waiting.fetch_sub(count, std::memory_order_relaxed);
+                    if (qos) {
+                        for (std::size_t i = 0; i < count; ++i) {
+                            if (selected[i]->qos_write && !selected[i]->qos_active) {
+                                qos->resume_meta_write();
+                                selected[i]->qos_active = true;
+                            }
+                        }
+                    }
                     try {
                         store->access(first.chunk_id(), first.pg_epoch(), true, [&] {
                             store->append_batch(first.chunk_id(), std::span(requests).first(count));
@@ -335,6 +357,7 @@ struct MetaService::IoExecutor : ChunkOwner {
         for (unsigned i = 0; i < worker_count(); ++i) {
             auto& worker = workers[i];
             worker.store = &store;
+            worker.qos = options.qos.get();
             worker.initialize(o.max_requests);
             worker.thread = std::jthread([this, i] {
                 Scope owner(*this, i == owner_count() ? coordinator_lane : i);
@@ -362,12 +385,25 @@ struct MetaService::IoExecutor : ChunkOwner {
         struct Command { Operation operation; Response* response; google::protobuf::Closure* done; brpc::Controller* call; Worker* worker; };
         static_assert(std::is_trivially_copyable_v<Command> && std::is_trivially_destructible_v<Command>);
         static_assert(sizeof(Command) <= sizeof(Job::capture) && alignof(Command) <= alignof(std::max_align_t));
+        constexpr bool is_read = std::is_same_v<Response, wire::ReadResponse> ||
+                                 std::is_same_v<Response, wire::InventoryResponse>;
         const auto lane = key == coordinator_lane ? owner_count() : key % owner_count();
         auto& worker = workers[lane];
         auto* job = worker.stopping.load(std::memory_order_acquire) ? nullptr : worker.reserve(bytes, options.max_bytes);
         if (!job) {
             worker.rejected.fetch_add(1, std::memory_order_relaxed);
             throw Unavailable("metadata I/O queue is full or stopping");
+        }
+        if (options.express_accounting) options.express_accounting(bytes);
+        if constexpr (is_read) {
+            if (worker.qos) worker.qos->record_meta_read();
+            job->qos_write = false;
+            job->qos_active = false;
+            job->qos_start_ns = 0;
+        } else {
+            job->qos_write = (worker.qos != nullptr);
+            job->qos_active = job->qos_write;
+            job->qos_start_ns = job->qos_write ? worker.qos->begin_meta_write() : 0;
         }
         std::construct_at(reinterpret_cast<Command*>(job->capture.data()), Command{operation, response, done, call, &worker});
         job->bytes = bytes;
@@ -384,6 +420,11 @@ struct MetaService::IoExecutor : ChunkOwner {
                     brpc::ClosureGuard guard(command->done);
                     try { storage_result(*command->response, command->operation); }
                     catch (...) { command->call->SetFailed("metadata I/O could not construct a response"); }
+                    if (job.qos_write) {
+                        worker.qos->end_meta_write(job.bytes, job.qos_start_ns, job.qos_active);
+                        job.qos_write = false;
+                        job.qos_active = false;
+                    }
                 }
                 std::destroy_at(command); worker.release(job);
             };
@@ -397,9 +438,18 @@ struct MetaService::IoExecutor : ChunkOwner {
             auto& worker = *command->worker;
             {
                 brpc::ClosureGuard guard(command->done);
+                if (!written && !error && job.qos_write && !job.qos_active) {
+                    worker.qos->resume_meta_write();
+                    job.qos_active = true;
+                }
                 auto operation = [&](auto* response) { if (error) std::rethrow_exception(error); if (!written) command->operation(response); };
                 try { storage_result(*command->response, operation); }
                 catch (...) { command->call->SetFailed("metadata I/O could not construct a response"); }
+                if (job.qos_write) {
+                    worker.qos->end_meta_write(job.bytes, job.qos_start_ns, job.qos_active);
+                    job.qos_write = false;
+                    job.qos_active = false;
+                }
             }
             std::destroy_at(command);
             worker.release(job);

@@ -417,3 +417,8 @@ add_executable(fha_checkpoint_async_test fha/fha_checkpoint_async.cpp)
 target_link_libraries(fha_checkpoint_async_test PRIVATE fha_storage_rpc)
 add_test(NAME fha_checkpoint_async COMMAND fha_checkpoint_async_test)
 set_tests_properties(fha_checkpoint_async PROPERTIES LABELS "integration" TIMEOUT 120)
+
+add_executable(metaspace_qos_test fserver/metaspace_qos_test.cpp)
+target_link_libraries(metaspace_qos_test PRIVATE chunk_store fha_storage_rpc fmeta_runtime)
+add_test(NAME metaspace_qos COMMAND metaspace_qos_test)
+set_tests_properties(metaspace_qos PROPERTIES LABELS "unit" TIMEOUT 30)

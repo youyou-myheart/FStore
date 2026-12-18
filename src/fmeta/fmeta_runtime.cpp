@@ -8,8 +8,11 @@ namespace master_wire = ::fstore::master::v1;
 namespace control = ::fstore::fha::control::v1;
 Runtime::Runtime(const std::filesystem::path& directory, std::string node, std::string cluster, std::string endpoint,
                  std::chrono::milliseconds timeout)
+    : Runtime(directory, std::move(node), std::move(cluster), std::move(endpoint), timeout, FhaOptions{}) {}
+Runtime::Runtime(const std::filesystem::path& directory, std::string node, std::string cluster, std::string endpoint,
+                 std::chrono::milliseconds timeout, FhaOptions fha_options)
     : node_(std::move(node)), cluster_(std::move(cluster)), endpoint_(std::move(endpoint)),
-      checkpoint_directory_(directory / "fha-checkpoints"), timeout_(timeout),
+      checkpoint_directory_(directory / "fha-checkpoints"), timeout_(timeout), fha_options_(fha_options),
       store_(directory, {}, timeout, std::chrono::milliseconds(100)) {
     if (node_.empty() || cluster_.empty() || endpoint_.empty() || timeout < std::chrono::milliseconds(500))
         throw std::invalid_argument("FMeta requires node/cluster IDs and config timeout >= 500 ms");
@@ -95,6 +98,9 @@ void Runtime::push(const wire::PushConfigurationRequest& request, wire::MetaStat
             if (topology.metadata().has_gc_chunks_per_round()) config.set_gc_chunks_per_round(topology.metadata().gc_chunks_per_round());
             if (topology.metadata().has_fsm_byte_limit()) config.set_fsm_byte_limit(topology.metadata().fsm_byte_limit());
             if (topology.metadata().has_proposal_byte_limit()) config.set_proposal_byte_limit(topology.metadata().proposal_byte_limit());
+            if (fha_options_.heartbeat_interval_ms) config.set_heartbeat_interval_ms(*fha_options_.heartbeat_interval_ms);
+            if (fha_options_.election_timeout_ms) config.set_election_timeout_ms(*fha_options_.election_timeout_ms);
+            if (fha_options_.rpc_timeout_ms) config.set_rpc_timeout_ms(*fha_options_.rpc_timeout_ms);
             config.set_capacity(topology.metadata().capacity()); config.set_bucket_count(topology.metadata().bucket_count());
             for (const auto& voter : topology.metadata().voter_endpoints()) config.add_meta_endpoints(voter);
             bool enabled = false;
