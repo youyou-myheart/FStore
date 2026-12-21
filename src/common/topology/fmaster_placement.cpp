@@ -28,9 +28,29 @@ void require(bool condition, const char* message) {
 }
 
 void normalize_spec(wire::SpaceSpec& spec) {
+    if (spec.has_ec()) {
+        auto& ec = *spec.mutable_ec();
+        require(ec.data_shards() >= 1 && ec.parity_shards() >= 1,
+                "EC space requires data_shards >= 1 and parity_shards >= 1");
+        const std::uint64_t total_shards =
+            static_cast<std::uint64_t>(ec.data_shards()) + ec.parity_shards();
+        require(total_shards <= 16, "EC data_shards + parity_shards must be <= 16");
+        if (!spec.replicas()) spec.set_replicas(static_cast<std::uint32_t>(total_shards));
+        require(spec.replicas() == total_shards,
+                "EC space replicas must equal data_shards + parity_shards");
+        if (!ec.stripe_bytes()) ec.set_stripe_bytes(4ULL << 20);
+        require(ec.stripe_bytes() >= ec.data_shards(),
+                "EC stripe_bytes must be >= data_shards");
+    }
     require(spec.replicas() >= 1 && spec.replicas() <= 16, "replicas must be in 1..16");
     require(spec.chunk_size() > 0 && spec.chunk_size() <= static_cast<std::uint64_t>(INT64_MAX),
             "chunk size must be in 1..INT64_MAX bytes");
+    if (spec.has_ec()) {
+        const auto& ec = spec.ec();
+        const std::uint64_t shard_bytes = (ec.stripe_bytes() + ec.data_shards() - 1) / ec.data_shards();
+        require(shard_bytes <= spec.chunk_size(),
+                "EC per-shard stripe size exceeds Space chunk_size");
+    }
     auto& policy = *spec.mutable_placement_policy();
     require(wire::PlacementPolicy_Mode_IsValid(policy.mode()), "invalid placement policy mode");
     if (!policy.min_datacenters()) {

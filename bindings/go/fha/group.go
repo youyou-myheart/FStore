@@ -45,15 +45,38 @@ type FSM interface {
 // independent of mutable state: earlier proposals may still be in flight.
 type Validator interface{ Validate(command []byte) error }
 
+// StreamingFSM is an optional extension of FSM for arbitrarily large snapshots
+// (> 64 MiB). When implemented, Checkpoint streams fragments directly to FHA
+// storage and Restore streams chunks back without buffering the full image.
+type StreamingFSM interface {
+	FSM
+	SnapshotTo(lsn uint64, write func(chunk []byte) error) error
+	RestoreBegin(lsn uint64, totalBytes uint64) error
+	RestoreChunk(lsn uint64, chunk []byte) error
+	RestoreEnd(lsn uint64) error
+}
+
+// MemberChange describes an online voter membership change on a running FHA group.
+type MemberChange struct {
+	ChangeID     string
+	Epoch        uint64
+	NewRoot      string
+	ManifestID   string
+	NewVoters    [5]string
+	ExcludedMask uint32
+}
+
 type Options struct {
-	// Set Master for cluster allocation, or a unique ShardID for standalone deployment.
+	// Set Master for cluster allocation & live topology subscription, or a unique ShardID for standalone deployment.
 	Master        string
 	ShardID       uint32
 	Provision     bool // Register the group with Master before initial Bootstrap.
 	Group, NodeID string
-	Voters        [5]string     // same ordered list of distinct FServer IPv4:port endpoints
+	Voters        [5]string     // initial ordered list of distinct FServer IPv4:port endpoints
 	RPCTimeout    time.Duration // default 100ms
 	AutoElection  bool          // only after explicit provisioning, never auto-bootstrap
+	// Optional shared OS-thread worker pool so hundreds of groups share N OS threads.
+	Pool *WorkerPool
 }
 
 type Status struct {
@@ -62,25 +85,29 @@ type Status struct {
 	MaintenanceError                                      error // latest periodic follow/renewal error, cleared on success
 }
 type Result struct {
-	LSN    uint64
-	Value  []byte
-	Err    error
-	status Status
+	LSN     uint64
+	Value   []byte
+	Err     error
+	status  Status
+	members [5]string
 }
 
 const (
 	propose = 100 + iota
 	inspect
 	read
+	getMembers
+	changeMemberOp
 )
 
 type request struct {
-	op    int
-	ctx   context.Context
-	data  []byte
-	term  *Term
-	read  func() ([]byte, error)
-	reply chan Result
+	op           int
+	ctx          context.Context
+	data         []byte
+	term         *Term
+	memberChange *MemberChange
+	read         func() ([]byte, error)
+	reply        chan Result
 }
 
 type leaseWindow struct {
@@ -93,23 +120,30 @@ func (w *leaseWindow) valid(now int64) bool {
 }
 
 type Group struct {
-	window   atomic.Pointer[leaseWindow] // immutable, published only by the pinned owner
-	mu       sync.RWMutex
-	closed   bool
-	pending  atomic.Int64
-	queue    chan request
-	done     chan struct{}
-	closeErr error
+	window     atomic.Pointer[leaseWindow] // immutable, published only by the pinned owner
+	mu         sync.RWMutex
+	closed     bool
+	pending    atomic.Int64
+	queue      chan request
+	done       chan struct{}
+	closeErr   error
+	poolWorker *poolWorker
 }
 
-// Open starts a pinned owner, automatic heartbeat renewal and follower tailing.
-// Provision a new group once with Bootstrap, then Campaign or use AutoElection.
-// Reopen an existing group without Bootstrap. The caller owns request dedup.
+// Open starts a pinned owner (or attaches to Options.Pool), automatic heartbeat
+// renewal and follower tailing. Provision a new group once with Bootstrap, then
+// Campaign or use AutoElection. Reopen an existing group without Bootstrap.
 func Open(o Options, fsm FSM) (*Group, error) {
 	if fsm == nil {
 		return nil, ErrInvalid
 	}
 	g := &Group{queue: make(chan request, maxBatch), done: make(chan struct{})}
+	if o.Pool != nil {
+		if err := g.openInPool(o.Pool, o, fsm); err != nil {
+			return nil, err
+		}
+		return g, nil
+	}
 	ready := make(chan error, 1)
 	go g.run(o, fsm, ready)
 	if err := <-ready; err != nil {
@@ -260,6 +294,12 @@ func (g *Group) run(o Options, fsm FSM, ready chan<- error) {
 			case inspect:
 				res.status, res.Err = n.status()
 				res.status.MaintenanceError = maintenance
+			case getMembers:
+				res.members, res.Err = n.members()
+			case changeMemberOp:
+				g.window.Store(nil)
+				res.Err = n.changeMember(*r.memberChange)
+				g.window.Store(n.window())
 			default:
 				res.Err = control(r.op)
 			}
@@ -297,6 +337,18 @@ func (g *Group) Campaign(ctx context.Context) error   { return g.control(ctx, ca
 func (g *Group) StepDown(ctx context.Context) error   { return g.control(ctx, stepDown).Err }
 func (g *Group) CatchUp(ctx context.Context) error    { return g.control(ctx, catchUp).Err }
 func (g *Group) Checkpoint(ctx context.Context) error { return g.control(ctx, checkpoint).Err }
+// RefreshTopology pulls the latest metaspace PG routes from FMaster immediately.
+func (g *Group) RefreshTopology(ctx context.Context) error { return g.control(ctx, refreshTopology).Err }
+// ChangeMember executes an online voter membership change on this FHA group.
+func (g *Group) ChangeMember(ctx context.Context, change MemberChange) error {
+	mc := change
+	return wait(ctx, g.enqueue(request{ctx: ctx, op: changeMemberOp, memberChange: &mc})).Err
+}
+// Members returns the 5 currently active voter endpoints for this group.
+func (g *Group) Members(ctx context.Context) ([5]string, error) {
+	r := g.control(ctx, getMembers)
+	return r.members, r.Err
+}
 func (g *Group) Status(ctx context.Context) (Status, error) {
 	r := g.control(ctx, inspect)
 	return r.status, r.Err

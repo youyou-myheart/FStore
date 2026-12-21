@@ -3,15 +3,18 @@
 #include "common/metaspace.hpp"
 #include "sdk/fmaster_client.hpp"
 #include "fha/fha_instance.hpp"
+#include "fha/fha_routing.hpp"
 #include "fha/fha_storage_rpc.hpp"
 
 #include <arpa/inet.h>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <set>
 #include <thread>
 
@@ -20,11 +23,12 @@ using namespace std::chrono_literals;
 
 struct fstore_fha_image {
     std::string bytes;
+    const fha::SnapshotSink* sink = nullptr; // Non-null during streaming snapshot_to() (no 64 MiB cap).
     bool failed = false;
 };
 
 namespace {
-constexpr size_t max_image = 64ULL << 20;
+constexpr size_t max_legacy_image = 64ULL << 20;
 constexpr size_t max_pending = 2048;
 struct CallbackError : std::runtime_error { using runtime_error::runtime_error; };
 
@@ -56,20 +60,25 @@ class Application final : public fha::Fsm {
     const uintptr_t user_;
     const fstore_fha_callback call_;
     uint64_t applied_ = 0;
+    bool streaming_restore_ = false;
 
-    void invoke(uint32_t event, uint64_t lsn, std::string_view input, fstore_fha_image* image = nullptr) const {
+    void invoke(uint32_t event, uint64_t lsn, fstore_bytes input, fstore_fha_image* image = nullptr) const {
         fstore_error error{};
-        if (call_(user_, event, lsn, {input.data(), input.size()}, image, &error)) {
+        if (call_(user_, event, lsn, input, image, &error)) {
             error.message[sizeof error.message - 1] = 0;
             throw CallbackError(error.message[0] ? error.message : "application FSM callback failed");
         }
     }
 public:
     explicit Application(const fstore_fha_options& o) : user_(o.user), call_(o.callback) {}
-    void validate(std::string_view data) const override { invoke(FSTORE_FHA_VALIDATE, 0, data); }
+    void enable_streaming_restore() noexcept { streaming_restore_ = true; }
+
+    void validate(std::string_view data) const override {
+        invoke(FSTORE_FHA_VALIDATE, 0, {data.data(), data.size()});
+    }
     void apply(uint64_t lsn, std::string_view data) override {
         if (lsn != applied_ + 1) throw fha::Corrupt("non-contiguous application LSN");
-        invoke(FSTORE_FHA_APPLY, lsn, data);
+        invoke(FSTORE_FHA_APPLY, lsn, {data.data(), data.size()});
         applied_ = lsn;
     }
     std::string snapshot() const override {
@@ -78,12 +87,30 @@ public:
         if (image.failed) throw CallbackError("invalid or oversized application snapshot");
         return std::move(image.bytes);
     }
+    // Streams directly into FHA's chunked SnapshotSink without buffering the full
+    // image in memory and without the legacy 64 MiB ceiling.
+    void snapshot_to(const fha::SnapshotSink& sink) const override {
+        fstore_fha_image image;
+        image.sink = &sink;
+        invoke(FSTORE_FHA_SNAPSHOT, applied_, {}, &image);
+        if (image.failed) throw CallbackError("invalid application snapshot");
+    }
     void restore_from(uint64_t lsn, uint64_t size, const fha::SnapshotSource& source) override {
-        if (size > max_image) throw fha::Corrupt("application snapshot exceeds 64 MiB");
+        if (streaming_restore_ || size > max_legacy_image) {
+            invoke(FSTORE_FHA_RESTORE_BEGIN, lsn, {nullptr, static_cast<size_t>(size)});
+            source([&](std::string_view chunk) {
+                if (!chunk.empty()) {
+                    invoke(FSTORE_FHA_RESTORE_CHUNK, lsn, {chunk.data(), chunk.size()});
+                }
+            });
+            invoke(FSTORE_FHA_RESTORE_END, lsn, {nullptr, 0});
+            applied_ = lsn;
+            return;
+        }
         Fsm::restore_from(lsn, size, source);
     }
     void restore(uint64_t lsn, std::string_view data) override {
-        invoke(FSTORE_FHA_RESTORE, lsn, data);
+        invoke(FSTORE_FHA_RESTORE, lsn, {data.data(), data.size()});
         applied_ = lsn;
     }
     uint64_t last_applied() const override { return applied_; }
@@ -111,11 +138,15 @@ std::string endpoint(const char* str) {
 struct fstore_fha {
     using Clock = fha::ProgressLease::Clock;
     std::thread::id owner = std::this_thread::get_id();
+    std::string master_endpoint;
+    std::unique_ptr<fha::RoutedStorage> routed;
+    Application* app_fsm = nullptr; // Non-owning pointer; owned by instance.
     std::unique_ptr<fha::Instance> instance;
     fha::ProgressLease progress{1000ms, Clock::now()};
     bool auto_elect = false;
     std::chrono::milliseconds jitter{};
     Clock::time_point next_campaign{};
+    Clock::time_point next_topology_refresh{};
     uint64_t next_id = 0;
     struct Job { uint64_t id; async::Task<uint64_t> task; };
     std::deque<Job> jobs;
@@ -123,7 +154,41 @@ struct fstore_fha {
     void observe(const fha::Progress& p) {
         progress.observe({p.slot, p.log_sequence, p.length, p.config_epoch, p.activation_bytes}, Clock::now());
     }
+
+    // Queries FMaster for current metaspace PG routes and updates RoutedStorage
+    // so PG migrations and epoch bumps are picked up live without restart.
+    void refresh_topology() {
+        if (master_endpoint.empty() || !routed) return;
+        master::Client mc(master_endpoint, 500, 1000);
+        std::vector<fha::StorageRoute> routes;
+        std::uint32_t start = metaspace::pg_begin;
+        for (;;) {
+            master::wire::ListPGsRequest req;
+            req.set_name(std::string(metaspace::name));
+            req.set_start(start);
+            req.set_limit(256);
+            const auto resp = mc.list_pgs(req);
+            for (const auto& pg : resp.pgs()) {
+                if (!metaspace::contains(pg.id()) || pg.replicas_size() != 5) continue;
+                fha::StorageRoute sr;
+                sr.pg = pg.id();
+                sr.epoch = pg.epoch();
+                sr.recovering = pg.recovering();
+                for (int i = 0; i < 5; ++i) sr.endpoints[static_cast<size_t>(i)] = pg.replicas(i).endpoint();
+                routes.push_back(std::move(sr));
+            }
+            if (!resp.has_next_start() || resp.next_start() <= start) break;
+            start = resp.next_start();
+        }
+        if (!routes.empty()) routed->update(routes);
+        next_topology_refresh = Clock::now() + 5000ms;
+    }
+
     void tick() {
+        const auto now = Clock::now();
+        if (!master_endpoint.empty() && now >= next_topology_refresh) {
+            try { refresh_topology(); } catch (...) { next_topology_refresh = now + 5000ms; }
+        }
         const auto state = instance->status();
         if (state.leader) {
             observe(instance->renew_lease_if_due(100ms));
@@ -131,19 +196,16 @@ struct fstore_fha {
                 instance->collect_garbage(1);
             return;
         }
-        // A failed tail RPC is not proof of progress. An expired detector
-        // permits an election attempt, never a local promotion. Leave FSM
-        // failures and corruption visible without campaigning through them.
         std::exception_ptr unavailable;
         try {
             if (auto p = instance->catch_up()) observe(*p);
         } catch (const fha::Unavailable&) {
             unavailable = std::current_exception();
         }
-        const auto now = Clock::now();
-        if (auto_elect && now >= next_campaign && progress.expired(now - jitter) &&
+        const auto after = Clock::now();
+        if (auto_elect && after >= next_campaign && progress.expired(after - jitter) &&
             !instance->status().leader) {
-            next_campaign = now + 1000ms + jitter;
+            next_campaign = after + 1000ms + jitter;
             instance->campaign();
         } else if (unavailable) std::rethrow_exception(unavailable);
     }
@@ -160,11 +222,21 @@ fha::Instance& checked(fstore_fha* h) {
 extern "C" {
 int fstore_fha_image_append(fstore_fha_image* image, fstore_bytes part) {
     if (!image) return FSTORE_INVALID;
-    if (image->failed || part.size > max_image - image->bytes.size() || (part.size && !part.data)) {
+    if (image->failed || (part.size && !part.data)) {
         image->failed = true;
         return FSTORE_INVALID;
     }
     try {
+        if (image->sink) {
+            if (part.size) {
+                (*image->sink)(std::string_view(static_cast<const char*>(part.data), part.size));
+            }
+            return FSTORE_OK;
+        }
+        if (part.size > max_legacy_image - image->bytes.size()) {
+            image->failed = true;
+            return FSTORE_INVALID;
+        }
         if (part.size) image->bytes.append(static_cast<const char*>(part.data), part.size);
         return FSTORE_OK;
     } catch (...) { image->failed = true; return FSTORE_INTERNAL; }
@@ -197,15 +269,88 @@ int fstore_fha_open(const fstore_fha_options* opt, fstore_fha** out, fstore_erro
                 throw fha::Corrupt("invalid managed FHA Root");
             root = result.root_chunk_id();
         } else root = metaspace::root(opt->shard_id);
+
         auto h = std::make_unique<fstore_fha>();
         h->auto_elect = opt->auto_elect;
         h->jitter = std::chrono::milliseconds(std::hash<std::string_view>{}(opt->node_id) % 200);
+        if (opt->master) h->master_endpoint = opt->master;
+
+        const int timeout_ms = opt->timeout_ms ? static_cast<int>(opt->timeout_ms) : 100;
+        h->routed = std::make_unique<fha::RoutedStorage>(addresses, timeout_ms);
+        if (!h->master_endpoint.empty()) {
+            try { h->refresh_topology(); } catch (...) {}
+        }
+
         std::vector<std::shared_ptr<fha::Replica>> replicas;
-        for (const auto& addr : addresses)
-            replicas.push_back(std::make_shared<fha::RpcReplica>(addr, opt->timeout_ms ? opt->timeout_ms : 100));
+        replicas.reserve(5);
+        for (const auto& addr : addresses) replicas.push_back(h->routed->voter(addr));
+
+        auto fsm = std::make_unique<Application>(*opt);
+        h->app_fsm = fsm.get();
         h->instance = std::make_unique<fha::Instance>(std::move(replicas), root, opt->node_id,
-            fha::max_chunk_bytes, std::make_unique<Application>(*opt));
+            fha::max_chunk_bytes, std::move(fsm));
+        std::vector<std::shared_ptr<fha::Replica>> journals;
+        journals.reserve(5);
+        for (unsigned pos = 0; pos < 5; ++pos) journals.push_back(h->routed->journal(pos));
+        h->instance->configure_journals(std::move(journals));
+        auto* routed_ptr = h->routed.get();
+        h->instance->configure_membership(addresses, [routed_ptr](const std::string& voter) {
+            return routed_ptr->voter(voter);
+        });
         *out = h.release();
+        return FSTORE_OK;
+    } catch (...) { return caught(error); }
+}
+
+int fstore_fha_enable_streaming_restore(fstore_fha* h, fstore_error* error) {
+    try {
+        checked(h);
+        if (h->app_fsm) h->app_fsm->enable_streaming_restore();
+        return FSTORE_OK;
+    } catch (...) { return caught(error); }
+}
+
+int fstore_fha_change_member(fstore_fha* h, const fstore_fha_member_change* req, fstore_error* error) {
+    try {
+        auto& db = checked(h);
+        if (!req || !req->change_id || !*req->change_id)
+            throw std::invalid_argument("invalid FHA membership change request");
+        if (!h->jobs.empty()) return fail(error, FSTORE_BUSY, 0, "drain proposals before membership change");
+        const auto st = db.status();
+        fha::MembershipChange mc;
+        mc.change_id = req->change_id;
+        mc.epoch = req->epoch ? req->epoch : (st.config_epoch + 1);
+        mc.old_root = st.root_id;
+        mc.old_members = st.members;
+        mc.manifest_id = (req->manifest_id && *req->manifest_id) ? std::string(req->manifest_id) : st.manifest_id;
+        mc.excluded = req->excluded_mask;
+        std::set<std::string> unique;
+        for (size_t i = 0; i < 5; ++i) {
+            mc.new_members[i] = endpoint(req->new_voters[i]);
+            if (!unique.insert(mc.new_members[i]).second)
+                throw std::invalid_argument("duplicate target FHA voter");
+        }
+        if (req->new_root && *req->new_root) {
+            mc.new_root = req->new_root;
+        } else {
+            const auto cur_pg = metaspace::pg(st.root_id);
+            const auto next_pg = h->routed->destination(cur_pg).pg;
+            mc.new_root = metaspace::transfer_root(st.root_id, mc.epoch, next_pg);
+        }
+        mc.validate();
+        db.change_member(mc);
+        return FSTORE_OK;
+    } catch (...) { return caught(error); }
+}
+
+int fstore_fha_members(fstore_fha* h, char out[5][128], fstore_error* error) {
+    try {
+        auto& db = checked(h);
+        if (!out) throw std::invalid_argument("missing FHA members buffer");
+        const auto st = db.status();
+        for (size_t i = 0; i < 5; ++i) {
+            std::snprintf(out[i], 128, "%s", st.members[i].c_str());
+        }
         return FSTORE_OK;
     } catch (...) { return caught(error); }
 }
@@ -223,6 +368,7 @@ int fstore_fha_control(fstore_fha* h, uint32_t operation, fstore_error* error) {
             db.step_down(); break;
         case FSTORE_FHA_CHECKPOINT: db.snapshot(); break;
         case FSTORE_FHA_CATCH_UP: if (auto p = db.catch_up()) h->observe(*p); break;
+        case FSTORE_FHA_REFRESH_TOPOLOGY: h->refresh_topology(); break;
         default: throw std::invalid_argument("unknown FHA control");
         }
         return FSTORE_OK;
@@ -252,7 +398,7 @@ int fstore_fha_read_window(fstore_fha* h, fstore_fha_window* out) {
         const auto w = db.read_lease_window();
         *out = {{w.term.config_epoch, w.term.slot}, w.sent.count(), w.deadline.count()};
         return 1;
-    } catch (...) { return 0; } // No fast path. Ordered inspection reports errors.
+    } catch (...) { return 0; }
 }
 
 int fstore_fha_read_begin(fstore_fha* h, fstore_fha_term* out, fstore_error* error) {
@@ -299,19 +445,19 @@ int fstore_fha_poll(fstore_fha* h, int wait, fstore_fha_result* out, fstore_erro
         async::poll(128);
         auto& job = h->jobs.front();
         if (!wait && !job.task.ready()) return 0;
-        *out = {};
-        out->id = job.id;
+        *out = {job.id, 0, {}};
         try { out->lsn = job.task.get(); }
         catch (...) { caught(&out->error); }
         h->jobs.pop_front();
         return 1;
-    } catch (...) { caught(error); return -1; }
+    } catch (...) { return caught(error); }
 }
 
 int fstore_fha_close(fstore_fha* h, fstore_error* error) {
+    if (!h) return FSTORE_OK;
     try {
         checked(h);
-        if (!h->jobs.empty()) return fail(error, FSTORE_BUSY, 0, "unconsumed FHA results");
+        if (!h->jobs.empty()) return fail(error, FSTORE_BUSY, 0, "drain proposals before close");
         delete h;
         return FSTORE_OK;
     } catch (...) { return caught(error); }

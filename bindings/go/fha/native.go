@@ -34,12 +34,13 @@ type native struct {
 }
 
 const (
-	bootstrap  = C.FSTORE_FHA_BOOTSTRAP
-	campaign   = C.FSTORE_FHA_CAMPAIGN
-	tick       = C.FSTORE_FHA_TICK
-	stepDown   = C.FSTORE_FHA_STEP_DOWN
-	checkpoint = C.FSTORE_FHA_CHECKPOINT
-	catchUp    = C.FSTORE_FHA_CATCH_UP
+	bootstrap       = C.FSTORE_FHA_BOOTSTRAP
+	campaign        = C.FSTORE_FHA_CAMPAIGN
+	tick            = C.FSTORE_FHA_TICK
+	stepDown        = C.FSTORE_FHA_STEP_DOWN
+	checkpoint      = C.FSTORE_FHA_CHECKPOINT
+	catchUp         = C.FSTORE_FHA_CATCH_UP
+	refreshTopology = C.FSTORE_FHA_REFRESH_TOPOLOGY
 )
 
 func failure(e *C.fstore_error) error {
@@ -124,8 +125,69 @@ func newNative(o Options, fsm FSM) (*native, error) {
 		n.user.Delete()
 		return nil, failure(&e)
 	}
+	if _, ok := fsm.(StreamingFSM); ok {
+		if C.fstore_fha_enable_streaming_restore(ptr, &e) != 0 {
+			_ = C.fstore_fha_close(ptr, nil)
+			n.user.Delete()
+			return nil, failure(&e)
+		}
+	}
 	n.handle = ptr
 	return n, nil
+}
+
+func (n *native) members() ([5]string, error) {
+	var out [5][128]C.char
+	var e C.fstore_error
+	if C.fstore_fha_members(n.handle, &out[0], &e) != 0 {
+		return [5]string{}, failure(&e)
+	}
+	var res [5]string
+	for i := 0; i < 5; i++ {
+		res[i] = C.GoString(&out[i][0])
+	}
+	return res, nil
+}
+
+func (n *native) changeMember(mc MemberChange) error {
+	var req C.fstore_fha_member_change
+	if mc.ChangeID == "" || strings.IndexByte(mc.ChangeID, 0) >= 0 {
+		return ErrInvalid
+	}
+	cid := C.CString(mc.ChangeID)
+	defer C.free(unsafe.Pointer(cid))
+	req.change_id = cid
+	req.epoch = C.uint64_t(mc.Epoch)
+	req.excluded_mask = C.uint32_t(mc.ExcludedMask)
+	if mc.NewRoot != "" {
+		if strings.IndexByte(mc.NewRoot, 0) >= 0 {
+			return ErrInvalid
+		}
+		nr := C.CString(mc.NewRoot)
+		defer C.free(unsafe.Pointer(nr))
+		req.new_root = nr
+	}
+	if mc.ManifestID != "" {
+		if strings.IndexByte(mc.ManifestID, 0) >= 0 {
+			return ErrInvalid
+		}
+		mid := C.CString(mc.ManifestID)
+		defer C.free(unsafe.Pointer(mid))
+		req.manifest_id = mid
+	}
+	for i, v := range mc.NewVoters {
+		if v == "" || len(v) > 128 || strings.IndexByte(v, 0) >= 0 {
+			return ErrInvalid
+		}
+		cv := C.CString(v)
+		defer C.free(unsafe.Pointer(cv))
+		req.new_voters[i] = cv
+	}
+	var e C.fstore_error
+	if C.fstore_fha_change_member(n.handle, &req, &e) != 0 {
+		return failure(&e)
+	}
+	return nil
 }
 
 func (n *native) close() error {
@@ -246,13 +308,45 @@ func goFHAEvent(id C.uintptr_t, event C.uint32_t, lsn C.uint64_t, input C.fstore
 		err = fsm.Apply(uint64(lsn), data())
 	case C.FSTORE_FHA_RESTORE:
 		err = fsm.Restore(uint64(lsn), data())
-	case C.FSTORE_FHA_SNAPSHOT:
-		var snapshot []byte
-		snapshot, err = fsm.Snapshot(uint64(lsn))
-		if err == nil && C.fstore_fha_image_append(image, view(snapshot)) != 0 {
-			err = errors.New("FHA snapshot copy failed or exceeded 64 MiB")
+	case C.FSTORE_FHA_RESTORE_BEGIN:
+		if sf, ok := fsm.(StreamingFSM); ok {
+			err = sf.RestoreBegin(uint64(lsn), uint64(input.size))
+		} else {
+			err = errors.New("streaming restore requires StreamingFSM")
 		}
-		runtime.KeepAlive(snapshot)
+	case C.FSTORE_FHA_RESTORE_CHUNK:
+		if sf, ok := fsm.(StreamingFSM); ok {
+			err = sf.RestoreChunk(uint64(lsn), data())
+		} else {
+			err = errors.New("streaming restore requires StreamingFSM")
+		}
+	case C.FSTORE_FHA_RESTORE_END:
+		if sf, ok := fsm.(StreamingFSM); ok {
+			err = sf.RestoreEnd(uint64(lsn))
+		} else {
+			err = errors.New("streaming restore requires StreamingFSM")
+		}
+	case C.FSTORE_FHA_SNAPSHOT:
+		if sf, ok := fsm.(StreamingFSM); ok {
+			err = sf.SnapshotTo(uint64(lsn), func(chunk []byte) error {
+				if len(chunk) == 0 {
+					return nil
+				}
+				rc := C.fstore_fha_image_append(image, view(chunk))
+				runtime.KeepAlive(chunk)
+				if rc != 0 {
+					return errors.New("FHA streaming snapshot append failed")
+				}
+				return nil
+			})
+		} else {
+			var snapshot []byte
+			snapshot, err = fsm.Snapshot(uint64(lsn))
+			if err == nil && C.fstore_fha_image_append(image, view(snapshot)) != 0 {
+				err = errors.New("FHA snapshot copy failed or exceeded 64 MiB")
+			}
+			runtime.KeepAlive(snapshot)
+		}
 	default:
 		err = errors.New("unknown FHA callback")
 	}

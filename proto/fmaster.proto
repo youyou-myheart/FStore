@@ -380,10 +380,16 @@ message PlacementPolicy {
   // Empty permits every eligible datacenter.
   repeated string datacenters = 3;
 }
+message EcSpec {
+  uint32 data_shards = 1;    // k (e.g. 4 or 6), >= 1
+  uint32 parity_shards = 2;  // m (e.g. 2 or 3), >= 1
+  uint64 stripe_bytes = 3;   // Logical stripe size (default 4 MiB); shard_bytes <= chunk_size.
+}
 message SpaceSpec {
   uint32 replicas = 1;
   uint64 chunk_size = 2;
   PlacementPolicy placement_policy = 3;
+  optional EcSpec ec = 4;    // Native EC Space: FMaster places k+m distinct FServer shards per PG.
 }
 message Space {
   string name = 1;

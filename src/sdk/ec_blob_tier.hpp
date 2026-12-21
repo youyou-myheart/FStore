@@ -2,6 +2,7 @@
 
 #include "common/erasure.hpp"
 #include "sdk/chunk_client.hpp"
+#include "sdk/space_client.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -25,6 +26,9 @@ struct EcStripe {
     std::uint64_t logical_offset = 0;
     std::uint64_t logical_length = 0;
     std::uint64_t shard_bytes = 0;
+    // Standalone mode: k+m distinct chunk_ids & endpoints.
+    // Managed mode: single FMaster-allocated chunk_id (all k+m PG replicas hold
+    // their respective shard i under this chunk_id); endpoints resolved live from FMaster.
     std::vector<std::string> chunk_ids;
     std::vector<std::string> endpoints;
     std::vector<std::uint32_t> crc32c;
@@ -35,6 +39,7 @@ struct EcBlobManifest {
     unsigned data_shards = 4;
     unsigned parity_shards = 2;
     std::uint64_t logical_length = 0;
+    bool managed = false; // True when backed by a native FMaster EC Space/PG.
     std::vector<EcStripe> stripes;
 };
 
@@ -45,53 +50,72 @@ using EcStreamReader = std::function<std::size_t(char* dst, std::size_t max_byte
 // spread across distinct chunk_servers (reducing storage overhead from 3.0x to
 // 1.5x for 4+2) and transparently reads/reconstructs across up to m node losses.
 //
-// Features:
-// - Persistent ChunkClient connection pool (reuses bRPC channels across stripes).
-// - Parallel async shard writes & reads per stripe via ChunkClient async tasks.
-// - Best-effort orphan chunk cleanup if any shard write fails mid-stripe.
-// - Streaming write (O(stripe_bytes) RAM) for multi-GB checkpoints.
-// - Sub-range fast-path reads (fetches only overlapping byte slices from target
-//   data shards; falls back to full-stripe parity reconstruction on erasure).
+// Supports two modes:
+// 1. Native FMaster-managed EC Space (*_managed methods): allocates ChunkRoutes
+//    via SpaceClient (binding to legal Space/PGs with pg_epoch fencing, FMeta
+//    catalog tracking for DeleteBlob GC, live topology resolution on read, and
+//    RS-based stripe self-healing via repair_ec_stripe).
+// 2. Standalone endpoint mode: direct k+m endpoints for unit/local tests.
 class EcBlobTier {
 public:
     explicit EcBlobTier(ClientOptions options = {});
 
-    // Streams payload one stripe at a time (O(stripe_bytes) RAM) into EC stripes
-    // written & frozen in parallel across target_endpoints.
+    // Native FMaster-managed EC Space streaming write (O(stripe_bytes) RAM).
+    // Uses SpaceSpec.ec (data_shards, parity_shards, stripe_bytes) and FMaster PG placement.
+    EcBlobManifest write_ec_blob_managed(const SpaceClient& space,
+                                         const EcStreamReader& reader,
+                                         std::string_view request_id = {}) const;
+
+    EcBlobManifest write_ec_blob_managed(const SpaceClient& space,
+                                         std::string_view payload,
+                                         std::string_view request_id = {}) const;
+
+    // Reads [offset, offset + length) from a managed EC manifest, resolving live
+    // PG replicas & pg_epoch from FMaster via SpaceClient (handles PG migration).
+    std::string read_ec_blob_managed(const SpaceClient& space,
+                                     const EcBlobManifest& manifest,
+                                     std::uint64_t offset,
+                                     std::size_t length) const;
+
+    // Self-heals missing or corrupt shards in a managed EC stripe onto the current
+    // FMaster PG targets via GF(2^8) Reed-Solomon reconstruction.
+    // Returns the number of repaired shards.
+    unsigned repair_ec_stripe(const SpaceClient& space,
+                              const EcStripe& stripe,
+                              unsigned data_shards,
+                              unsigned parity_shards) const;
+
+    // Standalone streaming write (O(stripe_bytes) RAM) to explicit endpoints.
     EcBlobManifest write_ec_blob_stream(std::uint64_t seq_id,
                                         std::uint32_t space_id,
                                         const EcStreamReader& reader,
                                         const std::vector<std::string>& target_endpoints,
                                         const EcPolicy& policy = {}) const;
 
-    // Convenience overload for in-memory payloads (delegates to write_ec_blob_stream).
+    // Standalone convenience overload for in-memory payloads.
     EcBlobManifest write_ec_blob(std::uint64_t seq_id,
                                  std::uint32_t space_id,
                                  std::string_view payload,
                                  const std::vector<std::string>& target_endpoints,
                                  const EcPolicy& policy = {}) const;
 
-    // Reads [offset, offset + length) transparently from an EC manifest.
-    // Fast path: fetches only the exact overlapping byte sub-ranges from the
-    // needed data shards in parallel (1x read amplification).
-    // Degraded path: if any needed data shard fails or returns short data, fetches
-    // full surviving data + parity shards in parallel, verifies CRC32C, and
-    // reconstructs in-flight via GF(2^8) Reed-Solomon.
+    // Standalone read from an explicit-endpoint EC manifest.
     std::string read_ec_blob(const EcBlobManifest& manifest,
                              std::uint64_t offset,
                              std::size_t length) const;
 
-    // Best-effort deletion of all chunks referenced by a manifest.
+    // Best-effort deletion of all chunks referenced by a standalone manifest.
     void delete_ec_blob(const EcBlobManifest& manifest, bool permanent = false) const;
 
-    // Number of cached endpoint connections currently held in the pool.
+    // Number of cached (endpoint, pg_epoch) connections currently held in the pool.
     std::size_t pooled_connections() const;
 
     static std::string serialize_manifest(const EcBlobManifest& manifest);
     static EcBlobManifest parse_manifest(std::string_view data);
 
 private:
-    std::shared_ptr<ChunkClient> client_for(const std::string& endpoint) const;
+    std::shared_ptr<ChunkClient> client_for(const std::string& endpoint,
+                                            std::uint64_t pg_epoch = 0) const;
 
     ClientOptions options_;
     mutable std::mutex pool_mu_;

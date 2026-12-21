@@ -511,3 +511,92 @@ func TestReadTermRevalidatesOrderedReply(t *testing.T) {
 		}
 	}
 }
+
+type streamingJournal struct {
+	journal
+	restoreBuf bytes.Buffer
+}
+
+func (s *streamingJournal) SnapshotTo(lsn uint64, write func(chunk []byte) error) error {
+	data, err := s.Snapshot(lsn)
+	if err != nil {
+		return err
+	}
+	const step = 4096
+	for off := 0; off < len(data); off += step {
+		end := off + step
+		if end > len(data) {
+			end = len(data)
+		}
+		if err := write(data[off:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (s *streamingJournal) RestoreBegin(lsn uint64, _ uint64) error {
+	s.restoreBuf.Reset()
+	return nil
+}
+func (s *streamingJournal) RestoreChunk(_ uint64, chunk []byte) error {
+	_, err := s.restoreBuf.Write(chunk)
+	return err
+}
+func (s *streamingJournal) RestoreEnd(lsn uint64) error {
+	return s.Restore(lsn, bytes.Clone(s.restoreBuf.Bytes()))
+}
+
+func TestWorkerPoolMultiplexingAndMembers(t *testing.T) {
+	pool := NewWorkerPool(2)
+	defer pool.Close()
+	if pool.Size() != 2 {
+		t.Fatalf("expected pool size 2, got %d", pool.Size())
+	}
+	voters := [5]string{"127.0.0.1:6101", "127.0.0.1:6102", "127.0.0.1:6103", "127.0.0.1:6104", "127.0.0.1:6105"}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Multiplex 12 independent FHA groups onto just 2 OS-pinned worker threads.
+	groups := make([]*Group, 0, 12)
+	for i := 0; i < 12; i++ {
+		var fsm FSM
+		if i%2 == 0 {
+			fsm = &streamingJournal{}
+		} else {
+			fsm = &journal{}
+		}
+		g, err := Open(Options{
+			ShardID: uint32(100 + i),
+			Group:   fmt.Sprintf("pooled-group-%d", i),
+			NodeID:  fmt.Sprintf("node-%d", i),
+			Voters:  voters,
+			Pool:    pool,
+		}, fsm)
+		if err != nil {
+			t.Fatalf("open group %d on worker pool: %v", i, err)
+		}
+		groups = append(groups, g)
+	}
+	defer func() {
+		for _, g := range groups {
+			_ = g.Close()
+		}
+	}()
+
+	for i, g := range groups {
+		gotVoters, err := g.Members(ctx)
+		if err != nil {
+			t.Fatalf("group %d Members: %v", i, err)
+		}
+		if gotVoters != voters {
+			t.Fatalf("group %d voters mismatch: got %v want %v", i, gotVoters, voters)
+		}
+		if err := g.RefreshTopology(ctx); err != nil {
+			t.Fatalf("group %d standalone RefreshTopology should be no-op, got %v", i, err)
+		}
+		// Invalid ChangeMember (missing ChangeID) must return ErrInvalid.
+		if err := g.ChangeMember(ctx, MemberChange{NewVoters: voters}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("group %d expected ErrInvalid for empty ChangeID, got %v", i, err)
+		}
+	}
+}

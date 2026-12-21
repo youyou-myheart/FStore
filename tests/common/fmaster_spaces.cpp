@@ -252,10 +252,53 @@ void verify_distribution(const fs::path& root) {
           "retained initial cursor changed the first Chunk after new bindings");
 }
 
+void verify_native_ec_space(const fs::path& root) {
+    master::Store store(root, {}, std::chrono::minutes(5));
+    for (int i = 1; i <= 6; ++i) node(store, i, i <= 3 ? "dc1" : "dc2");
+
+    wire::CreateSpaceRequest ec_req;
+    ec_req.set_name("ec-cold");
+    ec_req.mutable_spec()->set_chunk_size(1ULL << 20); // 1 MiB per shard
+    ec_req.mutable_spec()->mutable_placement_policy()->set_mode(wire::PlacementPolicy::BALANCED_DATACENTERS);
+    ec_req.mutable_spec()->mutable_ec()->set_data_shards(4);
+    ec_req.mutable_spec()->mutable_ec()->set_parity_shards(2);
+    ec_req.mutable_spec()->mutable_ec()->set_stripe_bytes(4ULL << 20); // 4 MiB stripe -> 1 MiB/shard
+
+    wire::SpaceResponse ec_resp;
+    store.create_space(ec_req, ec_resp);
+    check(ec_resp.space().spec().has_ec(), "EC spec not persisted");
+    check(ec_resp.space().spec().replicas() == 6, "EC 4+2 did not auto-populate replicas=6");
+    check(ec_resp.space().spec().ec().data_shards() == 4 && ec_resp.space().spec().ec().parity_shards() == 2,
+          "EC k/m mismatch");
+
+    const auto ec_pgs = groups(store, "ec-cold", 0, 16);
+    for (int i = 0; i < 16; ++i) {
+        std::set<std::string> servers;
+        for (const auto& r : ec_pgs.pgs(i).replicas()) servers.insert(r.server_id());
+        check(servers.size() == 6, "EC 4+2 PG must place shards across 6 distinct FServers");
+    }
+
+    // Reject mismatched replicas != k + m and stripe_bytes exceeding k * chunk_size.
+    auto bad_replicas = ec_req;
+    bad_replicas.set_name("ec-bad-r");
+    bad_replicas.mutable_spec()->set_replicas(3);
+    rejected([&] { store.create_space(bad_replicas, ec_resp); });
+
+    auto bad_stripe = ec_req;
+    bad_stripe.set_name("ec-bad-s");
+    bad_stripe.mutable_spec()->mutable_ec()->set_stripe_bytes(8ULL << 20); // 2 MiB/shard > 1 MiB chunk_size
+    rejected([&] { store.create_space(bad_stripe, ec_resp); });
+}
+
 int main() {
     char path[] = "/tmp/fstore-spaces-XXXXXX";
     if (!::mkdtemp(path)) return 1;
-    try { verify(path); verify_limits(fs::path(path) / "limits"); verify_distribution(fs::path(path) / "distribution"); }
+    try {
+        verify(path);
+        verify_limits(fs::path(path) / "limits");
+        verify_distribution(fs::path(path) / "distribution");
+        verify_native_ec_space(fs::path(path) / "ec-space");
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; fs::remove_all(path); return 1; }
     fs::remove_all(path);
 }

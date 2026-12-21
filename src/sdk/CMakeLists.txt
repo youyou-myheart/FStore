@@ -10,10 +10,10 @@ target_link_libraries(space_client PUBLIC chunk_client fmaster_client fmeta_clie
 
 # A pure C ABI over the existing asynchronous SDK; no HTTP or gateway process.
 set_target_properties(chunk_client fmaster_client fmeta_client space_client
-    chunk_rpc fmaster_rpc fmeta_rpc fha_storage_proto fha_storage fha_storage_rpc fha
+    chunk_rpc fmaster_rpc fmeta_rpc fha_storage_proto fha_storage fha_storage_rpc fha fha_routing
     fstore_capacity PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(fstore_c SHARED c/fstore_c.cpp c/fstore_fha.cpp)
-target_link_libraries(fstore_c PRIVATE space_client fha_storage_rpc)
+target_link_libraries(fstore_c PRIVATE space_client fha_routing)
 set_target_properties(fstore_c PROPERTIES VERSION 1.0.0 SOVERSION 1
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 include(GNUInstallDirs)

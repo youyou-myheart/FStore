@@ -174,6 +174,30 @@ void test_live_6_node_ec_4_2_tier_and_double_node_loss() {
 
     tier.delete_ec_blob(parsed, false);
 
+    // Verify FEC2 (FMaster-managed, no physical endpoints) manifest round-trip.
+    chunkstore::tier::EcBlobManifest managed;
+    managed.seq_id = 77;
+    managed.data_shards = 4;
+    managed.parity_shards = 2;
+    managed.logical_length = 65536;
+    managed.managed = true;
+    chunkstore::tier::EcStripe ms;
+    ms.logical_offset = 0;
+    ms.logical_length = 65536;
+    ms.shard_bytes = 16384;
+    ms.chunk_ids.push_back(chunkstore::ChunkId{77, 1, 1}.str());
+    ms.crc32c = {11, 22, 33, 44, 55, 66};
+    managed.stripes.push_back(ms);
+    const auto managed_wire = chunkstore::tier::EcBlobTier::serialize_manifest(managed);
+    REQUIRE(managed_wire.starts_with("FEC2 "));
+    const auto managed_parsed = chunkstore::tier::EcBlobTier::parse_manifest(managed_wire);
+    REQUIRE(managed_parsed.managed);
+    REQUIRE(managed_parsed.seq_id == 77);
+    REQUIRE(managed_parsed.stripes.size() == 1);
+    REQUIRE(managed_parsed.stripes[0].endpoints.empty());
+    REQUIRE(managed_parsed.stripes[0].chunk_ids.size() == 1);
+    REQUIRE(managed_parsed.stripes[0].crc32c == ms.crc32c);
+
     for (int i = 0; i < 6; ++i) {
         if (i != 0 && i != 2) nodes[i]->stop();
     }
