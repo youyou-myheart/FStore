@@ -153,14 +153,24 @@ void test_live_6_node_ec_4_2_tier_and_double_node_loss() {
     REQUIRE(tier.pooled_connections() == 6);
     // Verify manifest round-trip serialization.
     const auto wire = chunkstore::tier::EcBlobTier::serialize_manifest(manifest);
+    REQUIRE(wire.starts_with("FEC3 "));
     const auto parsed = chunkstore::tier::EcBlobTier::parse_manifest(wire);
     REQUIRE(parsed.seq_id == 42);
     REQUIRE(parsed.logical_length == payload.size());
     REQUIRE(parsed.stripes.size() == manifest.stripes.size());
+    REQUIRE(!parsed.stripes[0].sub_block_crc32c.empty());
 
-    // Healthy full read + tiny 4 KiB sub-range fast-path read.
+    // Healthy full read + tiny 4 KiB sub-range fast-path read (verified via sub-block CRC).
     REQUIRE(tier.read_ec_blob(parsed, 0, payload.size()) == payload);
     REQUIRE(tier.read_ec_blob(parsed, 12345, 4096) == payload.substr(12345, 4096));
+
+    // Corrupt a sub-block CRC entry in a copy to simulate silent bit-rot on shard 0:
+    // Fast path must detect mismatch and transparently reconstruct correct bytes via parity!
+    {
+        auto corrupted = parsed;
+        corrupted.stripes[0].sub_block_crc32c[0][0] ^= 0xDEADBEEFu;
+        REQUIRE(tier.read_ec_blob(corrupted, 12345, 4096) == payload.substr(12345, 4096));
+    }
 
     // Kill 2 of the 6 chunk_servers (node 0 and node 2) simultaneously!
     nodes[0]->stop();

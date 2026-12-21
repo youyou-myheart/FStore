@@ -249,6 +249,11 @@ struct ChunkScrubber::Impl {
                     if (!group) { group = store.next_scrub_pg(next); if (!group) { next = 0; break; } }
                     next = group->pg.id() + 1;
                     if (group->pg.recovering()) { group.reset(); after.clear(); continue; }
+                    // Native EC Spaces store distinct Reed-Solomon shards per replica slot;
+                    // identical-replica scrubbing would corrupt shards if it copied slot 0 over another slot.
+                    if (!group->metadata && store.space_metadata(group->space).spec().has_ec()) {
+                        group.reset(); after.clear(); continue;
+                    }
                     scan_page(*group, after, stop);
                     if (after.empty()) group.reset();
                 }

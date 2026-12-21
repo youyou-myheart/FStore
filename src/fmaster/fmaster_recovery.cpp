@@ -1,16 +1,21 @@
 #include "fmaster/fmaster_recovery.hpp"
 #include "fmaster/fmaster_scrub.hpp"
 #include "fmaster/fmaster_metadata_recovery.hpp"
+#include "common/erasure.hpp"
 #include "common/metaspace.hpp"
 #include "common/topology/recovery_policy.hpp"
 #include "chunk.pb.h"
 #include "common/rpc/chunk_wire_state.hpp"
 #include <brpc/channel.h>
 #include <brpc/controller.h>
+#include <butil/crc32c.h>
+#include <butil/guid.h>
+#include <butil/iobuf.h>
 #include <algorithm>
 #include <climits>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -35,6 +40,26 @@ void equal_inventory(const data::PGInventoryResponse& a, const data::PGInventory
         if (match_reason && left != right) throw std::runtime_error("copied chunk close reason differs from source");
         if (digest && (a.chunks(i).length() != b.chunks(i).length() || a.chunks(i).capacity() != b.chunks(i).capacity() ||
                        a.chunks(i).crc32c() != b.chunks(i).crc32c())) throw std::runtime_error("PG chunk contents differ between surviving replicas; recovery is blocked");
+    }
+}
+void equal_ec_inventory(const data::PGInventoryResponse& a, const data::PGInventoryResponse& b,
+                        bool require_closed = true) {
+    if (a.chunk_count() != b.chunk_count() || a.chunks_size() != b.chunks_size() ||
+        a.has_next_chunk() != b.has_next_chunk() || a.next_chunk() != b.next_chunk()) {
+        throw std::runtime_error("EC PG inventories disagree; automatic recovery is blocked");
+    }
+    for (int i = 0; i < a.chunks_size(); ++i) {
+        if (a.chunks(i).chunk_id() != b.chunks(i).chunk_id()) {
+            throw std::runtime_error("EC PG Chunk membership differs between shards");
+        }
+        const auto left = detail::wire_state(a.chunks(i)), right = detail::wire_state(b.chunks(i));
+        if (require_closed && (!is_closed(left) || !is_closed(right))) {
+            throw std::runtime_error("EC PG contains an unsealed shard");
+        }
+        // Distinct RS shards share identical shard_bytes/capacity but intentionally have different CRC32C.
+        if (a.chunks(i).length() != b.chunks(i).length() || a.chunks(i).capacity() != b.chunks(i).capacity()) {
+            throw std::runtime_error("EC PG shard dimensions differ between surviving shards; recovery is blocked");
+        }
     }
 }
 }
@@ -96,10 +121,199 @@ struct RecoveryMonitor::Impl {
         if (result.recovery_token() != job.id() || result.mode() != data::PG_SOURCE) throw std::runtime_error("PG sealing fence changed");
         return result;
     }
+    std::vector<std::uint8_t> read_ec_shard_bytes(const std::string& endpoint, const std::string& cid,
+                                                  std::uint64_t total_len, std::uint64_t pg_epoch,
+                                                  std::stop_token stop) {
+        constexpr std::uint64_t kMaxBlock = 8ULL << 20;
+        brpc::Channel channel; brpc::ChannelOptions options;
+        options.protocol = brpc::PROTOCOL_BAIDU_STD; options.connection_type = brpc::CONNECTION_TYPE_SINGLE;
+        options.max_retry = 0; options.connect_timeout_ms = 1000;
+        options.timeout_ms = static_cast<int>(timeout.count());
+        if (channel.Init(endpoint.c_str(), &options) != 0) throw std::runtime_error("invalid EC source endpoint");
+        data::ChunkService_Stub stub(&channel);
+        std::vector<std::uint8_t> out(total_len);
+        std::uint64_t off = 0;
+        while (off < total_len) {
+            if (stop.stop_requested()) throw std::runtime_error("recovery monitor stopping");
+            const auto take = std::min(kMaxBlock, total_len - off);
+            data::ReadRequest req;
+            req.set_chunk_id(cid); req.set_offset(off); req.set_length(take); req.set_pg_epoch(pg_epoch);
+            data::ReadResponse resp; brpc::Controller ctl;
+            const auto call_id = ctl.call_id(); std::stop_callback cancel(stop, [call_id] { brpc::StartCancel(call_id); });
+            stub.ReadChunk(&ctl, &req, &resp, nullptr);
+            if (ctl.Failed()) throw std::runtime_error(endpoint + ": " + ctl.ErrorText());
+            if (!resp.has_status() || resp.status().code() != data::OK) {
+                throw std::runtime_error(endpoint + ": " + resp.status().message());
+            }
+            if (ctl.response_attachment().size() != take) {
+                throw std::runtime_error(endpoint + ": short EC shard read");
+            }
+            ctl.response_attachment().copy_to(out.data() + off, take);
+            off += take;
+        }
+        return out;
+    }
+    void install_ec_shard(const std::string& endpoint, const std::string& cid,
+                          const std::vector<std::uint8_t>& bytes, std::uint64_t capacity,
+                          State state, std::uint64_t recovery_token, std::stop_token stop) {
+        constexpr std::uint64_t kDefaultBlock = 4ULL << 20;
+        brpc::Channel channel; brpc::ChannelOptions options;
+        options.protocol = brpc::PROTOCOL_BAIDU_STD; options.connection_type = brpc::CONNECTION_TYPE_SINGLE;
+        options.max_retry = 0; options.connect_timeout_ms = 1000;
+        options.timeout_ms = static_cast<int>(timeout.count());
+        if (channel.Init(endpoint.c_str(), &options) != 0) throw std::runtime_error("invalid EC target endpoint");
+        data::ChunkService_Stub stub(&channel);
+        data::RepairBlock block;
+        block.set_chunk_id(cid);
+        block.set_recovery_token(recovery_token);
+        block.set_priority(data::NORMAL);
+        block.set_transfer_id(butil::GenerateGUID());
+        block.set_capacity(capacity);
+        block.set_total_length(bytes.size());
+        detail::set_wire_state(block, state);
+
+        std::uint64_t offset = 0;
+        std::uint64_t block_size = std::min<std::uint64_t>(kDefaultBlock, 64ULL << 10);
+        bool contacted = false;
+        try {
+            do {
+                if (stop.stop_requested()) throw std::runtime_error("recovery monitor stopping");
+                const auto take = std::min<std::uint64_t>(block_size, static_cast<std::uint64_t>(bytes.size()) - offset);
+                block.set_offset(offset);
+                block.set_crc32c(take > 0
+                    ? butil::crc32c::Extend(0, reinterpret_cast<const char*>(bytes.data() + offset), take)
+                    : 0u);
+                brpc::Controller ctl;
+                if (take > 0) ctl.request_attachment().append(bytes.data() + offset, take);
+                data::RepairResponse ack;
+                contacted = true;
+                const auto call_id = ctl.call_id(); std::stop_callback cancel(stop, [call_id] { brpc::StartCancel(call_id); });
+                stub.ReceiveRepairBlock(&ctl, &block, &ack, nullptr);
+                if (ctl.Failed()) throw std::runtime_error(endpoint + ": " + ctl.ErrorText());
+                if (!ack.has_status() || ack.status().code() != data::OK || ack.length() != offset + take) {
+                    throw std::runtime_error(endpoint + ": " + ack.status().message());
+                }
+                block_size = ack.suggested_block_bytes() ? std::min<std::uint64_t>(kDefaultBlock, ack.suggested_block_bytes())
+                                                         : kDefaultBlock;
+                offset += take;
+            } while (offset < bytes.size());
+        } catch (...) {
+            if (contacted) {
+                brpc::Controller abort_ctl;
+                abort_ctl.set_timeout_ms(1000);
+                data::RepairResponse ignored;
+                block.set_abort(true);
+                stub.ReceiveRepairBlock(&abort_ctl, &block, &ignored, nullptr);
+            }
+            throw;
+        }
+    }
+    void step_ec(const wire::PGRecovery& job, const wire::EcSpec& ec_spec, std::stop_token stop) {
+        const unsigned k = ec_spec.data_shards();
+        const unsigned m = ec_spec.parity_shards();
+        const unsigned total = k + m;
+        if (static_cast<unsigned>(job.old_pg().replicas_size()) != total ||
+            static_cast<unsigned>(job.new_pg().replicas_size()) != total) {
+            throw std::runtime_error("EC PG replica count does not match k+m");
+        }
+        std::vector<unsigned> source_slots, target_slots;
+        for (unsigned slot = 0; slot < total; ++slot) {
+            const auto& old_ep = job.old_pg().replicas(static_cast<int>(slot)).endpoint();
+            const auto& new_ep = job.new_pg().replicas(static_cast<int>(slot)).endpoint();
+            if (old_ep == new_ep) {
+                source_slots.push_back(slot);
+            } else {
+                target_slots.push_back(slot);
+                if (job.planned_move()) source_slots.push_back(slot);
+            }
+        }
+        if (source_slots.size() < k || target_slots.empty()) {
+            throw std::runtime_error("EC PG recovery requires >= k surviving shards and >= 1 target slot");
+        }
+        if (job.phase() == wire::PREPARING) {
+            for (unsigned slot : source_slots) {
+                fence(job, job.old_pg().replicas(static_cast<int>(slot)), data::PG_SOURCE, stop);
+            }
+            for (unsigned slot : target_slots) {
+                fence(job, job.new_pg().replicas(static_cast<int>(slot)), data::PG_TARGET, stop);
+            }
+            store.advance_recovery(job.id(), job.phase(), wire::SEALING);
+        } else if (job.phase() == wire::SEALING) {
+            // Seal all surviving shard slots without requiring identical per-shard CRC32C.
+            const auto canonical = seal(job, job.old_pg().replicas(static_cast<int>(source_slots.front())), true, stop);
+            for (std::size_t i = 1; i < source_slots.size(); ++i) {
+                equal_ec_inventory(canonical,
+                    seal(job, job.old_pg().replicas(static_cast<int>(source_slots[i])), true, stop), false);
+            }
+            for (unsigned slot : source_slots) {
+                const auto sealed = seal(job, job.old_pg().replicas(static_cast<int>(slot)), false, stop);
+                equal_ec_inventory(canonical, sealed, false);
+                equal_ec_inventory(sealed, sealed, true);
+            }
+            store.advance_recovery(job.id(), job.phase(), canonical.has_next_chunk() ? wire::SEALING : wire::COPYING,
+                                   canonical.has_next_chunk() ? canonical.next_chunk() : "");
+        } else if (job.phase() == wire::COPYING || job.phase() == wire::VERIFYING) {
+            auto canonical = inventory(job, job.old_pg().replicas(static_cast<int>(source_slots.front())), stop);
+            equal_ec_inventory(canonical, canonical, true);
+            for (std::size_t i = 1; i < source_slots.size(); ++i) {
+                equal_ec_inventory(canonical,
+                    inventory(job, job.old_pg().replicas(static_cast<int>(source_slots[i])), stop), true);
+            }
+            std::uint64_t chunks = 0, bytes = 0;
+            if (job.phase() == wire::COPYING) {
+                ec::ReedSolomon rs(k, m);
+                for (int ci = 0; ci < canonical.chunks_size(); ++ci) {
+                    const auto& entry = canonical.chunks(ci);
+                    std::vector<std::vector<std::uint8_t>> shards(total);
+                    std::vector<std::uint8_t> present(total, 0);
+                    unsigned have = 0;
+                    for (unsigned slot : source_slots) {
+                        if (have >= k) break;
+                        if (stop.stop_requested()) throw std::runtime_error("recovery monitor stopping");
+                        const auto& ep = job.old_pg().replicas(static_cast<int>(slot)).endpoint();
+                        try {
+                            shards[slot] = read_ec_shard_bytes(ep, entry.chunk_id(), entry.length(), job.old_pg().epoch(), stop);
+                            present[slot] = 1;
+                            ++have;
+                        } catch (...) {
+                            if (stop.stop_requested()) throw;
+                        }
+                    }
+                    if (have < k) throw std::runtime_error("fewer than k EC shards readable during recovery");
+                    rs.reconstruct(shards, present);
+                    const auto closed_state = detail::wire_state(entry);
+                    for (unsigned slot : target_slots) {
+                        const auto& dst_ep = job.new_pg().replicas(static_cast<int>(slot)).endpoint();
+                        install_ec_shard(dst_ep, entry.chunk_id(), shards[slot], entry.capacity(),
+                                         closed_state, job.id(), stop);
+                        ++chunks;
+                        bytes += entry.length();
+                    }
+                }
+            } else {
+                for (unsigned slot : target_slots) {
+                    equal_ec_inventory(canonical,
+                        inventory(job, job.new_pg().replicas(static_cast<int>(slot)), stop), true);
+                }
+            }
+            const auto next = canonical.has_next_chunk() ? job.phase() :
+                job.phase() == wire::COPYING ? wire::VERIFYING : wire::ACTIVATING;
+            store.advance_recovery(job.id(), job.phase(), next,
+                                   canonical.has_next_chunk() ? canonical.next_chunk() : "", chunks, bytes);
+        } else if (job.phase() == wire::ACTIVATING) {
+            for (const auto& node : job.new_pg().replicas()) fence(job, node, data::PG_ACTIVE, stop);
+            store.advance_recovery(job.id(), job.phase(), wire::RECOVERED);
+        }
+    }
     void step(const wire::PGRecovery& job, std::stop_token stop) {
         if (job.space_name() == metaspace::name) {
             if (!fha) throw std::runtime_error("metaspace recovery requires topology FHA");
             recover_metadata_pg(store, *fha, job, timeout, stop); return;
+        }
+        const auto space = store.space_metadata(job.space_name());
+        if (space.spec().has_ec()) {
+            step_ec(job, space.spec().ec(), stop);
+            return;
         }
         std::vector<wire::ReplicaTarget> sources, targets;
         for (const auto& node : job.new_pg().replicas()) {

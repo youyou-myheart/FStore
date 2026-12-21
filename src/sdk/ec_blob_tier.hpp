@@ -20,18 +20,22 @@ struct EcPolicy {
     unsigned parity_shards = 2;
     std::uint64_t min_blob_bytes = 16ULL << 20; // Default 16 MiB threshold for EC tiering
     std::size_t stripe_bytes = 4ULL << 20;      // Default 4 MiB logical stripe (1 MiB per shard for 4+2)
+    std::uint32_t sub_block_bytes = 64u << 10;  // 64 KiB sub-block CRC granularity for fast-path bit-rot detection
 };
 
 struct EcStripe {
     std::uint64_t logical_offset = 0;
     std::uint64_t logical_length = 0;
     std::uint64_t shard_bytes = 0;
+    std::uint32_t sub_block_bytes = 64u << 10;
     // Standalone mode: k+m distinct chunk_ids & endpoints.
     // Managed mode: single FMaster-allocated chunk_id (all k+m PG replicas hold
     // their respective shard i under this chunk_id); endpoints resolved live from FMaster.
     std::vector<std::string> chunk_ids;
     std::vector<std::string> endpoints;
     std::vector<std::uint32_t> crc32c;
+    // Per-shard sub-block CRC32C table: sub_block_crc32c[shard_idx][block_idx].
+    std::vector<std::vector<std::uint32_t>> sub_block_crc32c;
 };
 
 struct EcBlobManifest {
@@ -109,17 +113,29 @@ public:
 
     // Number of cached (endpoint, pg_epoch) connections currently held in the pool.
     std::size_t pooled_connections() const;
+    // Number of cached managed PG routes (avoids per-stripe FMeta LocateChunk RPCs).
+    std::size_t cached_pg_routes() const;
 
     static std::string serialize_manifest(const EcBlobManifest& manifest);
     static EcBlobManifest parse_manifest(std::string_view data);
 
 private:
+    struct CachedPgRoute {
+        std::uint64_t epoch = 0;
+        std::vector<std::string> endpoints;
+    };
+
     std::shared_ptr<ChunkClient> client_for(const std::string& endpoint,
                                             std::uint64_t pg_epoch = 0) const;
+    CachedPgRoute resolve_managed_pg(const SpaceClient& space,
+                                     const std::string& cid,
+                                     bool force_refresh = false) const;
 
     ClientOptions options_;
     mutable std::mutex pool_mu_;
     mutable std::unordered_map<std::string, std::shared_ptr<ChunkClient>> client_pool_;
+    mutable std::mutex pg_cache_mu_;
+    mutable std::unordered_map<std::uint32_t, CachedPgRoute> pg_route_cache_;
 };
 
 } // namespace chunkstore::tier

@@ -8,6 +8,20 @@
 
 namespace chunkstore::tier {
 namespace {
+constexpr std::uint32_t kDefaultSubBlockBytes = 64u << 10;
+
+std::vector<std::uint32_t> compute_sub_block_crcs(std::span<const std::uint8_t> shard,
+                                                  std::uint32_t sub_block_bytes) {
+    const std::uint32_t blk = sub_block_bytes ? sub_block_bytes : kDefaultSubBlockBytes;
+    std::vector<std::uint32_t> out;
+    out.reserve((shard.size() + blk - 1) / blk);
+    for (std::size_t off = 0; off < shard.size(); off += blk) {
+        const std::size_t len = std::min<std::size_t>(blk, shard.size() - off);
+        out.push_back(ec::ReedSolomon::crc32c(shard.subspan(off, len)));
+    }
+    return out;
+}
+
 async::Task<void> write_one_shard_async(std::shared_ptr<ChunkClient> client,
                                         std::string cid,
                                         std::string data) {
@@ -22,12 +36,49 @@ struct ShardSliceResult {
     std::string data;
 };
 
-async::Task<ShardSliceResult> read_slice_async(std::shared_ptr<ChunkClient> client,
-                                               std::string cid,
-                                               std::uint64_t off,
-                                               std::size_t len) {
+// Reads [off, off + len) with sub-block CRC32C verification when sub_block_crcs
+// are present. Aligns the read to sub_block_bytes boundaries so silent bit-rot
+// is caught on the fast path and triggers RS reconstruction automatically.
+async::Task<ShardSliceResult> read_slice_verified_async(
+    std::shared_ptr<ChunkClient> client,
+    std::string cid,
+    std::uint64_t shard_bytes,
+    std::uint64_t off,
+    std::size_t len,
+    std::uint32_t sub_block_bytes,
+    std::vector<std::uint32_t> sub_block_crcs) {
     ShardSliceResult res;
     try {
+        if (!sub_block_crcs.empty() && sub_block_bytes > 0 && len > 0) {
+            const std::uint64_t first_blk = off / sub_block_bytes;
+            const std::uint64_t last_blk = (off + len - 1) / sub_block_bytes;
+            const std::uint64_t read_start = first_blk * sub_block_bytes;
+            const std::uint64_t read_end = std::min(shard_bytes, (last_blk + 1) * sub_block_bytes);
+            const std::size_t read_len = static_cast<std::size_t>(read_end - read_start);
+
+            const auto buf = co_await client->read_chunk_async(std::move(cid), read_start, read_len);
+            if (buf.size() != read_len) co_return res;
+
+            std::vector<std::uint8_t> aligned(read_len);
+            buf.copy_to(aligned.data(), read_len);
+
+            for (std::uint64_t b = first_blk; b <= last_blk; ++b) {
+                if (b >= sub_block_crcs.size()) co_return res;
+                const std::size_t rel = static_cast<std::size_t>((b - first_blk) * sub_block_bytes);
+                const std::size_t blk_len = std::min<std::size_t>(sub_block_bytes, read_len - rel);
+                const auto actual = ec::ReedSolomon::crc32c(
+                    std::span<const std::uint8_t>(aligned.data() + rel, blk_len));
+                if (actual != sub_block_crcs[static_cast<std::size_t>(b)]) {
+                    // Silent corruption detected on fast path -> escalate to RS recovery.
+                    co_return res;
+                }
+            }
+            const std::size_t inner_off = static_cast<std::size_t>(off - read_start);
+            res.data.assign(reinterpret_cast<const char*>(aligned.data() + inner_off), len);
+            res.ok = true;
+            co_return res;
+        }
+
         const auto buf = co_await client->read_chunk_async(std::move(cid), off, len);
         if (buf.size() == len) {
             res.data.resize(len);
@@ -64,6 +115,23 @@ async::Task<FullShardResult> read_full_verified_async(std::shared_ptr<ChunkClien
     }
     co_return res;
 }
+
+std::string extract_stripe_range(const std::vector<std::vector<std::uint8_t>>& shards,
+                                 std::uint64_t shard_bytes,
+                                 std::uint64_t clip_start,
+                                 std::uint64_t clip_end) {
+    std::string out;
+    out.reserve(static_cast<std::size_t>(clip_end - clip_start));
+    for (std::uint64_t p = clip_start; p < clip_end;) {
+        const auto shard_idx = static_cast<unsigned>(p / shard_bytes);
+        const auto in_shard = static_cast<std::size_t>(p % shard_bytes);
+        const auto take = static_cast<std::size_t>(
+            std::min<std::uint64_t>(shard_bytes - in_shard, clip_end - p));
+        out.append(reinterpret_cast<const char*>(shards[shard_idx].data() + in_shard), take);
+        p += take;
+    }
+    return out;
+}
 } // namespace
 
 EcBlobTier::EcBlobTier(ClientOptions options) : options_(options) {}
@@ -86,6 +154,36 @@ std::size_t EcBlobTier::pooled_connections() const {
     return client_pool_.size();
 }
 
+std::size_t EcBlobTier::cached_pg_routes() const {
+    std::lock_guard lock(pg_cache_mu_);
+    return pg_route_cache_.size();
+}
+
+EcBlobTier::CachedPgRoute EcBlobTier::resolve_managed_pg(const SpaceClient& space,
+                                                         const std::string& cid,
+                                                         bool force_refresh) const {
+    const std::uint32_t pg_id = ChunkId::parse(cid).pg();
+    if (!force_refresh) {
+        std::lock_guard lock(pg_cache_mu_);
+        if (auto it = pg_route_cache_.find(pg_id); it != pg_route_cache_.end()) {
+            return it->second;
+        }
+    }
+    const auto sc = space.open_chunk(cid);
+    const auto& pg = sc.route().pg();
+    CachedPgRoute route;
+    route.epoch = pg.epoch();
+    route.endpoints.reserve(static_cast<std::size_t>(pg.replicas_size()));
+    for (int i = 0; i < pg.replicas_size(); ++i) {
+        route.endpoints.push_back(pg.replicas(i).endpoint());
+    }
+    {
+        std::lock_guard lock(pg_cache_mu_);
+        pg_route_cache_[pg_id] = route;
+    }
+    return route;
+}
+
 EcBlobManifest EcBlobTier::write_ec_blob_managed(const SpaceClient& space,
                                                  const EcStreamReader& reader,
                                                  std::string_view request_id) const {
@@ -101,6 +199,7 @@ EcBlobManifest EcBlobTier::write_ec_blob_managed(const SpaceClient& space,
     const unsigned m = spec.ec().parity_shards();
     const unsigned total = k + m;
     const std::size_t stripe_bytes = spec.ec().stripe_bytes() ? spec.ec().stripe_bytes() : (4ULL << 20);
+    const std::uint32_t sub_block = kDefaultSubBlockBytes;
 
     ec::ReedSolomon rs(k, m);
     EcBlobManifest manifest;
@@ -140,6 +239,15 @@ EcBlobManifest EcBlobTier::write_ec_blob_managed(const SpaceClient& space,
         if (static_cast<unsigned>(pg.replicas_size()) < total) {
             throw std::runtime_error("FMaster PG has fewer replicas than EC k+m");
         }
+        // Warm PG route cache from allocation response.
+        {
+            CachedPgRoute cached;
+            cached.epoch = pg.epoch();
+            cached.endpoints.reserve(static_cast<std::size_t>(pg.replicas_size()));
+            for (int i = 0; i < pg.replicas_size(); ++i) cached.endpoints.push_back(pg.replicas(i).endpoint());
+            std::lock_guard lock(pg_cache_mu_);
+            pg_route_cache_[pg.id()] = std::move(cached);
+        }
 
         const std::uint64_t stripe_len = filled;
         const std::uint64_t shard_len = std::max<std::uint64_t>(1, (stripe_len + k - 1) / k);
@@ -164,14 +272,17 @@ EcBlobManifest EcBlobTier::write_ec_blob_managed(const SpaceClient& space,
         stripe.logical_offset = logical_pos;
         stripe.logical_length = stripe_len;
         stripe.shard_bytes = shard_len;
-        stripe.chunk_ids.push_back(sc.id()); // Single FMaster-managed ChunkId for the whole stripe.
+        stripe.sub_block_bytes = sub_block;
+        stripe.chunk_ids.push_back(sc.id());
         stripe.crc32c.reserve(total);
+        stripe.sub_block_crc32c.reserve(total);
 
         std::vector<async::Task<void>> tasks;
         tasks.reserve(total);
         for (unsigned i = 0; i < total; ++i) {
             const auto& ep = pg.replicas(static_cast<int>(i)).endpoint();
             stripe.crc32c.push_back(ec::ReedSolomon::crc32c(shard_bufs[i]));
+            stripe.sub_block_crc32c.push_back(compute_sub_block_crcs(shard_bufs[i], sub_block));
             std::string shard_str(reinterpret_cast<const char*>(shard_bufs[i].data()), shard_len);
             tasks.push_back(write_one_shard_async(client_for(ep, pg.epoch()), sc.id(), std::move(shard_str)));
         }
@@ -234,43 +345,61 @@ std::string EcBlobTier::read_ec_blob_managed(const SpaceClient& space,
     const unsigned m = manifest.parity_shards;
     const unsigned total = k + m;
     ec::ReedSolomon rs(k, m);
-
-    std::string out;
-    out.reserve(length);
     const std::uint64_t req_end = offset + length;
 
+    // Stage 1: Launch cross-stripe pipelined fast-path reads concurrently using cached PG routes.
+    struct PendingStripe {
+        const EcStripe* stripe = nullptr;
+        std::uint64_t clip_start = 0;
+        std::uint64_t clip_end = 0;
+        CachedPgRoute route;
+        std::vector<async::Task<ShardSliceResult>> fast_tasks;
+    };
+    std::vector<PendingStripe> pipeline;
     for (const auto& stripe : manifest.stripes) {
         const std::uint64_t s_start = stripe.logical_offset;
         const std::uint64_t s_end = s_start + stripe.logical_length;
         if (s_end <= offset || s_start >= req_end) continue;
         if (stripe.chunk_ids.empty()) throw std::invalid_argument("managed EC stripe missing chunk_id");
 
-        const auto& cid = stripe.chunk_ids[0];
-        const auto sc = space.open_chunk(cid);
-        const auto& pg = sc.route().pg();
-        if (static_cast<unsigned>(pg.replicas_size()) < total) {
+        PendingStripe ps;
+        ps.stripe = &stripe;
+        ps.clip_start = std::max(offset, s_start) - s_start;
+        ps.clip_end = std::min(req_end, s_end) - s_start;
+        ps.route = resolve_managed_pg(space, stripe.chunk_ids[0], false);
+        if (ps.route.endpoints.size() < total) {
+            ps.route = resolve_managed_pg(space, stripe.chunk_ids[0], true);
+        }
+        if (ps.route.endpoints.size() < total) {
             throw std::runtime_error("FMaster PG has fewer replicas than EC k+m");
         }
 
-        const std::uint64_t clip_start = std::max(offset, s_start) - s_start;
-        const std::uint64_t clip_end = std::min(req_end, s_end) - s_start;
-
-        // Fast path: sub-range parallel read from live FMaster PG data shard targets.
-        std::vector<async::Task<ShardSliceResult>> fast_tasks;
-        for (std::uint64_t p = clip_start; p < clip_end;) {
+        const auto& cid = stripe.chunk_ids[0];
+        for (std::uint64_t p = ps.clip_start; p < ps.clip_end;) {
             const auto shard_idx = static_cast<unsigned>(p / stripe.shard_bytes);
             const auto in_shard = p % stripe.shard_bytes;
             const auto take = static_cast<std::size_t>(
-                std::min<std::uint64_t>(stripe.shard_bytes - in_shard, clip_end - p));
-            const auto& ep = pg.replicas(static_cast<int>(shard_idx)).endpoint();
-            fast_tasks.push_back(read_slice_async(client_for(ep, pg.epoch()), cid, in_shard, take));
+                std::min<std::uint64_t>(stripe.shard_bytes - in_shard, ps.clip_end - p));
+            std::vector<std::uint32_t> sub_crcs;
+            if (shard_idx < stripe.sub_block_crc32c.size()) {
+                sub_crcs = stripe.sub_block_crc32c[shard_idx];
+            }
+            ps.fast_tasks.push_back(read_slice_verified_async(
+                client_for(ps.route.endpoints[shard_idx], ps.route.epoch),
+                cid, stripe.shard_bytes, in_shard, take, stripe.sub_block_bytes, std::move(sub_crcs)));
             p += take;
         }
+        pipeline.push_back(std::move(ps));
+    }
 
+    // Stage 2: Collect pipelined results; fall back to refreshed route + RS reconstruction only on failure/bit-rot.
+    std::string out;
+    out.reserve(length);
+    for (auto& ps : pipeline) {
         bool fast_ok = true;
         std::vector<ShardSliceResult> fast_results;
-        fast_results.reserve(fast_tasks.size());
-        for (auto& t : fast_tasks) {
+        fast_results.reserve(ps.fast_tasks.size());
+        for (auto& t : ps.fast_tasks) {
             auto res = t.get();
             if (!res.ok) fast_ok = false;
             fast_results.push_back(std::move(res));
@@ -280,13 +409,20 @@ std::string EcBlobTier::read_ec_blob_managed(const SpaceClient& space,
             continue;
         }
 
-        // Degraded path: parallel full-stripe read + CRC32C verify + RS reconstruction.
+        // Refresh PG route once on fast-path failure in case PG migrated / epoch advanced.
+        const auto& stripe = *ps.stripe;
+        const auto& cid = stripe.chunk_ids[0];
+        const auto live_route = resolve_managed_pg(space, cid, true);
+        if (live_route.endpoints.size() < total) {
+            throw std::runtime_error("FMaster PG has fewer replicas than EC k+m");
+        }
+
         std::vector<async::Task<FullShardResult>> full_tasks;
         full_tasks.reserve(total);
         for (unsigned i = 0; i < total; ++i) {
-            const auto& ep = pg.replicas(static_cast<int>(i)).endpoint();
             full_tasks.push_back(read_full_verified_async(
-                client_for(ep, pg.epoch()), cid, stripe.shard_bytes, stripe.crc32c[i]));
+                client_for(live_route.endpoints[i], live_route.epoch),
+                cid, stripe.shard_bytes, stripe.crc32c[i]));
         }
 
         std::vector<std::vector<std::uint8_t>> shards(total);
@@ -311,15 +447,7 @@ std::string EcBlobTier::read_ec_blob_managed(const SpaceClient& space,
             }
         }
         if (need_reconstruct) rs.reconstruct(shards, present);
-
-        for (std::uint64_t p = clip_start; p < clip_end;) {
-            const auto shard_idx = static_cast<unsigned>(p / stripe.shard_bytes);
-            const auto in_shard = static_cast<std::size_t>(p % stripe.shard_bytes);
-            const auto take = static_cast<std::size_t>(
-                std::min<std::uint64_t>(stripe.shard_bytes - in_shard, clip_end - p));
-            out.append(reinterpret_cast<const char*>(shards[shard_idx].data() + in_shard), take);
-            p += take;
-        }
+        out.append(extract_stripe_range(shards, stripe.shard_bytes, ps.clip_start, ps.clip_end));
     }
     return out;
 }
@@ -331,18 +459,16 @@ unsigned EcBlobTier::repair_ec_stripe(const SpaceClient& space,
     if (stripe.chunk_ids.empty()) throw std::invalid_argument("managed EC stripe missing chunk_id");
     const unsigned total = data_shards + parity_shards;
     const auto& cid = stripe.chunk_ids[0];
-    const auto sc = space.open_chunk(cid);
-    const auto& pg = sc.route().pg();
-    if (static_cast<unsigned>(pg.replicas_size()) < total) {
+    const auto route = resolve_managed_pg(space, cid, true);
+    if (route.endpoints.size() < total) {
         throw std::runtime_error("FMaster PG has fewer replicas than EC k+m");
     }
 
     std::vector<async::Task<FullShardResult>> tasks;
     tasks.reserve(total);
     for (unsigned i = 0; i < total; ++i) {
-        const auto& ep = pg.replicas(static_cast<int>(i)).endpoint();
         tasks.push_back(read_full_verified_async(
-            client_for(ep, pg.epoch()), cid, stripe.shard_bytes, stripe.crc32c[i]));
+            client_for(route.endpoints[i], route.epoch), cid, stripe.shard_bytes, stripe.crc32c[i]));
     }
 
     std::vector<std::vector<std::uint8_t>> shards(total);
@@ -367,8 +493,7 @@ unsigned EcBlobTier::repair_ec_stripe(const SpaceClient& space,
     unsigned repaired = 0;
     for (unsigned i = 0; i < total; ++i) {
         if (present[i]) continue;
-        const auto& ep = pg.replicas(static_cast<int>(i)).endpoint();
-        auto cli = client_for(ep, pg.epoch());
+        auto cli = client_for(route.endpoints[i], route.epoch);
         try {
             cli->delete_chunk(cid, false);
         } catch (...) {}
@@ -396,6 +521,7 @@ EcBlobManifest EcBlobTier::write_ec_blob_stream(std::uint64_t seq_id,
     if (!reader) {
         throw std::invalid_argument("EC stream reader must not be null");
     }
+    const std::uint32_t sub_block = policy.sub_block_bytes ? policy.sub_block_bytes : kDefaultSubBlockBytes;
 
     ec::ReedSolomon rs(k, m);
     EcBlobManifest manifest;
@@ -443,9 +569,11 @@ EcBlobManifest EcBlobTier::write_ec_blob_stream(std::uint64_t seq_id,
             stripe.logical_offset = logical_pos;
             stripe.logical_length = stripe_len;
             stripe.shard_bytes = shard_len;
+            stripe.sub_block_bytes = sub_block;
             stripe.chunk_ids.reserve(total);
             stripe.endpoints.reserve(total);
             stripe.crc32c.reserve(total);
+            stripe.sub_block_crc32c.reserve(total);
 
             std::vector<async::Task<void>> tasks;
             tasks.reserve(total);
@@ -456,6 +584,7 @@ EcBlobManifest EcBlobTier::write_ec_blob_stream(std::uint64_t seq_id,
                 stripe.chunk_ids.push_back(cid);
                 stripe.endpoints.push_back(ep);
                 stripe.crc32c.push_back(crc);
+                stripe.sub_block_crc32c.push_back(compute_sub_block_crcs(shard_bufs[i], sub_block));
 
                 std::string shard_str(reinterpret_cast<const char*>(shard_bufs[i].data()), shard_len);
                 tasks.push_back(write_one_shard_async(client_for(ep), cid, std::move(shard_str)));
@@ -520,34 +649,51 @@ std::string EcBlobTier::read_ec_blob(const EcBlobManifest& manifest,
     const unsigned m = manifest.parity_shards;
     const unsigned total = k + m;
     ec::ReedSolomon rs(k, m);
-
-    std::string out;
-    out.reserve(length);
     const std::uint64_t req_end = offset + length;
 
+    // Cross-stripe pipelined fast path with sub-block CRC verification.
+    struct PendingStripe {
+        const EcStripe* stripe = nullptr;
+        std::uint64_t clip_start = 0;
+        std::uint64_t clip_end = 0;
+        std::vector<async::Task<ShardSliceResult>> fast_tasks;
+    };
+    std::vector<PendingStripe> pipeline;
     for (const auto& stripe : manifest.stripes) {
         const std::uint64_t s_start = stripe.logical_offset;
         const std::uint64_t s_end = s_start + stripe.logical_length;
         if (s_end <= offset || s_start >= req_end) continue;
 
-        const std::uint64_t clip_start = std::max(offset, s_start) - s_start;
-        const std::uint64_t clip_end = std::min(req_end, s_end) - s_start;
+        PendingStripe ps;
+        ps.stripe = &stripe;
+        ps.clip_start = std::max(offset, s_start) - s_start;
+        ps.clip_end = std::min(req_end, s_end) - s_start;
 
-        std::vector<async::Task<ShardSliceResult>> fast_tasks;
-        for (std::uint64_t p = clip_start; p < clip_end;) {
+        for (std::uint64_t p = ps.clip_start; p < ps.clip_end;) {
             const auto shard_idx = static_cast<unsigned>(p / stripe.shard_bytes);
             const auto in_shard = p % stripe.shard_bytes;
             const auto take = static_cast<std::size_t>(
-                std::min<std::uint64_t>(stripe.shard_bytes - in_shard, clip_end - p));
-            fast_tasks.push_back(read_slice_async(
-                client_for(stripe.endpoints[shard_idx]), stripe.chunk_ids[shard_idx], in_shard, take));
+                std::min<std::uint64_t>(stripe.shard_bytes - in_shard, ps.clip_end - p));
+            std::vector<std::uint32_t> sub_crcs;
+            if (shard_idx < stripe.sub_block_crc32c.size()) {
+                sub_crcs = stripe.sub_block_crc32c[shard_idx];
+            }
+            ps.fast_tasks.push_back(read_slice_verified_async(
+                client_for(stripe.endpoints[shard_idx]),
+                stripe.chunk_ids[shard_idx], stripe.shard_bytes, in_shard, take,
+                stripe.sub_block_bytes, std::move(sub_crcs)));
             p += take;
         }
+        pipeline.push_back(std::move(ps));
+    }
 
+    std::string out;
+    out.reserve(length);
+    for (auto& ps : pipeline) {
         bool fast_ok = true;
         std::vector<ShardSliceResult> fast_results;
-        fast_results.reserve(fast_tasks.size());
-        for (auto& t : fast_tasks) {
+        fast_results.reserve(ps.fast_tasks.size());
+        for (auto& t : ps.fast_tasks) {
             auto res = t.get();
             if (!res.ok) fast_ok = false;
             fast_results.push_back(std::move(res));
@@ -557,6 +703,7 @@ std::string EcBlobTier::read_ec_blob(const EcBlobManifest& manifest,
             continue;
         }
 
+        const auto& stripe = *ps.stripe;
         std::vector<async::Task<FullShardResult>> full_tasks;
         full_tasks.reserve(total);
         for (unsigned i = 0; i < total; ++i) {
@@ -587,15 +734,7 @@ std::string EcBlobTier::read_ec_blob(const EcBlobManifest& manifest,
             }
         }
         if (need_reconstruct) rs.reconstruct(shards, present);
-
-        for (std::uint64_t p = clip_start; p < clip_end;) {
-            const auto shard_idx = static_cast<unsigned>(p / stripe.shard_bytes);
-            const auto in_shard = static_cast<std::size_t>(p % stripe.shard_bytes);
-            const auto take = static_cast<std::size_t>(
-                std::min<std::uint64_t>(stripe.shard_bytes - in_shard, clip_end - p));
-            out.append(reinterpret_cast<const char*>(shards[shard_idx].data() + in_shard), take);
-            p += take;
-        }
+        out.append(extract_stripe_range(shards, stripe.shard_bytes, ps.clip_start, ps.clip_end));
     }
     return out;
 }
@@ -613,24 +752,58 @@ void EcBlobTier::delete_ec_blob(const EcBlobManifest& manifest, bool permanent) 
 
 std::string EcBlobTier::serialize_manifest(const EcBlobManifest& m) {
     std::ostringstream os;
-    if (m.managed) {
-        os << "FEC2 " << m.seq_id << ' ' << m.data_shards << ' ' << m.parity_shards << ' '
+    const bool has_sub_blocks = std::any_of(
+        m.stripes.begin(), m.stripes.end(),
+        [](const EcStripe& s) { return !s.sub_block_crc32c.empty(); });
+    if (!has_sub_blocks) {
+        if (m.managed) {
+            os << "FEC2 " << m.seq_id << ' ' << m.data_shards << ' ' << m.parity_shards << ' '
+               << m.logical_length << ' ' << m.stripes.size() << '\n';
+            for (const auto& s : m.stripes) {
+                os << s.logical_offset << ' ' << s.logical_length << ' ' << s.shard_bytes << ' '
+                   << s.chunk_ids.at(0) << ' ' << s.crc32c.size();
+                for (const auto crc : s.crc32c) os << ' ' << crc;
+                os << '\n';
+            }
+            return os.str();
+        }
+        os << "FEC1 " << m.seq_id << ' ' << m.data_shards << ' ' << m.parity_shards << ' '
            << m.logical_length << ' ' << m.stripes.size() << '\n';
         for (const auto& s : m.stripes) {
             os << s.logical_offset << ' ' << s.logical_length << ' ' << s.shard_bytes << ' '
-               << s.chunk_ids.at(0) << ' ' << s.crc32c.size();
-            for (const auto crc : s.crc32c) os << ' ' << crc;
-            os << '\n';
+               << s.chunk_ids.size() << '\n';
+            for (std::size_t i = 0; i < s.chunk_ids.size(); ++i) {
+                os << s.chunk_ids[i] << ' ' << s.endpoints[i] << ' ' << s.crc32c[i] << '\n';
+            }
         }
         return os.str();
     }
-    os << "FEC1 " << m.seq_id << ' ' << m.data_shards << ' ' << m.parity_shards << ' '
-       << m.logical_length << ' ' << m.stripes.size() << '\n';
+    static const std::vector<std::uint32_t> kEmptySubCrcs;
+    // FEC3 persists sub_block_bytes and per-shard sub_block_crc32c for both managed and standalone manifests.
+    os << "FEC3 " << (m.managed ? 1 : 0) << ' ' << m.seq_id << ' ' << m.data_shards << ' '
+       << m.parity_shards << ' ' << m.logical_length << ' ' << m.stripes.size() << '\n';
     for (const auto& s : m.stripes) {
+        const std::size_t n = m.data_shards + m.parity_shards;
         os << s.logical_offset << ' ' << s.logical_length << ' ' << s.shard_bytes << ' '
-           << s.chunk_ids.size() << '\n';
-        for (std::size_t i = 0; i < s.chunk_ids.size(); ++i) {
-            os << s.chunk_ids[i] << ' ' << s.endpoints[i] << ' ' << s.crc32c[i] << '\n';
+           << s.sub_block_bytes << ' ' << n;
+        if (m.managed) {
+            os << ' ' << s.chunk_ids.at(0) << '\n';
+            for (std::size_t i = 0; i < n; ++i) {
+                os << s.crc32c.at(i);
+                const auto& sc = (i < s.sub_block_crc32c.size()) ? s.sub_block_crc32c[i] : kEmptySubCrcs;
+                os << ' ' << sc.size();
+                for (const auto c : sc) os << ' ' << c;
+                os << '\n';
+            }
+        } else {
+            os << '\n';
+            for (std::size_t i = 0; i < n; ++i) {
+                os << s.chunk_ids.at(i) << ' ' << s.endpoints.at(i) << ' ' << s.crc32c.at(i);
+                const auto& sc = (i < s.sub_block_crc32c.size()) ? s.sub_block_crc32c[i] : kEmptySubCrcs;
+                os << ' ' << sc.size();
+                for (const auto c : sc) os << ' ' << c;
+                os << '\n';
+            }
         }
     }
     return os.str();
@@ -641,13 +814,63 @@ EcBlobManifest EcBlobTier::parse_manifest(std::string_view data) {
     std::string magic;
     EcBlobManifest m;
     std::size_t stripe_count = 0;
-    if (!(is >> magic >> m.seq_id >> m.data_shards >> m.parity_shards >> m.logical_length >> stripe_count) ||
-        (magic != "FEC1" && magic != "FEC2")) {
+    if (!(is >> magic)) throw std::invalid_argument("invalid EC manifest header");
+
+    if (magic == "FEC3") {
+        int managed_flag = 0;
+        if (!(is >> managed_flag >> m.seq_id >> m.data_shards >> m.parity_shards >>
+              m.logical_length >> stripe_count)) {
+            throw std::invalid_argument("invalid FEC3 manifest header");
+        }
+        m.managed = (managed_flag != 0);
+        m.stripes.resize(stripe_count);
+        for (auto& s : m.stripes) {
+            std::size_t n = 0;
+            if (!(is >> s.logical_offset >> s.logical_length >> s.shard_bytes >> s.sub_block_bytes >> n) ||
+                n != m.data_shards + m.parity_shards) {
+                throw std::invalid_argument("invalid FEC3 stripe header");
+            }
+            if (m.managed) {
+                std::string cid;
+                if (!(is >> cid)) throw std::invalid_argument("invalid FEC3 managed chunk_id");
+                s.chunk_ids.push_back(std::move(cid));
+            } else {
+                s.chunk_ids.resize(n);
+                s.endpoints.resize(n);
+            }
+            s.crc32c.resize(n);
+            s.sub_block_crc32c.resize(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!m.managed) {
+                    if (!(is >> s.chunk_ids[i] >> s.endpoints[i])) {
+                        throw std::invalid_argument("invalid FEC3 standalone shard entry");
+                    }
+                }
+                std::size_t sub_count = 0;
+                if (!(is >> s.crc32c[i] >> sub_count)) {
+                    throw std::invalid_argument("invalid FEC3 shard crc");
+                }
+                s.sub_block_crc32c[i].resize(sub_count);
+                for (std::size_t b = 0; b < sub_count; ++b) {
+                    if (!(is >> s.sub_block_crc32c[i][b])) {
+                        throw std::invalid_argument("invalid FEC3 sub-block crc");
+                    }
+                }
+            }
+        }
+        return m;
+    }
+
+    if (magic != "FEC1" && magic != "FEC2") {
+        throw std::invalid_argument("invalid EC manifest header");
+    }
+    if (!(is >> m.seq_id >> m.data_shards >> m.parity_shards >> m.logical_length >> stripe_count)) {
         throw std::invalid_argument("invalid EC manifest header");
     }
     m.managed = (magic == "FEC2");
     m.stripes.resize(stripe_count);
     for (auto& s : m.stripes) {
+        s.sub_block_bytes = 0;
         if (m.managed) {
             std::string cid;
             std::size_t n = 0;
