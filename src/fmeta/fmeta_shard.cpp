@@ -954,15 +954,26 @@ async::Task<std::size_t> Shard::gc_completed_deletions_async(std::uint64_t reten
         if (now < deletion.completed_unix_ms() || now - deletion.completed_unix_ms() < retention_ms) continue;
         const auto seq = deletion.blob().seq_id();
         auto rows = co_await s.lock_blob(seq, {});
-        s.db.ValidateReadLease(*term);
-        kv::WriteBatch batch;
         const auto prefix = chunk_prefix(seq);
-        const auto chunks = s.db.Scan(prefix, std::nullopt, 256, {kv::ReadConsistency::Local});
-        for (const auto& c : chunks) batch.Delete(c.key);
-        batch.Delete(locations_key(seq));
-        batch.Delete(deletion_key(seq));
-        batch.Delete(blob_key(seq));
-        co_await s.commit_async(batch);
+        // Paginate through all chunk records (and any associated extent records)
+        // before removing deletion_key/blob_key so >256-chunk blobs never leak KV keys.
+        for (;;) {
+            s.db.ValidateReadLease(*term);
+            const auto chunks = s.db.Scan(prefix, std::nullopt, 256, {kv::ReadConsistency::Local});
+            if (chunks.empty()) break;
+            kv::WriteBatch chunk_batch;
+            for (const auto& c : chunks) {
+                chunk_batch.Delete(c.key);
+                chunk_batch.Delete(extent_key(c.value));
+            }
+            co_await s.commit_async(chunk_batch);
+        }
+        s.db.ValidateReadLease(*term);
+        kv::WriteBatch final_batch;
+        final_batch.Delete(locations_key(seq));
+        final_batch.Delete(deletion_key(seq));
+        final_batch.Delete(blob_key(seq));
+        co_await s.commit_async(final_batch);
         ++purged;
     }
     co_return purged;

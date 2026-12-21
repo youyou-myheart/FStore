@@ -99,7 +99,7 @@ public:
     // Startup only; use one shared guard for stores on the same filesystem.
     void configure_capacity(std::shared_ptr<DiskCapacity> capacity) { capacity_ = std::move(capacity); }
     void configure_qos(std::shared_ptr<MetaspaceQoS> qos) { qos_ = std::move(qos); }
-    void configure_group_sync(unsigned window_us);
+    void configure_group_sync(unsigned window_us, bool allow_syncfs = false);
     SyncCoalescer::Stats group_sync_stats() const;
     const std::shared_ptr<MetaspaceQoS>& qos() const noexcept { return qos_; }
     DiskCapacity::Status capacity_status() const { return capacity_ ? capacity_->status() : DiskCapacity::Status{}; }

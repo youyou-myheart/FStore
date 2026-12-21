@@ -149,6 +149,8 @@ void test_live_6_node_ec_4_2_tier_and_double_node_loss() {
 
     const auto manifest = tier.write_ec_blob(42, 1, payload, endpoints, policy);
     REQUIRE(manifest.stripes.size() == 5);
+    // Connection pool must reuse exactly 6 ChunkClients across all 5 stripes (30 shards).
+    REQUIRE(tier.pooled_connections() == 6);
     // Verify manifest round-trip serialization.
     const auto wire = chunkstore::tier::EcBlobTier::serialize_manifest(manifest);
     const auto parsed = chunkstore::tier::EcBlobTier::parse_manifest(wire);
@@ -156,8 +158,9 @@ void test_live_6_node_ec_4_2_tier_and_double_node_loss() {
     REQUIRE(parsed.logical_length == payload.size());
     REQUIRE(parsed.stripes.size() == manifest.stripes.size());
 
-    // Healthy full read.
+    // Healthy full read + tiny 4 KiB sub-range fast-path read.
     REQUIRE(tier.read_ec_blob(parsed, 0, payload.size()) == payload);
+    REQUIRE(tier.read_ec_blob(parsed, 12345, 4096) == payload.substr(12345, 4096));
 
     // Kill 2 of the 6 chunk_servers (node 0 and node 2) simultaneously!
     nodes[0]->stop();
@@ -168,6 +171,8 @@ void test_live_6_node_ec_4_2_tier_and_double_node_loss() {
     const std::size_t range_off = 50000;
     const std::size_t range_len = 135000;
     REQUIRE(tier.read_ec_blob(parsed, range_off, range_len) == payload.substr(range_off, range_len));
+
+    tier.delete_ec_blob(parsed, false);
 
     for (int i = 0; i < 6; ++i) {
         if (i != 0 && i != 2) nodes[i]->stop();

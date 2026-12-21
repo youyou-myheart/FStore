@@ -112,6 +112,7 @@ int main(int argc, char** argv) {
         chunkstore::DiskCapacity::Options disk_options;
         unsigned rpc_workers = std::clamp(2 * std::thread::hardware_concurrency(), 16u, 32u);
         unsigned group_sync_us = 0;
+        bool group_sync_allow_syncfs = false;
         unsigned meta_flags = 0;
         std::vector<char*> polling_arguments;
         for (int i = options_begin; i < argc; ++i) {
@@ -158,6 +159,8 @@ int main(int argc, char** argv) {
             } else if (meta_option("--qos-data-syncs=", 512, 256, qos_options.max_concurrent_data_syncs, true)) {
             } else if (meta_option("--qos-meta-yield-us=", 1024, 100000, qos_options.meta_yield_us, true)) {
             } else if (meta_option("--group-sync-us=", 2048, 10000, group_sync_us, true)) {
+            } else if (argument == "--group-sync-allow-syncfs") {
+                group_sync_allow_syncfs = true;
             } else if (meta_option("--meta-io-workers=", 1, 64, meta_io.workers)) {
             } else if (meta_option("--rpc-workers=", 32, 256, rpc_workers)) {
                 if (rpc_workers < 4) throw std::invalid_argument("--rpc-workers requires 4..256");
@@ -193,7 +196,7 @@ int main(int argc, char** argv) {
         auto traffic = std::make_shared<chunkstore::TrafficLimiter>(rate);
         chunkstore::ChunkStore store(data_dir, rate, sync, traffic);
         store.configure_qos(qos);
-        store.configure_group_sync(group_sync_us);
+        store.configure_group_sync(group_sync_us, group_sync_allow_syncfs);
         std::shared_ptr<chunkstore::DiskCapacity> disk_capacity;
         // Standalone nodes without heartbeat or a configured guard have no
         // consumer for capacity sampling. Registered nodes collect by default.

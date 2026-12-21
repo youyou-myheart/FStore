@@ -440,8 +440,9 @@ struct ChunkStore::Impl {
 ChunkStore::ChunkStore(const fs::path& directory, std::uint64_t rate, AppendSync append_sync, std::shared_ptr<TrafficLimiter> shared)
     : impl_(std::make_unique<Impl>(directory, rate, append_sync, std::move(shared))) { impl_->start_cleaner(*this); }
 
-void ChunkStore::configure_group_sync(unsigned window_us) {
+void ChunkStore::configure_group_sync(unsigned window_us, bool allow_syncfs) {
     impl_->sync_coalescer->set_window_us(window_us);
+    impl_->sync_coalescer->set_allow_syncfs(allow_syncfs);
 }
 SyncCoalescer::Stats ChunkStore::group_sync_stats() const {
     return impl_->sync_coalescer->stats();

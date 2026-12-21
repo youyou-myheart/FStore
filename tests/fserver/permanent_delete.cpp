@@ -1,9 +1,11 @@
 #include "fserver/chunk_store.hpp"
 #include "common/chunk_id.hpp"
 #include "support/unit.hpp"
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <chrono>
+#include <thread>
 #include <unistd.h>
 using namespace chunkstore;
 using unit::check;
@@ -81,10 +83,57 @@ void legacy_migration_tail_recovery_and_watermark_gc() {
         check(reopened.inventory().tombstone_count() == 0, "compacted empty log did not persist across restart");
     }
 }
+void concurrent_compaction_never_resurrects_tombstones() {
+    Directory dir;
+    ChunkStore store(dir.path);
+    std::vector<std::string> ids;
+    for (int i = 0; i < 64; ++i) {
+        const auto cid = ChunkId{900 + static_cast<std::uint64_t>(i), 1, static_cast<std::uint64_t>(i + 1)}.str();
+        store.inventory().tombstone(cid);
+        ids.push_back(cid);
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> missed{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t] {
+            std::size_t idx = static_cast<std::size_t>(t);
+            while (!stop.load(std::memory_order_acquire)) {
+                const auto& cid = ids[idx % ids.size()];
+                if (!store.inventory().deleted(cid)) {
+                    missed.fetch_add(1, std::memory_order_relaxed);
+                }
+                bool rejected = false;
+                try {
+                    (void)store.inventory().guard(cid, 0, PGAccess::Namespace);
+                } catch (const ChunkDeleted&) {
+                    rejected = true;
+                }
+                if (!rejected) missed.fetch_add(1, std::memory_order_relaxed);
+                ++idx;
+            }
+        });
+    }
+    std::thread adder([&] {
+        for (int i = 0; i < 16; ++i) {
+            const auto cid = ChunkId{2000 + static_cast<std::uint64_t>(i), 1, static_cast<std::uint64_t>(i + 1)}.str();
+            store.inventory().tombstone(cid);
+        }
+    });
+    for (int round = 0; round < 30; ++round) {
+        check(store.inventory().compact_tombstones(0) == 0, "compact(0) unexpectedly purged live tombstone");
+    }
+    adder.join();
+    stop.store(true, std::memory_order_release);
+    for (auto& r : readers) r.join();
+    check(missed.load() == 0, "concurrent compaction caused Bloom filter false negative / Chunk resurrection");
+    check(store.inventory().tombstone_count() == 80, "expected 80 total tombstones after concurrent add + compact");
+}
 }
 int main(){return unit::run({
     {"permanent tombstone survives 24-hour trash GC",permanent_rejects_all_recreation_paths},
     {"restart after tombstone before trash rename",restart_between_tombstone_and_trash},
     {"missing replica tombstone and metaspace isolation",missing_chunk_stays_deleted_and_metadata_is_protected},
-    {"legacy tombstone migration, tail recovery and watermark GC",legacy_migration_tail_recovery_and_watermark_gc}
+    {"legacy tombstone migration, tail recovery and watermark GC",legacy_migration_tail_recovery_and_watermark_gc},
+    {"concurrent compaction never resurrects tombstones",concurrent_compaction_never_resurrects_tombstones}
 });}

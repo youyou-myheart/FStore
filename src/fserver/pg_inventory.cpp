@@ -120,10 +120,6 @@ struct TombstoneBloom {
         }
         return true;
     }
-
-    void clear() noexcept {
-        for (auto& w : table) w.store(0, std::memory_order_relaxed);
-    }
 };
 
 void sync_dir(const fs::path& path) {
@@ -195,7 +191,8 @@ struct PGInventory::Impl {
     std::uint64_t tombstone_log_bytes = 0;
     std::uint64_t tombstone_log_records = 0;
     std::atomic<std::uint64_t> tombstone_active{0};
-    TombstoneBloom tombstone_bloom;
+    // Published atomically via RCU-style swap during compaction; never cleared in place.
+    std::atomic<std::shared_ptr<TombstoneBloom>> tombstone_bloom{std::make_shared<TombstoneBloom>()};
     ~Impl() {
         if (tombstone_fd >= 0) ::close(tombstone_fd);
     }
@@ -313,7 +310,7 @@ PGInventory::PGInventory(const fs::path& root) : impl_(std::make_shared<Impl>())
                 if (g->deleted.emplace(id, ts_ms).second) {
                     impl_->tombstone_active.fetch_add(1, std::memory_order_relaxed);
                 }
-                impl_->tombstone_bloom.add(id);
+                impl_->tombstone_bloom.load(std::memory_order_acquire)->add(id);
             } else if (op == tombstone_op_purge) {
                 if (g->deleted.erase(id) > 0) {
                     impl_->tombstone_active.fetch_sub(1, std::memory_order_relaxed);
@@ -365,7 +362,7 @@ PGInventory::PGInventory(const fs::path& root) : impl_(std::make_shared<Impl>())
                     impl_->tombstone_log_bytes += frame.size();
                     ++impl_->tombstone_log_records;
                     impl_->tombstone_active.fetch_add(1, std::memory_order_relaxed);
-                    impl_->tombstone_bloom.add(id);
+                    impl_->tombstone_bloom.load(std::memory_order_acquire)->add(id);
                 }
                 migrated_files.push_back(entry.path());
             }
@@ -417,7 +414,8 @@ PGInventory::Guard PGInventory::guard(std::string_view id, std::uint64_t epoch, 
     auto& g = *result.group_;
     result.lock_ = std::shared_lock(g.gate);
     if (access == PGAccess::Purge) return result;
-    if (impl_->tombstone_bloom.might_contain(id) && !g.deleted.empty() && g.deleted.contains(id)) {
+    const auto bloom = impl_->tombstone_bloom.load(std::memory_order_acquire);
+    if (bloom->might_contain(id) && !g.deleted.empty() && g.deleted.contains(id)) {
         throw ChunkDeleted("Chunk has a permanent deletion tombstone");
     }
     if (token) {
@@ -432,7 +430,8 @@ PGInventory::Guard PGInventory::guard(std::string_view id, std::uint64_t epoch, 
     return result;
 }
 bool PGInventory::deleted(std::string_view id) const {
-    if (!impl_->tombstone_bloom.might_contain(id)) return false;
+    const auto bloom = impl_->tombstone_bloom.load(std::memory_order_acquire);
+    if (!bloom->might_contain(id)) return false;
     const auto g = group(ChunkId::parse(id).pg());
     std::shared_lock lock(g->gate);
     return g->deleted.contains(id);
@@ -441,26 +440,27 @@ void PGInventory::tombstone(std::string_view id) {
     if (!valid_storage_chunk_id(id) || ChunkId::parse(id).space_id == 255)
         throw std::invalid_argument("permanent deletion requires a user Blob Chunk ID");
     auto g = group(ChunkId::parse(id).pg());
-    std::unique_lock lock(g->gate);
-    if (g->deleted.contains(id)) return;
-    try {
-        const auto ts_ms = now_unix_ms();
-        const auto frame = encode_tombstone_frame(tombstone_op_add, ts_ms, id);
-        {
-            std::lock_guard log_lock(impl_->tombstone_log_mutex);
+    // Follow the same lock hierarchy as compact_tombstones(): tombstone_log_mutex -> g->gate.
+    {
+        std::lock_guard log_lock(impl_->tombstone_log_mutex);
+        std::unique_lock lock(g->gate);
+        if (g->deleted.contains(id)) return;
+        try {
+            const auto ts_ms = now_unix_ms();
+            const auto frame = encode_tombstone_frame(tombstone_op_add, ts_ms, id);
             write_all_fd(impl_->tombstone_fd, frame.data(), frame.size(), "append Chunk tombstone");
             if (::fdatasync(impl_->tombstone_fd) < 0) {
                 throw std::system_error(errno, std::generic_category(), "sync Chunk tombstone");
             }
             impl_->tombstone_log_bytes += frame.size();
             ++impl_->tombstone_log_records;
+            g->deleted.emplace(std::string(id), ts_ms);
+            impl_->tombstone_bloom.load(std::memory_order_acquire)->add(id);
+            impl_->tombstone_active.fetch_add(1, std::memory_order_relaxed);
+        } catch (...) {
+            impl_->failed.store(true);
+            throw;
         }
-        g->deleted.emplace(std::string(id), ts_ms);
-        impl_->tombstone_bloom.add(id);
-        impl_->tombstone_active.fetch_add(1, std::memory_order_relaxed);
-    } catch (...) {
-        impl_->failed.store(true);
-        throw;
     }
     // Startup and subsequent inventories exclude deleted data immediately,
     // including a crash between tombstone persistence and the trash rename.
@@ -525,8 +525,11 @@ std::size_t PGInventory::compact_tombstones(std::uint64_t cutoff_unix_ms) {
         impl_->tombstone_log_bytes = new_size;
         impl_->tombstone_log_records = live.size();
         impl_->tombstone_active.store(live.size(), std::memory_order_relaxed);
-        impl_->tombstone_bloom.clear();
-        for (const auto& [id, _] : live) impl_->tombstone_bloom.add(id);
+        // Build the compacted Bloom filter off-line and publish atomically so
+        // concurrent guard()/deleted() callers never observe a cleared filter.
+        auto next_bloom = std::make_shared<TombstoneBloom>();
+        for (const auto& [id, _] : live) next_bloom->add(id);
+        impl_->tombstone_bloom.store(std::move(next_bloom), std::memory_order_release);
     } catch (...) {
         if (tmp_fd >= 0) ::close(tmp_fd);
         impl_->failed.store(true);

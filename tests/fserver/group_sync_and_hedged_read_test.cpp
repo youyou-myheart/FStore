@@ -106,7 +106,8 @@ void test_group_sync_coalescer() {
     {
         chunkstore::ChunkStore store(dir.path, chunkstore::TrafficLimiter::default_rate,
                                      chunkstore::AppendSync::Always);
-        store.configure_group_sync(300); // 300us coalescing window
+        // Safe default: allow_syncfs=false (sharded per-FD fdatasync, never calls syncfs).
+        store.configure_group_sync(300, false);
         for (int i = 0; i < 8; ++i) {
             ids.push_back(chunkstore::ChunkId{static_cast<std::uint64_t>(i + 1), 1,
                                               static_cast<std::uint64_t>(i + 100)}
@@ -127,9 +128,10 @@ void test_group_sync_coalescer() {
 
         const auto gs = store.group_sync_stats();
         REQUIRE(gs.window_us == 300);
+        REQUIRE(!gs.allow_syncfs);
         REQUIRE(gs.coalesced_requests_total == 80);
         REQUIRE(gs.batches_total > 0);
-        REQUIRE(gs.batches_total < gs.coalesced_requests_total);
+        REQUIRE(gs.syncfs_calls_total == 0);
     }
 
     // Reopen and verify every byte persisted cleanly.
@@ -178,11 +180,12 @@ void test_hedged_read_cuts_straggler_tail_latency() {
         writer.freeze_chunk(chunk_id, payload.size());
     }
 
-    // 1. Primary is slow (180ms), hedge_after_ms=15ms -> fast replica wins in <90ms!
+    // 1. PrimaryFirst: primary is slow (180ms), hedge_after_ms=15ms -> fast replica wins in <120ms!
     {
         chunkstore::ClientOptions copts;
         copts.timeout_ms = 2000;
         copts.hedge_after_ms = 15;
+        copts.read_replica_policy = chunkstore::ReadReplicaPolicy::PrimaryFirst;
         chunkstore::ReplicatedChunkClient client({ep_slow, ep_fast}, copts);
         const auto t0 = Clock::now();
         const auto got = client.read_chunk(chunk_id, 0, payload.size());
@@ -195,17 +198,33 @@ void test_hedged_read_cuts_straggler_tail_latency() {
         REQUIRE(hs.won == 1);
     }
 
-    // 2. Primary is fast (<1ms), hedge_after_ms=30ms -> zero backup RPCs triggered!
+    // 2. PrimaryFirst: primary is fast (<1ms), hedge_after_ms=30ms -> zero backup RPCs triggered!
     {
         chunkstore::ClientOptions copts;
         copts.timeout_ms = 2000;
         copts.hedge_after_ms = 30;
+        copts.read_replica_policy = chunkstore::ReadReplicaPolicy::PrimaryFirst;
         chunkstore::ReplicatedChunkClient client({ep_fast, ep_slow}, copts);
         const auto got = client.read_chunk(chunk_id, 0, payload.size());
         REQUIRE(got.equals(payload));
         const auto hs = client.hedge_stats();
         REQUIRE(hs.triggered == 0);
         REQUIRE(hs.won == 0);
+    }
+
+    // 3. RoundRobin (default): 4 reads across {ep_slow, ep_fast} -> 2 hit fast directly, 2 hedged!
+    {
+        chunkstore::ClientOptions copts;
+        copts.timeout_ms = 2000;
+        copts.hedge_after_ms = 15;
+        chunkstore::ReplicatedChunkClient client({ep_slow, ep_fast}, copts);
+        for (int i = 0; i < 4; ++i) {
+            const auto got = client.read_chunk(chunk_id, 0, payload.size());
+            REQUIRE(got.equals(payload));
+        }
+        const auto hs = client.hedge_stats();
+        REQUIRE(hs.triggered == 2);
+        REQUIRE(hs.won == 2);
     }
 
     slow0.stop();

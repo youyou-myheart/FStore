@@ -33,12 +33,18 @@ private:
     rpc::v1::Code code_;
 };
 
+enum class ReadReplicaPolicy {
+    PrimaryFirst, // Always target nodes_[0] first (legacy deterministic order).
+    RoundRobin,   // Distribute reads evenly across all replicas (3x aggregate read bandwidth).
+};
+
 struct ClientOptions {
     int connect_timeout_ms = 1000;
     int timeout_ms = 5000;
     std::uint64_t pg_epoch = 0;
     // Speculative backup read delay for closed/immutable chunks (0 = disabled).
     int hedge_after_ms = 0;
+    ReadReplicaPolicy read_replica_policy = ReadReplicaPolicy::RoundRobin;
 };
 
 // Reuse a client across requests and threads. Finish requests before destruction.
@@ -171,6 +177,8 @@ private:
     };
     std::vector<Node> nodes_;
     int hedge_after_ms_ = 0;
+    ReadReplicaPolicy read_policy_ = ReadReplicaPolicy::RoundRobin;
+    mutable std::atomic<std::size_t> read_rr_{0};
     mutable std::atomic<std::uint64_t> hedge_triggered_{0};
     mutable std::atomic<std::uint64_t> hedge_won_{0};
     async::Task<AppendResult> append_impl_async(std::string id, std::uint64_t offset, butil::IOBuf data,

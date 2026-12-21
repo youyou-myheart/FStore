@@ -4,8 +4,12 @@
 #include "sdk/chunk_client.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace chunkstore::tier {
@@ -34,15 +38,33 @@ struct EcBlobManifest {
     std::vector<EcStripe> stripes;
 };
 
+// Streaming payload source: fills dst[0..max_bytes) and returns bytes produced (0 = EOF).
+using EcStreamReader = std::function<std::size_t(char* dst, std::size_t max_bytes)>;
+
 // Encodes finalized read-only Blob payloads into k+m Reed-Solomon stripes
 // spread across distinct chunk_servers (reducing storage overhead from 3.0x to
 // 1.5x for 4+2) and transparently reads/reconstructs across up to m node losses.
+//
+// Features:
+// - Persistent ChunkClient connection pool (reuses bRPC channels across stripes).
+// - Parallel async shard writes & reads per stripe via ChunkClient async tasks.
+// - Best-effort orphan chunk cleanup if any shard write fails mid-stripe.
+// - Streaming write (O(stripe_bytes) RAM) for multi-GB checkpoints.
+// - Sub-range fast-path reads (fetches only overlapping byte slices from target
+//   data shards; falls back to full-stripe parity reconstruction on erasure).
 class EcBlobTier {
 public:
     explicit EcBlobTier(ClientOptions options = {});
 
-    // Encodes a finalized payload into EC stripes written & frozen onto
-    // target_endpoints (size >= policy.data_shards + policy.parity_shards).
+    // Streams payload one stripe at a time (O(stripe_bytes) RAM) into EC stripes
+    // written & frozen in parallel across target_endpoints.
+    EcBlobManifest write_ec_blob_stream(std::uint64_t seq_id,
+                                        std::uint32_t space_id,
+                                        const EcStreamReader& reader,
+                                        const std::vector<std::string>& target_endpoints,
+                                        const EcPolicy& policy = {}) const;
+
+    // Convenience overload for in-memory payloads (delegates to write_ec_blob_stream).
     EcBlobManifest write_ec_blob(std::uint64_t seq_id,
                                  std::uint32_t space_id,
                                  std::string_view payload,
@@ -50,17 +72,30 @@ public:
                                  const EcPolicy& policy = {}) const;
 
     // Reads [offset, offset + length) transparently from an EC manifest.
-    // Reads data shards first; on any missing/corrupt/timed-out shard, fetches
-    // parity shards and reconstructs in-flight via GF(2^8) Reed-Solomon.
+    // Fast path: fetches only the exact overlapping byte sub-ranges from the
+    // needed data shards in parallel (1x read amplification).
+    // Degraded path: if any needed data shard fails or returns short data, fetches
+    // full surviving data + parity shards in parallel, verifies CRC32C, and
+    // reconstructs in-flight via GF(2^8) Reed-Solomon.
     std::string read_ec_blob(const EcBlobManifest& manifest,
                              std::uint64_t offset,
                              std::size_t length) const;
+
+    // Best-effort deletion of all chunks referenced by a manifest.
+    void delete_ec_blob(const EcBlobManifest& manifest, bool permanent = false) const;
+
+    // Number of cached endpoint connections currently held in the pool.
+    std::size_t pooled_connections() const;
 
     static std::string serialize_manifest(const EcBlobManifest& manifest);
     static EcBlobManifest parse_manifest(std::string_view data);
 
 private:
+    std::shared_ptr<ChunkClient> client_for(const std::string& endpoint) const;
+
     ClientOptions options_;
+    mutable std::mutex pool_mu_;
+    mutable std::unordered_map<std::string, std::shared_ptr<ChunkClient>> client_pool_;
 };
 
 } // namespace chunkstore::tier
