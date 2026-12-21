@@ -85,12 +85,12 @@ def verify(root):
         eventually(lambda:leaders().get(info['blob_shard']) not in (None,gc_owner),'replacement GC leader')
         send('gc-restart');phase('PHASE GC')
         assert sdk.wait(timeout=10)==0,(root/'sdk.out').read_text()
-        # Every known storage node received durable anti-resurrection markers,
-        # including the node that was offline and nodes never holding a replica.
+        # Every known storage node received durable anti-resurrection markers
+        # in the compact tombstone log, including the node that was offline and
+        # nodes never holding a replica.
         for i in range(5):
+            assert (root/f'disk-{i}'/'.chunk_deletions.log').is_file(), f'missing tombstone log on disk-{i}'
             for chunk in info['chunk_ids']:
-                marker=root/f'disk-{i}'/'.chunk_deletions'/chunk[:2]/chunk
-                assert marker.is_file(),marker
                 r=subprocess.run([BUILD/'chunk_cli',addresses[i],'create',chunk,'65536'],capture_output=True,timeout=5)
                 assert r.returncode!=0,('deleted chunk was recreated',i,chunk)
         print('PASS vecdb Go/C ABI CAS, route groups, scans, leases, WAL recovery, failover and durable GC')

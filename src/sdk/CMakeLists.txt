@@ -5,8 +5,8 @@ add_library(fmaster_client STATIC fmaster_client.cpp)
 target_link_libraries(fmaster_client PUBLIC fmaster_rpc)
 add_library(fmeta_client STATIC fmeta_client.cpp fmeta_distributed_client.cpp coordination_session.cpp)
 target_link_libraries(fmeta_client PUBLIC fmeta_rpc fmaster_client)
-add_library(space_client STATIC space_client.cpp space_client_validation.cpp blob_writer.cpp)
-target_link_libraries(space_client PUBLIC chunk_client fmaster_client fmeta_client)
+add_library(space_client STATIC space_client.cpp space_client_validation.cpp blob_writer.cpp ec_blob_tier.cpp)
+target_link_libraries(space_client PUBLIC chunk_client fmaster_client fmeta_client fstore_erasure)
 
 # A pure C ABI over the existing asynchronous SDK; no HTTP or gateway process.
 set_target_properties(chunk_client fmaster_client fmeta_client space_client

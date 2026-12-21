@@ -926,10 +926,46 @@ async::Task<void> Shard::collect_deleted_blobs_async(unsigned budget) {
         else deletion.set_last_error("permanent deletion pending at "+target->endpoint());
         deletion.set_next_target((index+1)%count);break;
     }
+    const bool all_done = deletion.targets_size() > 0 &&
+        std::all_of(deletion.targets().begin(), deletion.targets().end(),
+                    [](const auto& target) { return target.complete(); });
+    if (all_done && !deletion.has_completed_unix_ms()) {
+        deletion.set_completed_unix_ms(now_ms());
+    }
     if(deletion.SerializeAsString()!=before) {
         kv::WriteBatch batch;batch.Put(deletion_key(seq),deletion.SerializeAsString());co_await s.commit_async(batch);
     }
     s.deletion_cursor=page.front().key;
+}
+async::Task<std::size_t> Shard::gc_completed_deletions_async(std::uint64_t retention_ms, unsigned budget) {
+    if (!retention_ms || !budget) co_return 0;
+    auto& s = *impl_;
+    s.primary();
+    const auto term = s.read_lease();
+    const auto now = now_ms();
+    const auto page = s.db.Scan("fmaster/deleted-blob/", std::nullopt, std::min(budget, 128u), {kv::ReadConsistency::Local});
+    std::size_t purged = 0;
+    for (const auto& entry : page) {
+        const auto deletion = decode<wire::BlobDeletion>(entry.value);
+        if (!deletion.has_completed_unix_ms() || deletion.targets_size() == 0) continue;
+        const bool all_done = std::all_of(deletion.targets().begin(), deletion.targets().end(),
+                                          [](const auto& t) { return t.complete(); });
+        if (!all_done) continue;
+        if (now < deletion.completed_unix_ms() || now - deletion.completed_unix_ms() < retention_ms) continue;
+        const auto seq = deletion.blob().seq_id();
+        auto rows = co_await s.lock_blob(seq, {});
+        s.db.ValidateReadLease(*term);
+        kv::WriteBatch batch;
+        const auto prefix = chunk_prefix(seq);
+        const auto chunks = s.db.Scan(prefix, std::nullopt, 256, {kv::ReadConsistency::Local});
+        for (const auto& c : chunks) batch.Delete(c.key);
+        batch.Delete(locations_key(seq));
+        batch.Delete(deletion_key(seq));
+        batch.Delete(blob_key(seq));
+        co_await s.commit_async(batch);
+        ++purged;
+    }
+    co_return purged;
 }
 
 void Shard::maintain_coordination() { if (impl_->coordination) impl_->coordination->Maintain().get(); }

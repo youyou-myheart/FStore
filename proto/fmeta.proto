@@ -142,6 +142,7 @@ message BlobDeletion {
   fstore.master.v1.Blob blob = 1; uint64 deleted_unix_ms = 2;
   repeated BlobDeleteTarget targets = 3; uint32 next_target = 4;
   string last_error = 5;
+  optional uint64 completed_unix_ms = 6;
 }
 message DeleteBlobRequest { string pool = 1; uint64 seq_id = 2; }
 message DeleteBlobResponse { fstore.master.v1.Status status = 1; BlobDeletion deletion = 2; bool cleanup_complete = 3; }

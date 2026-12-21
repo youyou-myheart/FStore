@@ -37,6 +37,8 @@ struct ClientOptions {
     int connect_timeout_ms = 1000;
     int timeout_ms = 5000;
     std::uint64_t pg_epoch = 0;
+    // Speculative backup read delay for closed/immutable chunks (0 = disabled).
+    int hedge_after_ms = 0;
 };
 
 // Reuse a client across requests and threads. Finish requests before destruction.
@@ -154,12 +156,23 @@ public:
     async::Task<butil::IOBuf> read_chunk_async(std::string id, std::uint64_t offset, std::size_t length) const;
     async::Task<std::vector<ReplicaReadResult>> read_replicas_async(std::string id, std::uint64_t offset, std::size_t length) const;
 
+    struct HedgeStats {
+        std::uint64_t triggered = 0;
+        std::uint64_t won = 0;
+    };
+    HedgeStats hedge_stats() const noexcept {
+        return {hedge_triggered_.load(std::memory_order_relaxed), hedge_won_.load(std::memory_order_relaxed)};
+    }
+
 private:
     struct Node {
         std::string endpoint;
         std::unique_ptr<ChunkClient> client;
     };
     std::vector<Node> nodes_;
+    int hedge_after_ms_ = 0;
+    mutable std::atomic<std::uint64_t> hedge_triggered_{0};
+    mutable std::atomic<std::uint64_t> hedge_won_{0};
     async::Task<AppendResult> append_impl_async(std::string id, std::uint64_t offset, butil::IOBuf data,
                              std::uint32_t wait_timeout_ms, bool verify_existing) const;
     template<class Operation> auto commit_async(Operation operation, std::size_t required = 0) const

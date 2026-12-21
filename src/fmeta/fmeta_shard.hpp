@@ -89,6 +89,8 @@ public:
     async::Task<wire::DeleteBlobResponse> delete_blob_async(wire::DeleteBlobRequest);
     async::Task<wire::DeleteBlobResponse> get_blob_deletion_async(wire::DeleteBlobRequest);
     async::Task<void> collect_deleted_blobs_async(unsigned budget = 8);
+    // Safe retention watermark GC for completed Blob deletions. retention_ms==0 disables GC.
+    async::Task<std::size_t> gc_completed_deletions_async(std::uint64_t retention_ms, unsigned budget = 32);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

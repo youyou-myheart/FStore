@@ -314,6 +314,7 @@ struct ChunkStore::Impl {
             }
         }
         sync_file(root_file.get(), false);
+        sync_coalescer = std::make_unique<SyncCoalescer>(root_file.get(), 0);
     }
 
     void start_cleaner(ChunkStore& owner) {
@@ -431,12 +432,20 @@ struct ChunkStore::Impl {
                 chunk->version->state.load(std::memory_order_acquire)};
     }
     std::shared_ptr<TrafficLimiter> traffic;
+    std::unique_ptr<SyncCoalescer> sync_coalescer;
     std::mutex collector_mutex;
     std::jthread cleaner;
 };
 
 ChunkStore::ChunkStore(const fs::path& directory, std::uint64_t rate, AppendSync append_sync, std::shared_ptr<TrafficLimiter> shared)
     : impl_(std::make_unique<Impl>(directory, rate, append_sync, std::move(shared))) { impl_->start_cleaner(*this); }
+
+void ChunkStore::configure_group_sync(unsigned window_us) {
+    impl_->sync_coalescer->set_window_us(window_us);
+}
+SyncCoalescer::Stats ChunkStore::group_sync_stats() const {
+    return impl_->sync_coalescer->stats();
+}
 
 TrafficLimiter& ChunkStore::traffic() { return *impl_->traffic; }
 PGInventory& ChunkStore::inventory() { return *impl_->inventory; }
@@ -757,7 +766,9 @@ void ChunkStore::append_group(std::string_view id, std::span<AppendGroupItem> re
             }
         }
     }
-    if (impl_->append_sync == AppendSync::Always) sync_file(chunk.version->file.get(), true);
+    if (impl_->append_sync == AppendSync::Always) {
+        impl_->sync_coalescer->sync_fd(chunk.version->file.get());
+    }
     chunk.version->length.store(end, std::memory_order_release);
     chunk.write_failed = false;
 }

@@ -5,7 +5,9 @@
 
 #include <brpc/channel.h>
 #include <brpc/controller.h>
+#include <bthread/timer_thread.h>
 #include <butil/endpoint.h>
+#include <butil/time.h>
 
 #include <algorithm>
 #include <atomic>
@@ -330,7 +332,9 @@ std::string describe_replies(const std::vector<ReplicaReply>& replies, std::stri
 ReplicaCommitError::ReplicaCommitError(std::vector<ReplicaReply> replies, std::string message)
     : std::runtime_error(describe_replies(replies, std::move(message))), replies_(std::move(replies)) {}
 
-ReplicatedChunkClient::ReplicatedChunkClient(const std::vector<std::string>& endpoints, ClientOptions options) {
+ReplicatedChunkClient::ReplicatedChunkClient(const std::vector<std::string>& endpoints, ClientOptions options)
+    : hedge_after_ms_(options.hedge_after_ms) {
+    if (options.hedge_after_ms < 0) throw std::invalid_argument("hedge_after_ms must be non-negative");
     if (endpoints.empty()) throw std::invalid_argument("at least one replica is required");
     std::set<std::string> resolved;
     for (const auto& endpoint : endpoints) {
@@ -374,14 +378,46 @@ struct ReadCall {
     ChunkClient::ReadResult value;
     std::exception_ptr error;
     async::Cancellation cancel;
-    bool finished = false, consumed = false;
+    bool launched = false, finished = false, consumed = false;
     async::Task<void> task;
 };
-async::Task<void> collect_read(async::Task<ChunkClient::ReadResult> task, ReadCall& result, async::Event& event) {
+async::Task<void> collect_read(async::Task<ChunkClient::ReadResult> task, ReadCall& result, async::Notification& event) {
     try { result.value = co_await task; } catch (...) { result.error = std::current_exception(); }
     result.finished = true;
     event.notify();
 }
+struct HedgeTimer {
+    async::Notification& event;
+    std::atomic<bool> fired{false};
+    std::atomic<bool> running{false};
+    std::atomic<bool> done{false};
+    bthread::TimerThread::TaskId id = 0;
+
+    HedgeTimer(async::Notification& ev, int delay_ms) : event(ev) {
+        if (delay_ms > 0) {
+            const auto abstime = butil::milliseconds_from_now(delay_ms);
+            id = bthread::get_or_create_global_timer_thread()->schedule(
+                [](void* arg) {
+                    auto* self = static_cast<HedgeTimer*>(arg);
+                    self->running.store(true, std::memory_order_release);
+                    self->fired.store(true, std::memory_order_release);
+                    self->event.notify();
+                    self->done.store(true, std::memory_order_release);
+                },
+                this, abstime);
+        }
+    }
+    ~HedgeTimer() {
+        if (id != 0) {
+            const int rc = bthread::get_or_create_global_timer_thread()->unschedule(id);
+            if (rc == 1) {
+                while (!done.load(std::memory_order_acquire)) std::this_thread::yield();
+            }
+        }
+    }
+    HedgeTimer(const HedgeTimer&) = delete;
+    HedgeTimer& operator=(const HedgeTimer&) = delete;
+};
 }
 
 butil::IOBuf ReplicatedChunkClient::read_chunk(std::string_view id, std::uint64_t offset, std::size_t length) const {
@@ -389,15 +425,68 @@ butil::IOBuf ReplicatedChunkClient::read_chunk(std::string_view id, std::uint64_
 }
 async::Task<butil::IOBuf> ReplicatedChunkClient::read_chunk_async(std::string id, std::uint64_t offset, std::size_t length) const {
     check_size(length);
-    async::Event event;
+    async::Notification event;
     std::vector<ReadCall> calls(nodes_.size());
-    try {
-        calls[0].value = co_await nodes_[0].client->read_with_state_async(id, offset, length);
-        if (calls[0].value.closed() || nodes_.size() == 1) co_return std::move(calls[0].value.data);
-    } catch (...) { calls[0].error = std::current_exception(); }
-    calls[0].finished = true;
-    for (std::size_t i = 1; i < nodes_.size(); ++i)
-        calls[i].task = collect_read(nodes_[i].client->read_with_state_async(id, offset, length, &calls[i].cancel), calls[i], event);
+    if (hedge_after_ms_ <= 0 || nodes_.size() == 1) {
+        try {
+            calls[0].value = co_await nodes_[0].client->read_with_state_async(id, offset, length);
+            if (calls[0].value.closed() || nodes_.size() == 1) co_return std::move(calls[0].value.data);
+        } catch (...) { calls[0].error = std::current_exception(); }
+        calls[0].finished = true;
+        for (std::size_t i = 1; i < nodes_.size(); ++i) {
+            calls[i].launched = true;
+            calls[i].task = collect_read(nodes_[i].client->read_with_state_async(id, offset, length, &calls[i].cancel), calls[i], event);
+        }
+    } else {
+        // Hedged read path: issue primary read and fire a speculative backup
+        // replica read if primary exceeds hedge_after_ms_. Only closed/immutable
+        // chunks short-circuit on a single reply; open chunks still require quorum.
+        calls[0].launched = true;
+        calls[0].task = collect_read(nodes_[0].client->read_with_state_async(id, offset, length, &calls[0].cancel), calls[0], event);
+        bool hedged = false;
+        {
+            HedgeTimer timer(event, hedge_after_ms_);
+            while (!calls[0].finished && !timer.fired.load(std::memory_order_acquire)) {
+                co_await event;
+            }
+            if (!calls[0].finished && timer.fired.load(std::memory_order_acquire)) {
+                hedged = true;
+                hedge_triggered_.fetch_add(1, std::memory_order_relaxed);
+                calls[1].launched = true;
+                calls[1].task = collect_read(nodes_[1].client->read_with_state_async(id, offset, length, &calls[1].cancel), calls[1], event);
+            }
+        }
+        if (!hedged && calls[0].finished && !calls[0].error && calls[0].value.closed()) {
+            co_await calls[0].task;
+            co_return std::move(calls[0].value.data);
+        }
+        if (hedged) {
+            // Race primary (0) and hedged backup (1) for an immutable closed chunk.
+            while (!calls[0].finished && !calls[1].finished) {
+                co_await event;
+            }
+            std::optional<std::size_t> fast_winner;
+            if (calls[0].finished && !calls[0].error && calls[0].value.closed()) fast_winner = 0;
+            else if (calls[1].finished && !calls[1].error && calls[1].value.closed()) {
+                fast_winner = 1;
+                hedge_won_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (fast_winner) {
+                for (std::size_t i = 0; i < 2; ++i) {
+                    if (!calls[i].finished) calls[i].cancel.request();
+                }
+                for (std::size_t i = 0; i < 2; ++i) co_await calls[i].task;
+                co_return std::move(calls[*fast_winner].value.data);
+            }
+        }
+        // Fallback / open-chunk quorum fan-out for remaining unlaunched replicas.
+        for (std::size_t i = 1; i < nodes_.size(); ++i) {
+            if (!calls[i].launched) {
+                calls[i].launched = true;
+                calls[i].task = collect_read(nodes_[i].client->read_with_state_async(id, offset, length, &calls[i].cancel), calls[i], event);
+            }
+        }
+    }
     struct Vote { std::size_t representative, count; };
     std::vector<Vote> votes; votes.reserve(nodes_.size());
     const auto quorum = nodes_.size() / 2 + 1;
@@ -420,8 +509,8 @@ async::Task<butil::IOBuf> ReplicatedChunkClient::read_chunk_async(std::string id
     }
     // Cancel transport waits, then consume completion on this owner. Unlike
     // shared callback batches, no application object is deleted by bRPC.
-    for (auto& call : calls) if (!call.finished) call.cancel.request();
-    for (std::size_t i = 1; i < calls.size(); ++i) co_await calls[i].task;
+    for (auto& call : calls) if (call.launched && !call.finished) call.cancel.request();
+    for (std::size_t i = 0; i < calls.size(); ++i) if (calls[i].launched) co_await calls[i].task;
     if (winner) co_return std::move(calls[*winner].value.data);
     std::vector<ReplicaReply> replies;
     for (std::size_t i = 0; i < calls.size(); ++i) {

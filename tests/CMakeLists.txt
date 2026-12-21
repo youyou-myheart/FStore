@@ -422,3 +422,13 @@ add_executable(metaspace_qos_test fserver/metaspace_qos_test.cpp)
 target_link_libraries(metaspace_qos_test PRIVATE chunk_store fha_storage_rpc fmeta_runtime)
 add_test(NAME metaspace_qos COMMAND metaspace_qos_test)
 set_tests_properties(metaspace_qos PROPERTIES LABELS "unit" TIMEOUT 30)
+
+add_executable(group_sync_and_hedged_read_test fserver/group_sync_and_hedged_read_test.cpp)
+target_link_libraries(group_sync_and_hedged_read_test PRIVATE chunk_service chunk_client)
+add_test(NAME group_sync_and_hedged_read COMMAND group_sync_and_hedged_read_test)
+set_tests_properties(group_sync_and_hedged_read PROPERTIES LABELS "unit" TIMEOUT 30)
+
+add_executable(erasure_test common/erasure_test.cpp)
+target_link_libraries(erasure_test PRIVATE fstore_erasure space_client chunk_service)
+add_test(NAME erasure COMMAND erasure_test)
+set_tests_properties(erasure PROPERTIES LABELS "unit" TIMEOUT 30)

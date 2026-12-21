@@ -16,3 +16,7 @@ target_link_libraries(fstore_capacity PUBLIC fstore_common Threads::Threads)
 
 add_library(fstore_admin_http STATIC admin_http.cpp)
 target_link_libraries(fstore_admin_http PUBLIC fstore_common Threads::Threads)
+
+add_library(fstore_erasure STATIC erasure.cpp)
+target_link_libraries(fstore_erasure PUBLIC fstore_common)
+set_target_properties(fstore_erasure PROPERTIES POSITION_INDEPENDENT_CODE ON)

@@ -35,6 +35,11 @@ public:
     Guard guard(std::string_view id, std::uint64_t epoch, PGAccess access, std::uint64_t token = 0);
     void tombstone(std::string_view id);
     bool deleted(std::string_view id) const;
+    // Compact the append-only tombstone log, optionally purging tombstones
+    // recorded strictly before cutoff_unix_ms (0 = keep all, compact only).
+    std::size_t compact_tombstones(std::uint64_t cutoff_unix_ms = 0);
+    std::size_t tombstone_count() const;
+    std::uint64_t tombstone_log_bytes() const;
     void update(std::string_view id, State state);
     void remove(std::string_view id);
     PGPage page(std::uint32_t pg, std::string_view after, std::uint32_t limit) const;

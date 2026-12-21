@@ -111,6 +111,7 @@ int main(int argc, char** argv) {
         chunkstore::MetaspaceQoS::Options qos_options;
         chunkstore::DiskCapacity::Options disk_options;
         unsigned rpc_workers = std::clamp(2 * std::thread::hardware_concurrency(), 16u, 32u);
+        unsigned group_sync_us = 0;
         unsigned meta_flags = 0;
         std::vector<char*> polling_arguments;
         for (int i = options_begin; i < argc; ++i) {
@@ -156,6 +157,7 @@ int main(int argc, char** argv) {
                 disk_options.resume_bytes = meta_mib << 20;
             } else if (meta_option("--qos-data-syncs=", 512, 256, qos_options.max_concurrent_data_syncs, true)) {
             } else if (meta_option("--qos-meta-yield-us=", 1024, 100000, qos_options.meta_yield_us, true)) {
+            } else if (meta_option("--group-sync-us=", 2048, 10000, group_sync_us, true)) {
             } else if (meta_option("--meta-io-workers=", 1, 64, meta_io.workers)) {
             } else if (meta_option("--rpc-workers=", 32, 256, rpc_workers)) {
                 if (rpc_workers < 4) throw std::invalid_argument("--rpc-workers requires 4..256");
@@ -191,6 +193,7 @@ int main(int argc, char** argv) {
         auto traffic = std::make_shared<chunkstore::TrafficLimiter>(rate);
         chunkstore::ChunkStore store(data_dir, rate, sync, traffic);
         store.configure_qos(qos);
+        store.configure_group_sync(group_sync_us);
         std::shared_ptr<chunkstore::DiskCapacity> disk_capacity;
         // Standalone nodes without heartbeat or a configured guard have no
         // consumer for capacity sampling. Registered nodes collect by default.
@@ -282,7 +285,7 @@ int main(int argc, char** argv) {
                 return chunkstore::admin::HttpResponse::json(ok ? 200 : 503,
                     std::string("{\"ready\":") + (ok ? "true" : "false") + "}\n");
             });
-            admin->route("GET", "/v1/status", [server_id, endpoint, meta_dir, meta_listen, traffic, qos, disk_capacity, &admin](const chunkstore::admin::HttpRequest&) {
+            admin->route("GET", "/v1/status", [server_id, endpoint, meta_dir, meta_listen, traffic, qos, disk_capacity, &store, &admin](const chunkstore::admin::HttpRequest&) {
                 const auto ts = traffic->stats();
                 const auto qs = qos->stats();
                 std::ostringstream out;
@@ -312,6 +315,13 @@ int main(int argc, char** argv) {
                     << ",\"meta_slow_writes_total\":" << qs.meta_slow_writes_total
                     << ",\"throttled_data_writes_total\":" << qs.throttled_data_writes_total
                     << ",\"data_yield_us_total\":" << qs.data_yield_us_total << "}";
+                const auto gs = store.group_sync_stats();
+                out << ",\"group_sync\":{\"window_us\":" << gs.window_us
+                    << ",\"batches_total\":" << gs.batches_total
+                    << ",\"coalesced_requests_total\":" << gs.coalesced_requests_total
+                    << ",\"syncfs_calls_total\":" << gs.syncfs_calls_total << "}"
+                    << ",\"tombstones\":{\"active\":" << store.inventory().tombstone_count()
+                    << ",\"log_bytes\":" << store.inventory().tombstone_log_bytes() << "}";
                 if (disk_capacity) {
                     const auto ds = disk_capacity->status();
                     out << ",\"disk\":{\"healthy\":" << (ds.healthy ? "true" : "false")
@@ -327,13 +337,17 @@ int main(int argc, char** argv) {
                 out << "}\n";
                 return chunkstore::admin::HttpResponse::json(200, out.str());
             });
-            admin->route("GET", "/metrics", [traffic, qos, disk_capacity, &admin](const chunkstore::admin::HttpRequest&) {
+            admin->route("GET", "/metrics", [traffic, qos, disk_capacity, &store, &admin](const chunkstore::admin::HttpRequest&) {
                 const auto ts = traffic->stats();
                 const auto qs = qos->stats();
                 static constexpr const char* lanes[5] = {"online", "trash", "copy_normal", "copy_high", "copy_low"};
                 std::ostringstream m;
                 m << "# TYPE fstore_fserver_traffic_rate_bytes_per_second gauge\n"
                   << "fstore_fserver_traffic_rate_bytes_per_second " << ts.bytes_per_second << "\n"
+                  << "# TYPE fstore_fserver_tombstones_total gauge\n"
+                  << "fstore_fserver_tombstones_total " << store.inventory().tombstone_count() << "\n"
+                  << "# TYPE fstore_fserver_tombstone_log_bytes gauge\n"
+                  << "fstore_fserver_tombstone_log_bytes " << store.inventory().tombstone_log_bytes() << "\n"
                   << "# TYPE fstore_fserver_traffic_granted_bytes_total counter\n"
                   << "fstore_fserver_traffic_granted_bytes_total{lane=\"meta_express\"} " << ts.meta_express_granted << "\n";
                 for (int i = 0; i < 5; ++i) {
@@ -365,6 +379,15 @@ int main(int argc, char** argv) {
                   << "fstore_fserver_qos_throttled_data_writes_total " << qs.throttled_data_writes_total << "\n"
                   << "# TYPE fstore_fserver_qos_data_yield_us_total counter\n"
                   << "fstore_fserver_qos_data_yield_us_total " << qs.data_yield_us_total << "\n";
+                const auto gs = store.group_sync_stats();
+                m << "# TYPE fstore_fserver_group_sync_window_us gauge\n"
+                  << "fstore_fserver_group_sync_window_us " << gs.window_us << "\n"
+                  << "# TYPE fstore_fserver_group_sync_batches_total counter\n"
+                  << "fstore_fserver_group_sync_batches_total " << gs.batches_total << "\n"
+                  << "# TYPE fstore_fserver_group_sync_coalesced_requests_total counter\n"
+                  << "fstore_fserver_group_sync_coalesced_requests_total " << gs.coalesced_requests_total << "\n"
+                  << "# TYPE fstore_fserver_group_sync_syncfs_calls_total counter\n"
+                  << "fstore_fserver_group_sync_syncfs_calls_total " << gs.syncfs_calls_total << "\n";
                 if (disk_capacity) {
                     const auto ds = disk_capacity->status();
                     m << "# TYPE fstore_fserver_disk_healthy gauge\n"
@@ -399,6 +422,22 @@ int main(int argc, char** argv) {
                 admin->audit().record(req.remote_addr, "local_set_traffic", server_id.value_or("standalone"),
                                       "bytes_per_second=" + std::to_string(*next_rate), true);
                 return chunkstore::admin::HttpResponse::json(200, "{\"ok\":true,\"bytes_per_second\":" + std::to_string(*next_rate) + "}\n");
+            });
+            admin->route("POST", "/v1/ops/tombstones/gc", [&store, server_id, &admin](const chunkstore::admin::HttpRequest& req) {
+                const auto cutoff = chunkstore::admin::json_get_u64(req.body, "before_unix_ms").value_or(0);
+                try {
+                    const auto purged = store.inventory().compact_tombstones(cutoff);
+                    admin->audit().record(req.remote_addr, "tombstone_gc", server_id.value_or("standalone"),
+                                          "before_unix_ms=" + std::to_string(cutoff) + ",purged=" + std::to_string(purged), true);
+                    return chunkstore::admin::HttpResponse::json(
+                        200, "{\"ok\":true,\"purged\":" + std::to_string(purged) +
+                             ",\"remaining\":" + std::to_string(store.inventory().tombstone_count()) +
+                             ",\"log_bytes\":" + std::to_string(store.inventory().tombstone_log_bytes()) + "}\n");
+                } catch (const std::exception& e) {
+                    admin->audit().record(req.remote_addr, "tombstone_gc", server_id.value_or("standalone"),
+                                          "before_unix_ms=" + std::to_string(cutoff), false, e.what());
+                    return chunkstore::admin::HttpResponse::error(500, e.what());
+                }
             });
             admin->start();
             std::cerr << "admin-http=" << admin->bound_address() << '\n';
