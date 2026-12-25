@@ -5,10 +5,11 @@
 ## 部署边界
 
 - 一个组使用五个独立 FServer 作为投票和存储位置。应用节点只参与竞选和回放，比如两个应用进程加五个 FServer 即可验证主备。写入需 3/5 持久化确认。只有两个存储副本可用时无法继续提交。
-- 首版直接连接固定的五个 IPv4:port，使用原生 `metaspace`、元数据 PG 和初始 PG epoch 0。所有进程须配置**完全相同、顺序一致**的五个地址，不能用不同地址指向同一 FServer。运维需确认这些位置与集群的元数据布局一致。SDK 尚未订阅 FMaster 拓扑，也未开放在线换员。不要用它接管已迁移的 PG，也不要通过更改地址或重新 Bootstrap 替换故障副本。
-- 集群部署使用 `fha.Options{Master: addr, Group: name, ...}`，C 接口为 `fstore_fha_open`。首次注册时设置 `Provision: true`，由 FMaster 的 `ResolveFHA` 把名称、五个有序投票位置和全局 Shard ID 一起提交。注册后仍需显式 Bootstrap。其他节点和重启时使用默认的 `Provision: false`。注册重试复用原编号，改动投票位置会报冲突。只在 Open 时访问 FMaster，运行中的日志走原五副本通道。详见 [FHA Chunk ID](metaspace.md)。
+- **动态拓扑订阅与在线换员（已支持）**：SDK 底层已切换为 `fha::RoutedStorage`，当配置 `Master` 时在 `Open` 与后台 `Tick`（每 5 秒）自动调用 `FMaster::ListPGs("metaspace")` 刷新 PG 路由与 `pg_epoch`，感知 PG 迁移；同时支持显式 `RefreshTopology`（`FSTORE_FHA_REFRESH_TOPOLOGY`）、在线换员 `ChangeMember`（`fstore_fha_change_member`）与成员查询 `Members`（`fstore_fha_members`）。
+- **流式大快照（突破 64 MiB 上限）**：C ABI `snapshot_to` 直接流式写入 FHA `SnapshotSink`；Go 侧实现可选接口 `StreamingFSM`（`SnapshotTo / RestoreBegin / RestoreChunk / RestoreEnd`）即可进行任意大小快照的 `O(chunk)` 流式采集与恢复。
+- **共享 OS 线程池（`fha.WorkerPool`）**：通过 `pool := fha.NewWorkerPool(N)` 并传入 `Options.Pool`，可将百级 `fha.Group` 复用至固定 `N` 条 OS 线程（同时严格保持单 Group 单线程归属不变量），不再受“每 Group 1 OS 线程”限制。
+- 集群部署使用 `fha.Options{Master: addr, Group: name, ...}`，C 接口为 `fstore_fha_open`。首次注册时设置 `Provision: true`，由 FMaster 的 `ResolveFHA` 把名称、五个有序投票位置和全局 Shard ID 一起提交。注册后仍需显式 Bootstrap。其他节点和重启时使用默认的 `Provision: false`。
 - 独立部署不设置 Master，必须在各进程指定相同的 `ShardID`（1 到 1,048,575）。运维负责在同一组存储节点上保证编号全局唯一。不要和集群自动分配的编号混用。组名与节点名是业务标识，不能用作物理文件名。
-- 每个打开的 Go 组占用一个固定 OS 线程。建议用于少量需要选主和确定性回放的控制状态。调用方自行管理 FSM 容量和数据格式兼容性。
 
 ## 构建
 
