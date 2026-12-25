@@ -15,6 +15,7 @@ namespace chunkstore {
 enum class ServiceRole { LegacyCombined, Topology, Metadata };
 // Validation has no network side effects beyond endpoint name resolution.
 // Returns canonical endpoint strings so aliases cannot become extra votes.
+::fstore::fha::control::v1::Config validate_control_config(::fstore::fha::control::v1::Config config);
 ::fstore::fha::control::v1::Config load_control_config(const std::filesystem::path& path);
 
 // Application assembly above Shard/KV/FHA. Owns RPC dispatch and OS workers;

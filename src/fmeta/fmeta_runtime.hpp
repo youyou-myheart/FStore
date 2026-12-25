@@ -17,6 +17,9 @@ public:
         std::optional<std::uint32_t> heartbeat_interval_ms;
         std::optional<std::uint32_t> election_timeout_ms;
         std::optional<std::uint32_t> rpc_timeout_ms;
+        std::string fsm_mode = "memory";
+        std::uint64_t fsm_memtable_bytes = 64ULL * 1024 * 1024;
+        std::uint64_t fsm_block_cache_bytes = 256ULL * 1024 * 1024;
     };
     Runtime(const std::filesystem::path& directory, std::string node, std::string cluster, std::string endpoint,
             std::chrono::milliseconds timeout = std::chrono::seconds(5));
@@ -42,6 +45,7 @@ private:
     void status_locked(wire::MetaStatus&);
     const std::string node_, cluster_, endpoint_;
     const std::filesystem::path checkpoint_directory_;
+    const std::filesystem::path sst_directory_;
     const std::chrono::milliseconds timeout_;
     const FhaOptions fha_options_;
     bthread::Mutex mutex_;

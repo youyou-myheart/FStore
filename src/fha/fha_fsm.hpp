@@ -2,7 +2,9 @@
 
 #include "fha/fha_storage.hpp"
 #include "fha/fha_snapshot.hpp"
+#include "fha/fha_sst.hpp"
 
+#include <filesystem>
 #include <map>
 #include <deque>
 #include <array>
@@ -69,6 +71,21 @@ std::uint64_t watch_number(std::string_view value);
 std::string watch_key(std::uint64_t revision);
 
 
+enum class FsmMode {
+    Memory, // Pure in-memory 64-bucket std::map (default, zero disk/chunk IO on reads)
+    Tiered, // Multi-tier Memory (MemTable + LRU Block Cache) + Chunk FSST1 SST LSM-Tree
+};
+
+struct KvFsmOptions {
+    FsmMode mode = FsmMode::Memory;
+    std::uint64_t memtable_flush_bytes = 64ULL * 1024 * 1024;
+    std::uint64_t block_cache_bytes = 256ULL * 1024 * 1024;
+    std::filesystem::path sst_dir;
+    unsigned l0_compaction_trigger = 4;
+    std::uint64_t l1_target_file_bytes = 8ULL * 1024 * 1024;
+    std::shared_ptr<SstChunkStore> custom_sst_store;
+};
+
 class KvFsm final : public Fsm {
 public:
     struct Capacity {
@@ -86,9 +103,15 @@ public:
     static constexpr std::size_t bucket_count = 64;
     static std::size_t bucket_index(std::string_view key) noexcept;
     KvFsm();
+    explicit KvFsm(KvFsmOptions options);
     ~KvFsm() override;
     KvFsm(const KvFsm&) = delete;
     KvFsm& operator=(const KvFsm&) = delete;
+
+    FsmMode mode() const noexcept { return options_.mode; }
+    TieredStats tiered_stats() const;
+    void flush_memtable();
+    void compact_ssts();
 
     void validate(std::string_view command) const override;
     void apply(std::uint64_t lsn, std::string_view command) override;
@@ -125,11 +148,15 @@ private:
     struct MergedCursor;
     void snapshot_unchecked(const SnapshotSink&) const;
     const std::string* lookup(std::string_view key) const;
+    std::optional<std::string> lookup_below_active(std::string_view key) const;
+    bool exists_below_active(std::string_view key) const;
+    void maybe_flush_memtable();
     void account_remove(std::string_view key, std::string_view value);
     void account_add(std::string_view key, std::string_view value);
     using Tombstones = std::array<std::set<std::string, std::less<>>, bucket_count>;
     void check_owner() const;
     const std::thread::id owner_;
+    KvFsmOptions options_;
     Buckets buckets_;
     std::size_t size_ = 0;
     std::uint64_t key_bytes_ = 0, value_bytes_ = 0, dedup_keys_ = 0, dedup_bytes_ = 0;
@@ -146,6 +173,8 @@ private:
     bool frozen_reading_ = false;
     std::size_t merge_bucket_ = 0;
     Tombstones tombstones_;
+    std::unique_ptr<TieredSstEngine> tiered_;
+    std::shared_ptr<const SstSnapshot> tiered_snapshot_;
 };
 
 } // namespace chunkstore::fha

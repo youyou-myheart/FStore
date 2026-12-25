@@ -141,6 +141,11 @@ control::Config validate_control_config(control::Config config) {
     if (!config.has_election_timeout_ms()) config.set_election_timeout_ms(1000);
     if (!config.has_automatic_election()) config.set_automatic_election(true);
     if (!config.has_kv_fsm()) config.set_kv_fsm(true);
+    if (!config.has_fsm_mode() || config.fsm_mode().empty()) config.set_fsm_mode("memory");
+    if (config.fsm_mode() != "memory" && config.fsm_mode() != "tiered")
+        throw std::invalid_argument("fsm_mode must be 'memory' or 'tiered'");
+    if (config.fsm_mode() == "tiered" && !config.kv_fsm())
+        throw std::invalid_argument("fsm_mode=tiered requires kv_fsm:true");
     if (!config.has_replicate_configuration()) config.set_replicate_configuration(config.kv_fsm());
     if (config.replicate_configuration() && !config.kv_fsm()) throw std::invalid_argument("configuration replication requires kv_fsm:true");
     if (!config.heartbeat_interval_ms() || config.heartbeat_interval_ms() > 60000) {
@@ -726,7 +731,23 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 std::vector<std::shared_ptr<Replica>> replicas;
                 for (const auto& endpoint : config.meta_endpoints()) replicas.push_back(routing ? routing->voter(endpoint) : std::make_shared<RpcReplica>(endpoint, config.rpc_timeout_ms(), 0, transport));
                 std::unique_ptr<Fsm> fsm;
-                if (config.kv_fsm()) fsm = std::make_unique<KvFsm>();
+                if (config.kv_fsm()) {
+                    fha::KvFsmOptions fsm_opts;
+                    if (config.fsm_mode() == "tiered") {
+                        fsm_opts.mode = fha::FsmMode::Tiered;
+                        if (config.has_fsm_memtable_bytes() && config.fsm_memtable_bytes() > 0)
+                            fsm_opts.memtable_flush_bytes = config.fsm_memtable_bytes();
+                        if (config.has_fsm_block_cache_bytes())
+                            fsm_opts.block_cache_bytes = config.fsm_block_cache_bytes();
+                        const std::filesystem::path base = !config.fsm_sst_directory().empty()
+                            ? std::filesystem::path(config.fsm_sst_directory())
+                            : (!config.local_checkpoint_directory().empty()
+                                ? std::filesystem::path(config.local_checkpoint_directory()).parent_path() / "fha-sst"
+                                : std::filesystem::path{});
+                        if (!base.empty()) fsm_opts.sst_dir = base / ("shard-" + std::to_string(spec.id()));
+                    }
+                    fsm = std::make_unique<KvFsm>(std::move(fsm_opts));
+                }
                 Instance instance(std::move(replicas), spec.root_chunk_id(), config.node_id(), config.capacity(), std::move(fsm));
                 instance.configure_capacity({config.fsm_byte_limit(), config.proposal_byte_limit()});
                 instance.configure_recovery_observer([&](const fha::RecoveryProgress& progress) {

@@ -12,7 +12,8 @@ Runtime::Runtime(const std::filesystem::path& directory, std::string node, std::
 Runtime::Runtime(const std::filesystem::path& directory, std::string node, std::string cluster, std::string endpoint,
                  std::chrono::milliseconds timeout, FhaOptions fha_options)
     : node_(std::move(node)), cluster_(std::move(cluster)), endpoint_(std::move(endpoint)),
-      checkpoint_directory_(directory / "fha-checkpoints"), timeout_(timeout), fha_options_(fha_options),
+      checkpoint_directory_(directory / "fha-checkpoints"), sst_directory_(directory / "fha-sst"),
+      timeout_(timeout), fha_options_(std::move(fha_options)),
       store_(directory, {}, timeout, std::chrono::milliseconds(100)) {
     if (node_.empty() || cluster_.empty() || endpoint_.empty() || timeout < std::chrono::milliseconds(500))
         throw std::invalid_argument("FMeta requires node/cluster IDs and config timeout >= 500 ms");
@@ -101,6 +102,10 @@ void Runtime::push(const wire::PushConfigurationRequest& request, wire::MetaStat
             if (fha_options_.heartbeat_interval_ms) config.set_heartbeat_interval_ms(*fha_options_.heartbeat_interval_ms);
             if (fha_options_.election_timeout_ms) config.set_election_timeout_ms(*fha_options_.election_timeout_ms);
             if (fha_options_.rpc_timeout_ms) config.set_rpc_timeout_ms(*fha_options_.rpc_timeout_ms);
+            config.set_fsm_mode(fha_options_.fsm_mode.empty() ? "memory" : fha_options_.fsm_mode);
+            config.set_fsm_memtable_bytes(fha_options_.fsm_memtable_bytes);
+            config.set_fsm_block_cache_bytes(fha_options_.fsm_block_cache_bytes);
+            config.set_fsm_sst_directory(sst_directory_.string());
             config.set_capacity(topology.metadata().capacity()); config.set_bucket_count(topology.metadata().bucket_count());
             for (const auto& voter : topology.metadata().voter_endpoints()) config.add_meta_endpoints(voter);
             bool enabled = false;

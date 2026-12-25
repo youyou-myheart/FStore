@@ -36,6 +36,10 @@ message Config {
   optional uint32 gc_chunks_per_round = 19; // Default 1, 0 pauses background journal GC.
   optional uint32 checkpoint_rpc_timeout_ms = 20; // Default min(500, election_timeout/2); snapshot data only.
   optional uint32 configuration_shard_id = 12; // Default smallest shard ID; identical on all peers.
+  optional string fsm_mode = 21; // "memory" (default) or "tiered" (MemTable + Chunk FSST1 LSM).
+  optional uint64 fsm_memtable_bytes = 22; // Tiered MemTable flush threshold (default 64 MiB).
+  optional uint64 fsm_block_cache_bytes = 23; // Tiered SST LRU Block Cache budget (default 256 MiB).
+  optional string fsm_sst_directory = 24; // Per-node directory for tiered FSST1 chunks.
 }
 
 message DrainPGRequest { uint32 pg_id = 1; uint64 recovery_token = 2; repeated string failed_endpoints = 3; }

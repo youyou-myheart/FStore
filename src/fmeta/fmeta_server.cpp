@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
             if (key != "--data-dir" && key != "--node-id" && key != "--cluster-id" &&
                 key != "--listen" && key != "--advertise" && key != "--config-timeout-ms" &&
                 key != "--fha-heartbeat-interval-ms" && key != "--fha-election-timeout-ms" && key != "--fha-rpc-timeout-ms" &&
+                key != "--fsm-mode" && key != "--fsm-memtable-mib" && key != "--fsm-block-cache-mib" &&
                 key != "--admin-listen" && key != "--admin-token") {
                 throw std::invalid_argument("unknown option " + key);
             }
@@ -162,7 +163,16 @@ int main(int argc, char** argv) {
         }
         const auto listen = args.contains("--listen") ? args["--listen"] : "127.0.0.1:8091";
         const auto advertise = args.contains("--advertise") ? args["--advertise"] : listen;
-        meta::Runtime::FhaOptions fha_opts{fha_hb_ms, fha_elect_ms, fha_rpc_ms};
+        const std::string fsm_mode = args.contains("--fsm-mode") ? args["--fsm-mode"] : "memory";
+        if (fsm_mode != "memory" && fsm_mode != "tiered") {
+            throw std::invalid_argument("invalid --fsm-mode: expected 'memory' or 'tiered'");
+        }
+        const unsigned fsm_memtable_mib = parse_ms("--fsm-memtable-mib", 1, 4096, 64);
+        const unsigned fsm_block_cache_mib = parse_ms("--fsm-block-cache-mib", 0, 32768, 256);
+        meta::Runtime::FhaOptions fha_opts{
+            fha_hb_ms, fha_elect_ms, fha_rpc_ms, fsm_mode,
+            static_cast<std::uint64_t>(fsm_memtable_mib) * 1024ULL * 1024ULL,
+            static_cast<std::uint64_t>(fsm_block_cache_mib) * 1024ULL * 1024ULL};
         meta::Runtime runtime(args["--data-dir"], args["--node-id"], args["--cluster-id"], advertise,
                               std::chrono::milliseconds(timeout), fha_opts);
         Sync sync(runtime); Data data(runtime); FhaProxy fha(runtime); brpc::Server server;
@@ -181,7 +191,7 @@ int main(int argc, char** argv) {
                 return chunkstore::admin::HttpResponse::json(st.ready() ? 200 : 503,
                     std::string("{\"ready\":") + (st.ready() ? "true" : "false") + "}\n");
             });
-            admin->route("GET", "/v1/status", [&runtime, &admin, fha_hb_ms, fha_elect_ms, fha_rpc_ms](const chunkstore::admin::HttpRequest&) {
+            admin->route("GET", "/v1/status", [&runtime, &admin, fha_hb_ms, fha_elect_ms, fha_rpc_ms, fsm_mode, fsm_memtable_mib, fsm_block_cache_mib](const chunkstore::admin::HttpRequest&) {
                 meta::wire::MetaStatus st;
                 runtime.status(st);
                 std::ostringstream out;
@@ -196,6 +206,9 @@ int main(int argc, char** argv) {
                     << ",\"fha_heartbeat_interval_ms\":" << fha_hb_ms
                     << ",\"fha_election_timeout_ms\":" << fha_elect_ms
                     << ",\"fha_rpc_timeout_ms\":" << fha_rpc_ms
+                    << ",\"fsm_mode\":" << chunkstore::admin::json_quote(fsm_mode)
+                    << ",\"fsm_memtable_mib\":" << fsm_memtable_mib
+                    << ",\"fsm_block_cache_mib\":" << fsm_block_cache_mib
                     << ",\"uptime_seconds\":" << admin->uptime_seconds()
                     << ",\"local_shards\":[";
                 for (int i = 0; i < st.local_shards_size(); ++i) {
@@ -205,12 +218,14 @@ int main(int argc, char** argv) {
                 out << "]}\n";
                 return chunkstore::admin::HttpResponse::json(200, out.str());
             });
-            admin->route("GET", "/metrics", [&runtime, &admin](const chunkstore::admin::HttpRequest&) {
+            admin->route("GET", "/metrics", [&runtime, &admin, fsm_mode](const chunkstore::admin::HttpRequest&) {
                 meta::wire::MetaStatus st;
                 runtime.status(st);
                 std::ostringstream m;
                 m << "# TYPE fstore_fmeta_ready gauge\n"
                   << "fstore_fmeta_ready " << (st.ready() ? 1 : 0) << "\n"
+                  << "# TYPE fstore_fmeta_fsm_tiered gauge\n"
+                  << "fstore_fmeta_fsm_tiered " << (fsm_mode == "tiered" ? 1 : 0) << "\n"
                   << "# TYPE fstore_fmeta_config_revision gauge\n"
                   << "fstore_fmeta_config_revision " << st.configuration_revision() << "\n"
                   << "# TYPE fstore_fmeta_local_shards gauge\n"
