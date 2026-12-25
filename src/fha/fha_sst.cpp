@@ -637,12 +637,14 @@ TieredSstEngine::Iterator::Iterator(
     std::optional<std::string_view> start_after,
     std::optional<std::string_view> start,
     std::optional<std::string_view> end,
-    bool reverse)
+    bool reverse,
+    bool include_tombstones)
     : snapshot_(std::move(snapshot)),
       prefix_(prefix),
       lower_(start && *start > prefix ? std::string(*start) : std::string(prefix)),
       upper_(end ? std::optional<std::string>(*end) : std::nullopt),
-      reverse_(reverse) {
+      reverse_(reverse),
+      include_tombstones_(include_tombstones) {
     // Compute exclusive prefix upper bound, handling trailing 0xff bytes.
     std::string prefix_end(prefix);
     while (!prefix_end.empty() && static_cast<unsigned char>(prefix_end.back()) == 255U) {
@@ -686,9 +688,10 @@ TieredSstEngine::Iterator::Iterator(
         }
     };
 
-    // Precedence order: newest L0 -> oldest L0 -> L1.
-    for (const auto& t : snapshot_->l0) add_table(t);
-    for (const auto& t : snapshot_->l1) add_table(t);
+    // Precedence order: newest L0 -> oldest L0 -> L1 -> L2 -> L3 -> L4.
+    for (unsigned lvl = 0; lvl < kMaxSstLevels; ++lvl) {
+        for (const auto& t : snapshot_->levels[lvl]) add_table(t);
+    }
 
     refill();
 }
@@ -735,7 +738,7 @@ void TieredSstEngine::Iterator::refill() {
             }
         }
 
-        if (!chosen_deleted) {
+        if (!chosen_deleted || include_tombstones_) {
             current_block_ = std::move(win_block);
             current_rec_idx_ = win_idx;
             return;
@@ -748,153 +751,425 @@ void TieredSstEngine::Iterator::advance() {
 }
 
 // ---------------------------------------------------------------------------
-// TieredSstEngine
+// TieredSstEngine (RCU SstSnapshot + L0..L4 Leveled Async Compaction)
 // ---------------------------------------------------------------------------
 
 TieredSstEngine::TieredSstEngine(Options opts)
     : opts_(std::move(opts)),
       store_(opts_.custom_store ? opts_.custom_store : std::make_shared<DirectorySstChunkStore>(opts_.sst_dir)),
-      cache_(std::make_shared<LruBlockCache>(opts_.block_cache_bytes)) {}
+      cache_(std::make_shared<LruBlockCache>(opts_.block_cache_bytes)),
+      version_(std::make_shared<SstSnapshot>()) {
+    if (opts_.async_compaction) {
+        bg_thread_ = std::thread([this] { compaction_loop(); });
+    }
+}
 
 TieredSstEngine::~TieredSstEngine() {
+    if (bg_thread_.joinable()) {
+        {
+            std::lock_guard lock(bg_mu_);
+            bg_stop_ = true;
+            bg_wake_ = false;
+        }
+        bg_cv_.notify_all();
+        bg_thread_.join();
+    }
     clear();
+}
+
+std::uint64_t TieredSstEngine::level_max_bytes(unsigned level) const noexcept {
+    if (level == 0) return 0;
+    std::uint64_t cap = std::max<std::uint64_t>(64 * 1024, opts_.l1_max_bytes);
+    const std::uint64_t mult = std::max<unsigned>(2, opts_.level_multiplier);
+    for (unsigned l = 1; l < level; ++l) {
+        if (cap > UINT64_MAX / mult) return UINT64_MAX;
+        cap *= mult;
+    }
+    return cap;
+}
+
+std::uint64_t TieredSstEngine::target_file_bytes(unsigned level) const noexcept {
+    const std::uint64_t base = std::max<std::uint64_t>(32 * 1024, opts_.l1_target_file_bytes);
+    if (level <= 1) return base;
+    if (level == 2) return base * 2;
+    return base * 4;
 }
 
 void TieredSstEngine::flush(const std::vector<SstRecord>& sorted_records) {
     if (sorted_records.empty()) return;
-    auto sst = SstTable::create(next_file_id_++, 0, sorted_records, store_, cache_);
-    l0_.insert(l0_.begin(), std::move(sst)); // newest first
-    ++flushes_total_;
-    if (opts_.l0_compaction_trigger > 0 && l0_.size() >= opts_.l0_compaction_trigger) {
-        compact_l0_to_l1();
+    std::uint64_t fid = 0;
+    {
+        std::lock_guard lock(version_mu_);
+        fid = next_file_id_++;
+    }
+    auto sst = SstTable::create(fid, 0, sorted_records, store_, cache_);
+    bool need_compact = false;
+    {
+        std::lock_guard lock(version_mu_);
+        auto next = std::make_shared<SstSnapshot>(*version_);
+        next->version_id = version_->version_id + 1;
+        next->levels[0].insert(next->levels[0].begin(), std::move(sst)); // newest first
+        version_ = std::move(next);
+        ++flushes_total_;
+        need_compact = opts_.l0_compaction_trigger > 0 &&
+                       version_->levels[0].size() >= opts_.l0_compaction_trigger;
+    }
+    if (need_compact) {
+        if (opts_.async_compaction) {
+            schedule_compaction();
+        } else {
+            while (run_one_compaction(false)) {}
+        }
     }
 }
 
-void TieredSstEngine::compact_l0_to_l1() {
-    if (l0_.empty()) return;
+void TieredSstEngine::schedule_compaction() {
+    {
+        std::lock_guard lock(bg_mu_);
+        bg_wake_ = true;
+    }
+    bg_cv_.notify_one();
+}
 
-    // Range-aware partial L0 -> L1 compaction: only merge L1 tables whose key
-    // range overlaps [l0_min, l0_max]. Non-overlapping left/right L1 tables are
-    // preserved untouched with zero IO!
-    std::string l0_min = l0_.front()->min_key();
-    std::string l0_max = l0_.front()->max_key();
-    for (const auto& t : l0_) {
-        if (t->min_key() < l0_min) l0_min = t->min_key();
-        if (t->max_key() > l0_max) l0_max = t->max_key();
+void TieredSstEngine::wait_for_compaction() {
+    if (!opts_.async_compaction) return;
+    std::unique_lock lock(bg_mu_);
+    bg_cv_.wait(lock, [&] { return bg_stop_ || (!bg_running_ && !bg_wake_); });
+}
+
+void TieredSstEngine::compaction_loop() {
+    std::unique_lock lock(bg_mu_);
+    for (;;) {
+        bg_cv_.wait(lock, [&] { return bg_stop_ || bg_wake_; });
+        if (bg_stop_) break;
+        bg_wake_ = false;
+        bg_running_ = true;
+        lock.unlock();
+        try {
+            while (true) {
+                {
+                    std::lock_guard g(bg_mu_);
+                    if (bg_stop_) break;
+                }
+                if (!run_one_compaction(false)) break;
+            }
+        } catch (...) {
+            // Background compaction failures are non-fatal; existing version stays intact.
+        }
+        lock.lock();
+        bg_running_ = false;
+        bg_cv_.notify_all();
+    }
+}
+
+std::optional<TieredSstEngine::CompactionPlan> TieredSstEngine::pick_compaction_locked(bool force_l0) const {
+    const auto& levels = version_->levels;
+    double best_score = 0.0;
+    int best_level = -1;
+
+    if (!levels[0].empty()) {
+        if (force_l0) {
+            best_level = 0;
+            best_score = 1000.0;
+        } else if (opts_.l0_compaction_trigger > 0) {
+            const double s0 = static_cast<double>(levels[0].size()) / opts_.l0_compaction_trigger;
+            if (s0 >= 1.0) {
+                best_level = 0;
+                best_score = s0;
+            }
+        }
     }
 
-    std::vector<std::shared_ptr<SstTable>> l1_left, l1_overlap, l1_right;
-    for (const auto& t : l1_) {
-        if (t->max_key() < l0_min) l1_left.push_back(t);
-        else if (t->min_key() > l0_max) l1_right.push_back(t);
-        else l1_overlap.push_back(t);
+    for (unsigned lvl = 1; lvl + 1 < kMaxSstLevels; ++lvl) {
+        if (levels[lvl].empty()) continue;
+        std::uint64_t bytes = 0;
+        for (const auto& t : levels[lvl]) bytes += t->file_bytes();
+        const double score = static_cast<double>(bytes) / static_cast<double>(level_max_bytes(lvl));
+        if (score >= 1.0 && score > best_score) {
+            best_score = score;
+            best_level = static_cast<int>(lvl);
+        }
     }
+
+    if (best_level < 0) return std::nullopt;
+
+    CompactionPlan plan;
+    plan.src_level = static_cast<unsigned>(best_level);
+    plan.dst_level = plan.src_level + 1;
+    plan.generation = generation_;
+
+    std::string range_min, range_max;
+    if (plan.src_level == 0) {
+        plan.src_files = levels[0];
+        range_min = plan.src_files.front()->min_key();
+        range_max = plan.src_files.front()->max_key();
+        for (const auto& t : plan.src_files) {
+            if (t->min_key() < range_min) range_min = t->min_key();
+            if (t->max_key() > range_max) range_max = t->max_key();
+        }
+    } else {
+        // kMinOverlappingRatio: pick the 1 file in src_level with minimum overlapping bytes in dst_level.
+        std::size_t best_idx = 0;
+        std::uint64_t min_overlap = UINT64_MAX;
+        for (std::size_t i = 0; i < levels[plan.src_level].size(); ++i) {
+            const auto& cand = levels[plan.src_level][i];
+            std::uint64_t overlap = 0;
+            for (const auto& d : levels[plan.dst_level]) {
+                if (!(d->max_key() < cand->min_key() || d->min_key() > cand->max_key())) {
+                    overlap += d->file_bytes();
+                }
+            }
+            if (overlap < min_overlap) {
+                min_overlap = overlap;
+                best_idx = i;
+            }
+        }
+        const auto& chosen = levels[plan.src_level][best_idx];
+        plan.src_files.push_back(chosen);
+        range_min = chosen->min_key();
+        range_max = chosen->max_key();
+    }
+
+    // Collect overlapping files in dst_level.
+    for (const auto& d : levels[plan.dst_level]) {
+        if (!(d->max_key() < range_min || d->min_key() > range_max)) {
+            plan.dst_files.push_back(d);
+            if (d->min_key() < range_min) range_min = d->min_key();
+            if (d->max_key() > range_max) range_max = d->max_key();
+        }
+    }
+
+    // Tombstone safety: only drop tombstones if NO deeper level (dst_level+1..kMaxSstLevels-1)
+    // has any SST whose key range overlaps [range_min, range_max].
+    plan.drop_tombstones = true;
+    for (unsigned deeper = plan.dst_level + 1; deeper < kMaxSstLevels; ++deeper) {
+        for (const auto& t : levels[deeper]) {
+            if (!(t->max_key() < range_min || t->min_key() > range_max)) {
+                plan.drop_tombstones = false;
+                break;
+            }
+        }
+        if (!plan.drop_tombstones) break;
+    }
+
+    return plan;
+}
+
+bool TieredSstEngine::run_one_compaction(bool force_l0) {
+    std::optional<CompactionPlan> plan;
+    {
+        std::lock_guard lock(version_mu_);
+        plan = pick_compaction_locked(force_l0);
+    }
+    if (!plan) return false;
 
     auto sub_snap = std::make_shared<SstSnapshot>();
-    sub_snap->l0.reserve(l0_.size());
-    for (const auto& t : l0_) sub_snap->l0.push_back(t);
-    sub_snap->l1.reserve(l1_overlap.size());
-    for (const auto& t : l1_overlap) sub_snap->l1.push_back(t);
+    // Place src_files at level 0 (higher precedence) and dst_files at level 1 (lower precedence).
+    sub_snap->levels[0] = plan->src_files;
+    sub_snap->levels[1] = plan->dst_files;
 
-    Iterator it(sub_snap);
-    std::vector<std::shared_ptr<SstTable>> new_mid;
+    Iterator it(sub_snap, {}, std::nullopt, std::nullopt, std::nullopt, false, !plan->drop_tombstones);
+    std::vector<std::shared_ptr<const SstTable>> new_dst_files;
     std::vector<SstRecord> batch;
     std::uint64_t batch_bytes = 0;
-    const std::uint64_t target_bytes = std::max<std::uint64_t>(64 * 1024, opts_.l1_target_file_bytes);
+    const std::uint64_t target_bytes = target_file_bytes(plan->dst_level);
 
     auto emit_batch = [&] {
         if (batch.empty()) return;
-        new_mid.push_back(SstTable::create(next_file_id_++, 1, batch, store_, cache_));
+        std::uint64_t fid = 0;
+        {
+            std::lock_guard lock(version_mu_);
+            fid = next_file_id_++;
+        }
+        new_dst_files.push_back(SstTable::create(fid, plan->dst_level, batch, store_, cache_));
         batch.clear();
         batch_bytes = 0;
     };
 
     while (!it.empty()) {
         const auto [k, v] = it.front();
+        const bool del = it.front_deleted();
         batch_bytes += 9 + k.size() + v.size();
-        batch.push_back({std::string(k), std::string(v), false});
+        batch.push_back({std::string(k), del ? std::string{} : std::string(v), del});
         it.advance();
         if (batch_bytes >= target_bytes) emit_batch();
     }
     emit_batch();
 
-    // Retire only L0 and overlapping L1 tables.
-    for (const auto& t : l0_) t->mark_retired();
-    for (const auto& t : l1_overlap) t->mark_retired();
-    l0_.clear();
+    // Install VersionEdit atomically under version_mu_.
+    {
+        std::lock_guard lock(version_mu_);
+        if (generation_ != plan->generation) {
+            // Engine was cleared or restored while compaction was running; discard outputs.
+            for (const auto& t : new_dst_files) t->mark_retired();
+            return false;
+        }
 
-    std::vector<std::shared_ptr<SstTable>> merged_l1;
-    merged_l1.reserve(l1_left.size() + new_mid.size() + l1_right.size());
-    for (auto& t : l1_left) merged_l1.push_back(std::move(t));
-    for (auto& t : new_mid) merged_l1.push_back(std::move(t));
-    for (auto& t : l1_right) merged_l1.push_back(std::move(t));
-    l1_ = std::move(merged_l1);
-    ++compactions_total_;
+        auto is_in = [](const std::vector<std::shared_ptr<const SstTable>>& list, std::uint64_t id) {
+            for (const auto& t : list) if (t->file_id() == id) return true;
+            return false;
+        };
+
+        auto next = std::make_shared<SstSnapshot>(*version_);
+        next->version_id = version_->version_id + 1;
+
+        // Remove compacted src_files (preserving any newly flushed L0 files!).
+        auto& src_vec = next->levels[plan->src_level];
+        src_vec.erase(std::remove_if(src_vec.begin(), src_vec.end(),
+            [&](const auto& t) { return is_in(plan->src_files, t->file_id()); }), src_vec.end());
+
+        // Remove compacted dst_files, append new_dst_files, and keep dst_level sorted by min_key.
+        auto& dst_vec = next->levels[plan->dst_level];
+        dst_vec.erase(std::remove_if(dst_vec.begin(), dst_vec.end(),
+            [&](const auto& t) { return is_in(plan->dst_files, t->file_id()); }), dst_vec.end());
+        for (auto& t : new_dst_files) dst_vec.push_back(std::move(t));
+        std::sort(dst_vec.begin(), dst_vec.end(),
+            [](const auto& a, const auto& b) { return a->min_key() < b->min_key(); });
+
+        version_ = std::move(next);
+        ++compactions_total_;
+    }
+
+    // Retire superseded files (unlinked once all readers/snapshots release shared_ptr).
+    for (const auto& t : plan->src_files) t->mark_retired();
+    for (const auto& t : plan->dst_files) t->mark_retired();
+    return true;
 }
 
-SstLookupResult TieredSstEngine::get(std::string_view key) const {
+void TieredSstEngine::compact_l0_to_l1() {
+    wait_for_compaction();
+    run_one_compaction(true);
+    while (run_one_compaction(false)) {}
+}
+
+void TieredSstEngine::compact_all() {
+    wait_for_compaction();
+    while (run_one_compaction(true)) {}
+}
+
+SstLookupResult TieredSstEngine::get_from_snapshot(const SstSnapshot& snap, std::string_view key) {
     // L0 is searched newest -> oldest.
-    for (const auto& t : l0_) {
+    for (const auto& t : snap.levels[0]) {
         auto res = t->get(key);
         if (res.status != SstLookupStatus::NotFound) return res;
     }
-    // L1 is strictly non-overlapping and sorted by min_key.
-    if (!l1_.empty()) {
-        auto it = std::upper_bound(l1_.begin(), l1_.end(), key,
-            [](std::string_view k, const std::shared_ptr<SstTable>& t) { return k < t->min_key(); });
-        if (it != l1_.begin()) {
+    // L1..L4 are strictly non-overlapping and sorted by min_key.
+    for (unsigned lvl = 1; lvl < kMaxSstLevels; ++lvl) {
+        const auto& lv = snap.levels[lvl];
+        if (lv.empty()) continue;
+        auto it = std::upper_bound(lv.begin(), lv.end(), key,
+            [](std::string_view k, const std::shared_ptr<const SstTable>& t) { return k < t->min_key(); });
+        if (it != lv.begin()) {
             --it;
             if (key <= (*it)->max_key()) {
-                return (*it)->get(key);
+                auto res = (*it)->get(key);
+                if (res.status != SstLookupStatus::NotFound) return res;
             }
         }
     }
     return {};
 }
 
+SstLookupResult TieredSstEngine::get(std::string_view key) const {
+    auto snap = capture_snapshot();
+    return get_from_snapshot(*snap, key);
+}
+
 std::shared_ptr<SstTable> TieredSstEngine::build_staged_l1(const std::vector<SstRecord>& sorted_records) {
-    return SstTable::create(next_file_id_++, 1, sorted_records, store_, cache_);
+    std::uint64_t fid = 0;
+    {
+        std::lock_guard lock(version_mu_);
+        fid = next_file_id_++;
+    }
+    return SstTable::create(fid, 1, sorted_records, store_, cache_);
 }
 
 void TieredSstEngine::replace_all_with_l1(std::vector<std::shared_ptr<SstTable>> new_l1) {
-    for (const auto& t : l0_) t->mark_retired();
-    for (const auto& t : l1_) t->mark_retired();
-    l0_.clear();
-    l1_ = std::move(new_l1);
+    wait_for_compaction();
+    std::shared_ptr<const SstSnapshot> old;
+    {
+        std::lock_guard lock(version_mu_);
+        old = version_;
+        ++generation_;
+        auto next = std::make_shared<SstSnapshot>();
+        next->version_id = old->version_id + 1;
+        next->levels[1].reserve(new_l1.size());
+        for (auto& t : new_l1) next->levels[1].push_back(std::move(t));
+        version_ = std::move(next);
+    }
+    if (old) {
+        for (unsigned lvl = 0; lvl < kMaxSstLevels; ++lvl) {
+            for (const auto& t : old->levels[lvl]) t->mark_retired();
+        }
+    }
 }
 
 void TieredSstEngine::clear() {
-    for (const auto& t : l0_) t->mark_retired();
-    for (const auto& t : l1_) t->mark_retired();
-    l0_.clear();
-    l1_.clear();
+    wait_for_compaction();
+    std::shared_ptr<const SstSnapshot> old;
+    {
+        std::lock_guard lock(version_mu_);
+        old = version_;
+        ++generation_;
+        auto next = std::make_shared<SstSnapshot>();
+        next->version_id = old ? (old->version_id + 1) : 1;
+        version_ = std::move(next);
+    }
+    if (old) {
+        for (unsigned lvl = 0; lvl < kMaxSstLevels; ++lvl) {
+            for (const auto& t : old->levels[lvl]) t->mark_retired();
+        }
+    }
     if (cache_) cache_->clear();
 }
 
 std::shared_ptr<const SstSnapshot> TieredSstEngine::capture_snapshot() const {
-    auto snap = std::make_shared<SstSnapshot>();
-    snap->l0.reserve(l0_.size());
-    for (const auto& t : l0_) snap->l0.push_back(t);
-    snap->l1.reserve(l1_.size());
-    for (const auto& t : l1_) snap->l1.push_back(t);
-    return snap;
+    std::lock_guard lock(version_mu_);
+    return version_;
 }
 
 TieredStats TieredSstEngine::stats() const {
     TieredStats s;
-    s.l0_count = l0_.size();
-    s.l1_count = l1_.size();
-    s.sst_count = s.l0_count + s.l1_count;
-    for (const auto& t : l0_) s.sst_bytes += t->file_bytes();
-    for (const auto& t : l1_) s.sst_bytes += t->file_bytes();
-    s.flushes_total = flushes_total_;
-    s.compactions_total = compactions_total_;
+    std::shared_ptr<const SstSnapshot> snap;
+    {
+        std::lock_guard lock(version_mu_);
+        snap = version_;
+        s.flushes_total = flushes_total_;
+        s.compactions_total = compactions_total_;
+    }
+    if (snap) {
+        for (unsigned lvl = 0; lvl < kMaxSstLevels; ++lvl) {
+            s.level_counts[lvl] = snap->levels[lvl].size();
+            s.sst_count += s.level_counts[lvl];
+            for (const auto& t : snap->levels[lvl]) {
+                s.level_bytes[lvl] += t->file_bytes();
+                s.sst_bytes += t->file_bytes();
+            }
+        }
+        s.l0_count = s.level_counts[0];
+        s.l1_count = s.level_counts[1];
+    }
     if (cache_) {
         s.block_cache_hits = cache_->hits();
         s.block_cache_misses = cache_->misses();
         s.block_cache_bytes = cache_->bytes_used();
     }
     return s;
+}
+
+std::size_t TieredSstEngine::l0_count() const {
+    std::lock_guard lock(version_mu_);
+    return version_->levels[0].size();
+}
+
+std::size_t TieredSstEngine::l1_count() const {
+    std::lock_guard lock(version_mu_);
+    return version_->levels[1].size();
+}
+
+bool TieredSstEngine::empty() const {
+    std::lock_guard lock(version_mu_);
+    return version_->empty();
 }
 
 } // namespace chunkstore::fha

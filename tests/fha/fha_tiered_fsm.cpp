@@ -117,6 +117,7 @@ void test_differential_memory_vs_tiered() {
     keys.push_back("z/missing");
 
     assert_equal_state(mem, tiered, keys);
+    tiered.wait_for_background();
     const auto st1 = tiered.tiered_stats();
     require(st1.flushes_total >= 4, "expected multiple MemTable flushes");
     require(st1.compactions_total >= 1, "expected at least one L0->L1 compaction");
@@ -184,6 +185,7 @@ void test_ram_bounding_cache_and_gc() {
     for (std::uint64_t i = 1; i <= 800; ++i) {
         tiered.apply(i, encode_set("blob/" + std::to_string(100000 + i), payload));
     }
+    tiered.wait_for_background();
 
     const auto cap = tiered.capacity();
     require(cap.keys == 800, "expected 800 logical keys");
@@ -472,6 +474,113 @@ void test_owner_thread_enforcement() {
     std::cout << "[PASS] test_owner_thread_enforcement\n";
 }
 
+// Phase 1 + Phase 2: Multi-level L0->L1->L2->L3 Leveled Compaction + Tombstone
+// safety across deep levels (deleted keys stored in L2/L3 must NEVER resurrect
+// during L0->L1 compaction!).
+void test_multilevel_leveled_compaction_and_tombstone_safety() {
+    const auto dir = make_temp_dir("multilevel");
+    KvFsm mem;
+    KvFsmOptions opts;
+    opts.mode = FsmMode::Tiered;
+    opts.memtable_flush_bytes = 8 * 1024;
+    opts.block_cache_bytes = 64 * 1024;
+    opts.l0_compaction_trigger = 2;
+    opts.l1_target_file_bytes = 32 * 1024;
+    opts.l1_max_bytes = 64 * 1024;     // Small L1 cap to force L1 -> L2 -> L3!
+    opts.level_multiplier = 2;          // L1=64KiB, L2=128KiB, L3=256KiB
+    opts.async_flush = true;
+    opts.async_compaction = true;
+    opts.sst_dir = dir;
+    KvFsm tiered(opts);
+
+    std::vector<std::string> keys;
+    std::uint64_t lsn = 0;
+    const std::string val_v1(512, '1');
+    const std::string val_v2(512, '2');
+
+    // Step 1: Write 900 keys (~450 KiB) -> forces spills all the way into L2 and L3!
+    for (int i = 0; i < 900; ++i) {
+        std::string k = "ml/" + std::to_string(100000 + i);
+        keys.push_back(k);
+        const auto cmd = encode_set(k, val_v1);
+        ++lsn;
+        mem.apply(lsn, cmd);
+        tiered.apply(lsn, cmd);
+    }
+    tiered.wait_for_background();
+    const auto st_deep = tiered.tiered_stats();
+    require(st_deep.level_counts[2] > 0 || st_deep.level_counts[3] > 0,
+            "expected leveled compaction to push SSTs into L2/L3");
+
+    // Step 2: Delete 150 keys that now reside in L2/L3 and overwrite 150 keys,
+    // triggering L0->L1 compaction while older versions still live in L2/L3!
+    for (int i = 0; i < 150; ++i) {
+        const auto del_cmd = encode_write_batch({
+            {KvOperation::Delete, keys[i * 5], {}},
+            {KvOperation::Put, keys[i * 5 + 1], val_v2},
+        });
+        ++lsn;
+        mem.apply(lsn, del_cmd);
+        tiered.apply(lsn, del_cmd);
+    }
+    // Write a few more keys to trigger additional L0->L1 compactions over the tombstones.
+    for (int i = 0; i < 60; ++i) {
+        std::string k = "ml/extra-" + std::to_string(1000 + i);
+        keys.push_back(k);
+        const auto cmd = encode_set(k, val_v2);
+        ++lsn;
+        mem.apply(lsn, cmd);
+        tiered.apply(lsn, cmd);
+    }
+    tiered.wait_for_background();
+
+    // Verify zero resurrection and 100% byte-for-byte parity with Memory KvFsm!
+    assert_equal_state(mem, tiered, keys);
+    for (int i = 0; i < 150; ++i) {
+        require(!tiered.get(keys[i * 5]).has_value(), "deleted key in L2/L3 resurrected!");
+        require(tiered.get(keys[i * 5 + 1]) == val_v2, "overwritten key in L2/L3 reverted!");
+    }
+
+    const auto st_final = tiered.tiered_stats();
+    std::filesystem::remove_all(dir);
+    std::cout << "[PASS] test_multilevel_leveled_compaction_and_tombstone_safety "
+              << "(L0=" << st_final.level_counts[0]
+              << ", L1=" << st_final.level_counts[1]
+              << ", L2=" << st_final.level_counts[2]
+              << ", L3=" << st_final.level_counts[3]
+              << ", compactions=" << st_final.compactions_total << ")\n";
+}
+
+// Verify backpressure_state() transitions to Hard when L0 exceeds l0_stop_trigger.
+void test_backpressure_triggers() {
+    const auto dir = make_temp_dir("bp");
+    KvFsmOptions opts;
+    opts.mode = FsmMode::Tiered;
+    opts.memtable_flush_bytes = 2048;
+    opts.l0_compaction_trigger = 100; // Disable auto compaction so L0 accumulates
+    opts.l0_slowdown_trigger = 2;
+    opts.l0_stop_trigger = 4;
+    opts.async_flush = false;
+    opts.async_compaction = false;
+    opts.sst_dir = dir;
+    KvFsm tiered(opts);
+
+    require(tiered.backpressure_state() == BackpressureState::None, "initial backpressure must be None");
+    std::uint64_t lsn = 0;
+    for (int f = 0; f < 4; ++f) {
+        for (int i = 0; i < 6; ++i) {
+            tiered.apply(++lsn, encode_set("bp/" + std::to_string(f * 100 + i), std::string(400, 'P')));
+        }
+        tiered.flush_memtable();
+    }
+    require(tiered.backpressure_state() == BackpressureState::Hard, "expected Hard backpressure at L0 >= 4");
+    tiered.compact_ssts();
+    require(tiered.backpressure_state() == BackpressureState::None, "expected None backpressure after compaction");
+
+    std::filesystem::remove_all(dir);
+    std::cout << "[PASS] test_backpressure_triggers\n";
+}
+
 } // namespace
 
 int main() {
@@ -482,5 +591,7 @@ int main() {
     test_binary_keys_empty_values_and_0xff_prefix();
     test_lru_cache_eviction_and_bloom_skip();
     test_owner_thread_enforcement();
+    test_multilevel_leveled_compaction_and_tombstone_safety();
+    test_backpressure_triggers();
     return 0;
 }

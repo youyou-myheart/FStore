@@ -1,14 +1,19 @@
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -59,25 +64,16 @@ struct SstLookupResult {
 };
 
 // Abstract Chunk storage backend for immutable FSST1 SST Chunks.
-// Default implementation stores immutable SST chunks in a local directory
-// (e.g. NVMe/local disk); callers can also plug in a remote FStore Chunk
-// backend (e.g. over Replica / ChunkClient) for shared-storage deployment.
 class SstChunkStore {
 public:
     virtual ~SstChunkStore() = default;
-    // Atomically persist an immutable SST chunk and return its chunk ID.
     virtual std::string write_chunk(std::uint64_t file_id, std::string_view data) = 0;
-    // Read a byte range [offset, offset + length) from an immutable SST chunk.
     virtual std::string read_range(std::string_view chunk_id, std::uint64_t offset, std::size_t length) const = 0;
-    // Return total size in bytes of an SST chunk.
     virtual std::uint64_t chunk_size(std::string_view chunk_id) const = 0;
-    // Best-effort deletion of an unreferenced SST chunk after compaction/reset.
     virtual void delete_chunk(std::string_view chunk_id) noexcept = 0;
 };
 
-// Local filesystem Chunk backend: writes atomic immutable .sst chunk files
-// with write-temp + rename, caches read-only fds for fast pread() range reads,
-// and unlinks obsolete chunks on compaction.
+// Local filesystem Chunk backend with atomic write-temp + rename and fd caching.
 class DirectorySstChunkStore final : public SstChunkStore {
 public:
     explicit DirectorySstChunkStore(std::filesystem::path dir);
@@ -97,8 +93,7 @@ private:
     mutable std::unordered_map<std::string, int> fds_;
 };
 
-// Thread-safe LRU cache for already-decoded FSST1 Data Blocks (zero CRC32 and
-// zero deserialization on cache hits).
+// Thread-safe LRU cache for already-decoded FSST1 Data Blocks.
 class LruBlockCache {
 public:
     explicit LruBlockCache(std::uint64_t max_bytes);
@@ -136,10 +131,8 @@ private:
     std::uint64_t misses_ = 0;
 };
 
-// Immutable FSST1 SST Chunk handle. Ref-counted via shared_ptr so background
-// checkpoint readers can safely iterate a frozen SST set while foreground
-// compactions retire obsolete SSTs; the underlying chunk is deleted when the
-// last reference drops if marked retired.
+// Immutable FSST1 SST Chunk handle. Ref-counted via shared_ptr so readers,
+// background checkpoints, and concurrent compactions never race on file unlink.
 class SstTable {
 public:
     static constexpr std::size_t kDefaultBlockSize = 4 * 1024;
@@ -151,7 +144,6 @@ public:
         std::uint32_t size = 0;
     };
 
-    // Build and persist a new immutable FSST1 SST chunk from strictly sorted records.
     static std::shared_ptr<SstTable> create(
         std::uint64_t file_id,
         unsigned level,
@@ -176,8 +168,6 @@ public:
     std::size_t block_count() const noexcept { return blocks_.size(); }
     const BlockMeta& block_meta(std::size_t i) const noexcept { return blocks_[i]; }
 
-    // Mark this SST as superseded by compaction/reset so its chunk is deleted
-    // once all snapshot readers release their shared_ptr.
     void mark_retired() const noexcept;
 
 private:
@@ -202,10 +192,14 @@ private:
     mutable bool retired_ = false;
 };
 
+inline constexpr unsigned kMaxSstLevels = 5; // L0..L4
+
 struct TieredStats {
     std::uint64_t sst_count = 0;
     std::uint64_t l0_count = 0;
     std::uint64_t l1_count = 0;
+    std::array<std::uint64_t, kMaxSstLevels> level_counts{};
+    std::array<std::uint64_t, kMaxSstLevels> level_bytes{};
     std::uint64_t sst_bytes = 0;
     std::uint64_t flushes_total = 0;
     std::uint64_t compactions_total = 0;
@@ -214,13 +208,23 @@ struct TieredStats {
     std::uint64_t block_cache_bytes = 0;
 };
 
-// Immutable point-in-time view of all L0 + L1 SSTs (newest-first precedence).
+// Immutable point-in-time RCU view of all L0..L4 SSTs.
 struct SstSnapshot {
-    std::vector<std::shared_ptr<const SstTable>> l0; // newest first
-    std::vector<std::shared_ptr<const SstTable>> l1; // non-overlapping, sorted by min_key
+    std::uint64_t version_id = 0;
+    // level 0: newest first (may overlap)
+    // levels 1..kMaxSstLevels-1: strictly non-overlapping, sorted by min_key
+    std::array<std::vector<std::shared_ptr<const SstTable>>, kMaxSstLevels> levels;
+
+    bool empty() const noexcept {
+        for (const auto& lv : levels) {
+            if (!lv.empty()) return false;
+        }
+        return true;
+    }
 };
 
-// Multi-tier LSM-Tree SST engine (L0 + L1) backed by SstChunkStore + LruBlockCache.
+// Multi-tier Leveled LSM-Tree SST engine (L0..L4) with RCU SstSnapshot and
+// optional background asynchronous Compaction worker thread.
 class TieredSstEngine {
 public:
     struct Options {
@@ -228,11 +232,13 @@ public:
         std::uint64_t block_cache_bytes = 256ULL * 1024 * 1024;
         unsigned l0_compaction_trigger = 4;
         std::uint64_t l1_target_file_bytes = 8ULL * 1024 * 1024;
+        std::uint64_t l1_max_bytes = 256ULL * 1024 * 1024;
+        unsigned level_multiplier = 10;
+        bool async_compaction = true;
         std::shared_ptr<SstChunkStore> custom_store;
     };
 
-    // Forward or reverse merged iterator across an SstSnapshot (yields only
-    // live non-deleted entries, with newer L0 overriding older L0 and L1).
+    // Forward or reverse zero-copy merged iterator across an SstSnapshot.
     class Iterator {
     public:
         Iterator(std::shared_ptr<const SstSnapshot> snapshot,
@@ -240,11 +246,15 @@ public:
                  std::optional<std::string_view> start_after = {},
                  std::optional<std::string_view> start = {},
                  std::optional<std::string_view> end = {},
-                 bool reverse = false);
+                 bool reverse = false,
+                 bool include_tombstones = false);
 
         bool empty() const noexcept { return !current_block_; }
         std::pair<std::string_view, std::string_view> front() const noexcept {
             return {current_block_->key_at(current_rec_idx_), current_block_->value_at(current_rec_idx_)};
+        }
+        bool front_deleted() const noexcept {
+            return current_block_->deleted_at(current_rec_idx_);
         }
         void advance();
 
@@ -272,7 +282,7 @@ public:
         std::string lower_;
         std::optional<std::string> upper_;
         bool reverse_ = false;
-        // Ordered by precedence: index 0 is newest L0, followed by older L0, then L1.
+        bool include_tombstones_ = false;
         std::vector<TableCursor> cursors_;
         DecodedBlockPtr current_block_;
         std::size_t current_rec_idx_ = 0;
@@ -282,14 +292,19 @@ public:
     ~TieredSstEngine();
 
     // Flush sorted records (including tombstones) into a new L0 FSST1 SST Chunk.
-    // Automatically triggers L0->L1 compaction when l0_count >= l0_compaction_trigger.
+    // Triggers background (or synchronous if !async_compaction) leveled compaction.
     void flush(const std::vector<SstRecord>& sorted_records);
 
-    // Compact all L0 + L1 SSTs into fresh non-overlapping L1 SSTs, purging tombstones.
+    // Run leveled compaction synchronously until all level scores < 1.0 (or force L0->L1).
     void compact_l0_to_l1();
+    void compact_all();
 
-    // Point lookup across L0 (newest->oldest) then L1 (binary search).
+    // Wait for any in-flight background compaction to finish.
+    void wait_for_compaction();
+
+    // Point lookup across L0 (newest->oldest) then L1..L4 (binary search per level).
     SstLookupResult get(std::string_view key) const;
+    static SstLookupResult get_from_snapshot(const SstSnapshot& snap, std::string_view key);
 
     // Create a staging L1 SST (not yet published) for streaming snapshot restore.
     std::shared_ptr<SstTable> build_staged_l1(const std::vector<SstRecord>& sorted_records);
@@ -300,23 +315,48 @@ public:
     // Clear all SSTs and retire their chunks.
     void clear();
 
-    // Capture a ref-counted immutable snapshot for background checkpointing / scanning.
+    // Capture a ref-counted immutable RCU snapshot (O(1), zero copy).
     std::shared_ptr<const SstSnapshot> capture_snapshot() const;
 
     TieredStats stats() const;
-    std::size_t l0_count() const noexcept { return l0_.size(); }
-    std::size_t l1_count() const noexcept { return l1_.size(); }
-    bool empty() const noexcept { return l0_.empty() && l1_.empty(); }
+    std::size_t l0_count() const;
+    std::size_t l1_count() const;
+    bool empty() const;
 
 private:
+    struct CompactionPlan {
+        unsigned src_level = 0;
+        unsigned dst_level = 1;
+        std::uint64_t generation = 0;
+        std::vector<std::shared_ptr<const SstTable>> src_files;
+        std::vector<std::shared_ptr<const SstTable>> dst_files;
+        bool drop_tombstones = true;
+    };
+
+    std::uint64_t level_max_bytes(unsigned level) const noexcept;
+    std::uint64_t target_file_bytes(unsigned level) const noexcept;
+    std::optional<CompactionPlan> pick_compaction_locked(bool force_l0) const;
+    bool run_one_compaction(bool force_l0);
+    void schedule_compaction();
+    void compaction_loop();
+
     Options opts_;
     std::shared_ptr<SstChunkStore> store_;
     std::shared_ptr<LruBlockCache> cache_;
+
+    mutable std::mutex version_mu_;
+    std::shared_ptr<const SstSnapshot> version_;
+    std::uint64_t generation_ = 1;
     std::uint64_t next_file_id_ = 1;
-    std::vector<std::shared_ptr<SstTable>> l0_; // newest first
-    std::vector<std::shared_ptr<SstTable>> l1_; // sorted, non-overlapping
     std::uint64_t flushes_total_ = 0;
     std::uint64_t compactions_total_ = 0;
+
+    std::mutex bg_mu_;
+    std::condition_variable bg_cv_;
+    bool bg_stop_ = false;
+    bool bg_wake_ = false;
+    bool bg_running_ = false;
+    std::thread bg_thread_;
 };
 
 } // namespace chunkstore::fha

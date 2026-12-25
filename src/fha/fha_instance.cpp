@@ -746,6 +746,10 @@ async::Task<std::uint64_t> Instance::propose_stamped_async(std::function<std::st
     if (state.proposal_bytes > state.limits.proposal_bytes || request.command.size() > state.limits.proposal_bytes - state.proposal_bytes) {
         ++state.capacity_rejections; throw ResourceExhausted("FHA pending proposal byte limit exhausted");
     }
+    if (const auto* kv = dynamic_cast<const KvFsm*>(state.fsm.get());
+        kv && kv->backpressure_state() == BackpressureState::Hard) {
+        ++state.capacity_rejections; throw ResourceExhausted("FHA tiered FSM compaction backpressure");
+    }
     if (state.limits.fsm_bytes) {
         const auto* kv = dynamic_cast<const KvFsm*>(state.fsm.get());
         const auto used = kv->capacity().estimated_bytes;

@@ -297,11 +297,13 @@ struct KvFsm::OrderedCursor {
     }
 };
 
-// Merge generations (Active MemTable + Frozen MemTable + Tiered SST Chunks)
-// without materializing a global view. Active values and tombstones always
+// Merge generations (Active MemTable + Immutable MemTables + Frozen MemTable + Tiered SST Chunks)
+// without materializing a global view. Newer values and tombstones always
 // shadow older generations and SSTs, in either scan direction.
 struct KvFsm::MergedCursor {
     OrderedCursor active;
+    std::vector<ImmPtr> imm_holders;
+    std::vector<OrderedCursor> imm_cursors;
     std::optional<OrderedCursor> old;
     std::optional<TieredSstEngine::Iterator> sst;
     const KvFsm& fsm;
@@ -309,11 +311,21 @@ struct KvFsm::MergedCursor {
     bool check_active_shadow = false;
     bool check_tomb_shadow = false;
     bool check_frozen_shadow = false;
+
     MergedCursor(const KvFsm& state, std::string_view prefix = {},
         std::optional<std::string_view> after = {}, std::optional<std::string_view> start = {},
         std::optional<std::string_view> end = {}, bool backwards = false)
         : active(state.buckets_, prefix, after, start, end, backwards), fsm(state), reverse(backwards),
           check_active_shadow(!active.empty()), check_frozen_shadow(bool(state.frozen_)) {
+        if (!fsm.frozen_imms_.empty()) {
+            imm_holders = fsm.frozen_imms_;
+        } else {
+            imm_holders = fsm.snapshot_imms();
+        }
+        imm_cursors.reserve(imm_holders.size());
+        for (const auto& imm : imm_holders) {
+            imm_cursors.emplace_back(imm->buckets, prefix, after, start, end, backwards);
+        }
         if (fsm.frozen_) old.emplace(fsm.frozen_->buckets_, prefix, after, start, end, backwards);
         for (std::size_t i = 0; i < bucket_count; ++i) {
             if (!fsm.tombstones_[i].empty()) { check_tomb_shadow = true; break; }
@@ -325,28 +337,51 @@ struct KvFsm::MergedCursor {
         }
         skip();
     }
+
+    bool shadowed_by_active(std::string_view key, std::size_t b) const {
+        return (check_active_shadow && fsm.buckets_[b].contains(key)) ||
+               (check_tomb_shadow && fsm.tombstones_[b].contains(key));
+    }
+
+    bool shadowed_by_imms_before(std::string_view key, std::size_t b, std::size_t end_idx) const {
+        for (std::size_t k = 0; k < end_idx; ++k) {
+            if (imm_holders[k]->buckets[b].contains(key) || imm_holders[k]->tombstones[b].contains(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void skip() {
+        for (std::size_t idx = 0; idx < imm_cursors.size(); ++idx) {
+            auto& cur = imm_cursors[idx];
+            while (!cur.empty()) {
+                const auto& key = cur.front().first;
+                const auto b = bucket_index(key);
+                if (!shadowed_by_active(key, b) && !shadowed_by_imms_before(key, b, idx)) break;
+                cur.advance();
+            }
+        }
         while (old && !old->empty()) {
-            if (!check_active_shadow && !check_tomb_shadow) break;
-            const auto& key = old->front().first; const auto i = bucket_index(key);
-            if ((!check_active_shadow || !fsm.buckets_[i].contains(key)) &&
-                (!check_tomb_shadow || !fsm.tombstones_[i].contains(key))) break;
+            if (!check_active_shadow && !check_tomb_shadow && imm_holders.empty()) break;
+            const auto& key = old->front().first; const auto b = bucket_index(key);
+            if (!shadowed_by_active(key, b) && !shadowed_by_imms_before(key, b, imm_holders.size())) break;
             old->advance();
         }
-        if (sst && (check_active_shadow || check_tomb_shadow || check_frozen_shadow)) {
+        if (sst && (check_active_shadow || check_tomb_shadow || !imm_holders.empty() || check_frozen_shadow)) {
             while (!sst->empty()) {
-                const auto key = sst->front().first; const auto i = bucket_index(key);
-                const bool shadowed_active =
-                    (check_active_shadow && fsm.buckets_[i].contains(key)) ||
-                    (check_tomb_shadow && fsm.tombstones_[i].contains(key));
-                const bool shadowed_frozen = check_frozen_shadow &&
-                    (fsm.frozen_->buckets_[i].contains(key) || fsm.frozen_->tombstones_[i].contains(key));
-                if (!shadowed_active && !shadowed_frozen) break;
+                const auto key = sst->front().first; const auto b = bucket_index(key);
+                const bool sh_active = shadowed_by_active(key, b);
+                const bool sh_imm = shadowed_by_imms_before(key, b, imm_holders.size());
+                const bool sh_frozen = check_frozen_shadow &&
+                    (fsm.frozen_->buckets_[b].contains(key) || fsm.frozen_->tombstones_[b].contains(key));
+                if (!sh_active && !sh_imm && !sh_frozen) break;
                 sst->advance();
             }
         }
     }
-    // 0 = active, 1 = old, 2 = sst
+
+    // Returns: 0 = active, 1 = old, 2 = sst, >= 100 = imm_cursors[winner - 100]
     int winner() const {
         int best = -1;
         std::string_view best_key;
@@ -357,28 +392,48 @@ struct KvFsm::MergedCursor {
             }
         };
         if (!active.empty()) consider(0, active.front().first);
+        for (std::size_t idx = 0; idx < imm_cursors.size(); ++idx) {
+            if (!imm_cursors[idx].empty()) consider(100 + static_cast<int>(idx), imm_cursors[idx].front().first);
+        }
         if (old && !old->empty()) consider(1, old->front().first);
         if (sst && !sst->empty()) consider(2, sst->front().first);
         return best;
     }
-    bool empty() const { return active.empty() && (!old || old->empty()) && (!sst || sst->empty()); }
+    bool empty() const {
+        if (!active.empty()) return false;
+        for (const auto& c : imm_cursors) if (!c.empty()) return false;
+        return (!old || old->empty()) && (!sst || sst->empty());
+    }
     std::pair<std::string_view, std::string_view> front() const {
-        switch (winner()) {
-        case 0: return {active.front().first, active.front().second};
-        case 1: return {old->front().first, old->front().second};
-        default: return {sst->front().first, sst->front().second};
-        }
+        const int w = winner();
+        if (w == 0) return {active.front().first, active.front().second};
+        if (w == 1) return {old->front().first, old->front().second};
+        if (w == 2) return {sst->front().first, sst->front().second};
+        const auto& f = imm_cursors[static_cast<std::size_t>(w - 100)].front();
+        return {f.first, f.second};
     }
     void advance() {
-        switch (winner()) {
-        case 0: active.advance(); break;
-        case 1: old->advance(); break;
-        case 2: sst->advance(); break;
-        default: return;
-        }
+        const int w = winner();
+        if (w == 0) active.advance();
+        else if (w == 1) old->advance();
+        else if (w == 2) sst->advance();
+        else if (w >= 100) imm_cursors[static_cast<std::size_t>(w - 100)].advance();
+        else return;
         skip();
     }
 };
+
+std::vector<KvFsm::ImmPtr> KvFsm::snapshot_imms() const {
+    if (imm_count_.load(std::memory_order_acquire) == 0) return {};
+    std::lock_guard lock(imm_mu_);
+    std::vector<ImmPtr> out;
+    out.reserve(imm_queue_.size());
+    // Return newest -> oldest for lookup/merge precedence.
+    for (auto it = imm_queue_.rbegin(); it != imm_queue_.rend(); ++it) {
+        out.push_back(*it);
+    }
+    return out;
+}
 
 const std::string* KvFsm::lookup(std::string_view key) const {
     const auto i = bucket_index(key);
@@ -391,6 +446,14 @@ const std::string* KvFsm::lookup(std::string_view key) const {
 std::optional<std::string> KvFsm::lookup_below_active(std::string_view key) const {
     const auto i = bucket_index(key);
     if (tombstones_[i].contains(key)) return std::nullopt;
+    if (imm_count_.load(std::memory_order_acquire) > 0) {
+        const auto imms = snapshot_imms();
+        for (const auto& imm : imms) {
+            const auto it = imm->buckets[i].find(key);
+            if (it != imm->buckets[i].end()) return it->second;
+            if (imm->tombstones[i].contains(key)) return std::nullopt;
+        }
+    }
     if (frozen_) {
         const auto old = frozen_->buckets_[i].find(key);
         if (old != frozen_->buckets_[i].end()) return old->second;
@@ -404,6 +467,13 @@ std::optional<std::string> KvFsm::lookup_below_active(std::string_view key) cons
 }
 bool KvFsm::exists_below_active(std::string_view key) const {
     const auto i = bucket_index(key);
+    if (imm_count_.load(std::memory_order_acquire) > 0) {
+        const auto imms = snapshot_imms();
+        for (const auto& imm : imms) {
+            if (imm->buckets[i].contains(key)) return true;
+            if (imm->tombstones[i].contains(key)) return false;
+        }
+    }
     if (frozen_) {
         if (frozen_->buckets_[i].contains(key)) return true;
         if (frozen_->tombstones_[i].contains(key)) return false;
@@ -432,6 +502,7 @@ SnapshotSource KvFsm::freeze_snapshot() {
     old->dedup_keys_ = dedup_keys_; old->dedup_bytes_ = dedup_bytes_;
     old->physical_bytes_ = physical_bytes_;
     if (tiered_) {
+        old->frozen_imms_ = snapshot_imms();
         old->tiered_snapshot_ = tiered_->capture_snapshot();
     }
     SnapshotSource source = [view = old.get()](const SnapshotSink& sink) { view->snapshot_unchecked(sink); };
@@ -499,21 +570,110 @@ KvFsm::KvFsm(KvFsmOptions options) : owner_(std::this_thread::get_id()), options
         sst_opts.block_cache_bytes = options_.block_cache_bytes;
         sst_opts.l0_compaction_trigger = options_.l0_compaction_trigger;
         sst_opts.l1_target_file_bytes = options_.l1_target_file_bytes;
+        sst_opts.l1_max_bytes = options_.l1_max_bytes;
+        sst_opts.level_multiplier = options_.level_multiplier;
+        sst_opts.async_compaction = options_.async_compaction;
         sst_opts.custom_store = options_.custom_sst_store;
         tiered_ = std::make_unique<TieredSstEngine>(std::move(sst_opts));
+        if (options_.async_flush) {
+            flush_thread_ = std::thread([this] { flush_loop(); });
+        }
     }
+}
+void KvFsm::stop_background() {
+    if (flush_thread_.joinable()) {
+        {
+            std::lock_guard lock(imm_mu_);
+            flush_stop_ = true;
+        }
+        imm_cv_.notify_all();
+        flush_thread_.join();
+    }
+    if (tiered_) tiered_->wait_for_compaction();
 }
 KvFsm::~KvFsm() {
     // Every bucket and its nodes must be destroyed on the allocating owner.
     if (std::this_thread::get_id() != owner_ || frozen_reading_) std::terminate();
+    stop_background();
+}
+BackpressureState KvFsm::backpressure_state() const {
+    if (!tiered_) return BackpressureState::None;
+    const std::size_t imms = imm_count_.load(std::memory_order_acquire);
+    const std::size_t l0 = tiered_->l0_count();
+    if ((options_.max_imm_tables > 0 && imms >= options_.max_imm_tables) ||
+        (options_.l0_stop_trigger > 0 && l0 >= options_.l0_stop_trigger)) {
+        return BackpressureState::Hard;
+    }
+    if (imms >= 2 || (options_.l0_slowdown_trigger > 0 && l0 >= options_.l0_slowdown_trigger)) {
+        return BackpressureState::Soft;
+    }
+    return BackpressureState::None;
 }
 TieredStats KvFsm::tiered_stats() const {
     check_owner();
     return tiered_ ? tiered_->stats() : TieredStats{};
 }
+void KvFsm::flush_loop() {
+    std::unique_lock lock(imm_mu_);
+    for (;;) {
+        imm_cv_.wait(lock, [&] { return flush_stop_ || !imm_queue_.empty(); });
+        if (flush_stop_ && imm_queue_.empty()) break;
+        ImmPtr imm = imm_queue_.front();
+        flush_active_ = true;
+        lock.unlock();
+
+        std::vector<SstRecord> records;
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < bucket_count; ++i) {
+            total += imm->buckets[i].size() + imm->tombstones[i].size();
+        }
+        records.reserve(total);
+        for (std::size_t i = 0; i < bucket_count; ++i) {
+            for (const auto& [k, v] : imm->buckets[i]) records.push_back({k, v, false});
+            for (const auto& k : imm->tombstones[i]) records.push_back({k, {}, true});
+        }
+        std::sort(records.begin(), records.end(),
+            [](const SstRecord& a, const SstRecord& b) { return a.key < b.key; });
+
+        bool ok = false;
+        try {
+            if (!records.empty()) tiered_->flush(records);
+            ok = true;
+        } catch (...) {
+            ok = false;
+        }
+
+        lock.lock();
+        flush_active_ = false;
+        if (ok) {
+            imm_bytes_.fetch_sub(imm->bytes, std::memory_order_relaxed);
+            imm_queue_.pop_front();
+            imm_count_.store(imm_queue_.size(), std::memory_order_release);
+            imm_cv_.notify_all();
+        } else {
+            // Keep imm in queue so readers still see it; back off briefly before retry or stop.
+            imm_cv_.notify_all();
+            if (flush_stop_) break;
+            imm_cv_.wait_for(lock, std::chrono::milliseconds(10), [&] { return flush_stop_; });
+        }
+    }
+}
+void KvFsm::wait_for_background() {
+    check_owner();
+    if (!tiered_) return;
+    if (options_.async_flush) {
+        std::unique_lock lock(imm_mu_);
+        imm_cv_.wait(lock, [&] { return imm_queue_.empty() && !flush_active_; });
+    }
+    tiered_->wait_for_compaction();
+}
 void KvFsm::flush_memtable() {
     check_owner();
     if (!tiered_ || frozen_) return;
+    if (options_.async_flush) {
+        std::unique_lock lock(imm_mu_);
+        imm_cv_.wait(lock, [&] { return imm_queue_.empty() && !flush_active_; });
+    }
     std::vector<SstRecord> records;
     std::size_t total = 0;
     for (std::size_t i = 0; i < bucket_count; ++i) {
@@ -536,11 +696,27 @@ void KvFsm::compact_ssts() {
     check_owner();
     if (!tiered_) return;
     flush_memtable();
-    tiered_->compact_l0_to_l1();
+    tiered_->compact_all();
 }
 void KvFsm::maybe_flush_memtable() {
-    if (tiered_ && !frozen_ && options_.memtable_flush_bytes > 0 &&
-        physical_bytes_ >= options_.memtable_flush_bytes) {
+    if (!tiered_ || frozen_ || options_.memtable_flush_bytes == 0 ||
+        physical_bytes_ < options_.memtable_flush_bytes) {
+        return;
+    }
+    if (options_.async_flush) {
+        auto imm = std::make_shared<ImmMemTable>();
+        imm->buckets.swap(buckets_);
+        imm->tombstones.swap(tombstones_);
+        imm->bytes = physical_bytes_;
+        physical_bytes_ = 0;
+        {
+            std::lock_guard lock(imm_mu_);
+            imm_queue_.push_back(std::move(imm));
+            imm_count_.store(imm_queue_.size(), std::memory_order_release);
+            imm_bytes_.fetch_add(imm_queue_.back()->bytes, std::memory_order_relaxed);
+        }
+        imm_cv_.notify_one();
+    } else {
         flush_memtable();
     }
 }
@@ -784,6 +960,7 @@ void KvFsm::restore_from(std::uint64_t lsn, std::uint64_t bytes, const SnapshotS
     check_owner();
     if (frozen_reading_) throw Conflict("cannot restore while checkpoint reader is active");
     while (!merge_snapshot(4096)) {}
+    if (tiered_) wait_for_background();
     if (lsn == 0 && bytes == 0) {
         source([](std::string_view part) { if (!part.empty()) throw Corrupt("nonempty initial checkpoint"); });
         for (auto& bucket : buckets_) bucket.clear();
@@ -966,7 +1143,7 @@ std::vector<SetEntry> KvFsm::scan(std::string_view prefix, std::optional<std::st
         }
         if (has_more) *has_more = !cursor.empty();
     };
-    if (frozen_ || (tiered_ && !tiered_->empty())) {
+    if (frozen_ || imm_count_.load(std::memory_order_acquire) > 0 || (tiered_ && !tiered_->empty())) {
         MergedCursor cursor(*this, prefix, start_after, start, end, reverse); consume(cursor);
     } else {
         OrderedCursor cursor(buckets_, prefix, start_after, start, end, reverse); consume(cursor);
@@ -977,7 +1154,7 @@ std::size_t KvFsm::size() const { check_owner(); return size_; }
 std::array<std::size_t, KvFsm::bucket_count> KvFsm::bucket_sizes() const {
     check_owner();
     std::array<std::size_t, bucket_count> result{};
-    if (tiered_ && !tiered_->empty()) {
+    if (imm_count_.load(std::memory_order_acquire) > 0 || (tiered_ && !tiered_->empty())) {
         for (MergedCursor cursor(*this); !cursor.empty(); cursor.advance()) {
             ++result[bucket_index(cursor.front().first)];
         }

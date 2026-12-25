@@ -77,6 +77,7 @@ void test_replicated_tiered_checkpoint_and_failover() {
         {KvOperation::Put, "obj/10030", "overwritten-before-ckpt"},
     }));
 
+    primary_kv->wait_for_background();
     check(primary_kv->tiered_stats().flushes_total >= 5, "primary should have flushed multiple L0 SSTs");
     check(primary_kv->tiered_stats().compactions_total >= 1, "primary should have compacted L0->L1");
     check(primary_kv->capacity().estimated_bytes < 32 * 1024, "primary hot RAM should remain bounded");
@@ -87,6 +88,7 @@ void test_replicated_tiered_checkpoint_and_failover() {
     Instance follower(c.replicas, chunkstore::metaspace::root(1), "node-b", max_chunk_bytes, std::move(follower_fsm), &c.clock);
     primary.heartbeat();
     follower.catch_up();
+    follower_kv->wait_for_background();
 
     check(follower.status().last_applied == primary.status().last_applied, "follower LSN behind primary");
     check(follower.get("obj/10005") == val, "follower missing flushed key");

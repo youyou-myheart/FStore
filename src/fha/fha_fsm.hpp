@@ -4,8 +4,11 @@
 #include "fha/fha_snapshot.hpp"
 #include "fha/fha_sst.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <deque>
 #include <array>
 #include <optional>
@@ -76,6 +79,8 @@ enum class FsmMode {
     Tiered, // Multi-tier Memory (MemTable + LRU Block Cache) + Chunk FSST1 SST LSM-Tree
 };
 
+enum class BackpressureState { None, Soft, Hard };
+
 struct KvFsmOptions {
     FsmMode mode = FsmMode::Memory;
     std::uint64_t memtable_flush_bytes = 64ULL * 1024 * 1024;
@@ -83,6 +88,13 @@ struct KvFsmOptions {
     std::filesystem::path sst_dir;
     unsigned l0_compaction_trigger = 4;
     std::uint64_t l1_target_file_bytes = 8ULL * 1024 * 1024;
+    std::uint64_t l1_max_bytes = 256ULL * 1024 * 1024;
+    unsigned level_multiplier = 10;
+    bool async_flush = true;
+    bool async_compaction = true;
+    unsigned max_imm_tables = 4;
+    unsigned l0_slowdown_trigger = 8;
+    unsigned l0_stop_trigger = 12;
     std::shared_ptr<SstChunkStore> custom_sst_store;
 };
 
@@ -109,9 +121,11 @@ public:
     KvFsm& operator=(const KvFsm&) = delete;
 
     FsmMode mode() const noexcept { return options_.mode; }
+    BackpressureState backpressure_state() const;
     TieredStats tiered_stats() const;
     void flush_memtable();
     void compact_ssts();
+    void wait_for_background();
 
     void validate(std::string_view command) const override;
     void apply(std::uint64_t lsn, std::string_view command) override;
@@ -154,6 +168,15 @@ private:
     void account_remove(std::string_view key, std::string_view value);
     void account_add(std::string_view key, std::string_view value);
     using Tombstones = std::array<std::set<std::string, std::less<>>, bucket_count>;
+    struct ImmMemTable {
+        Buckets buckets;
+        Tombstones tombstones;
+        std::uint64_t bytes = 0;
+    };
+    using ImmPtr = std::shared_ptr<const ImmMemTable>;
+    std::vector<ImmPtr> snapshot_imms() const;
+    void flush_loop();
+    void stop_background();
     void check_owner() const;
     const std::thread::id owner_;
     KvFsmOptions options_;
@@ -175,6 +198,15 @@ private:
     Tombstones tombstones_;
     std::unique_ptr<TieredSstEngine> tiered_;
     std::shared_ptr<const SstSnapshot> tiered_snapshot_;
+    std::vector<ImmPtr> frozen_imms_;
+    mutable std::mutex imm_mu_;
+    std::condition_variable imm_cv_;
+    std::deque<ImmPtr> imm_queue_; // front = oldest (flushing), back = newest
+    std::atomic<std::size_t> imm_count_{0};
+    std::atomic<std::uint64_t> imm_bytes_{0};
+    bool flush_stop_ = false;
+    bool flush_active_ = false;
+    std::thread flush_thread_;
 };
 
 } // namespace chunkstore::fha
