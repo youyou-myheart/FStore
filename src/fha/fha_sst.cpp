@@ -134,8 +134,53 @@ DirectorySstChunkStore::DirectorySstChunkStore(std::filesystem::path dir)
     std::filesystem::create_directories(dir_);
 }
 
+DirectorySstChunkStore::~DirectorySstChunkStore() {
+    std::lock_guard lock(fd_mu_);
+    for (auto& [_, fd] : fds_) {
+        if (fd >= 0) ::close(fd);
+    }
+    fds_.clear();
+}
+
 std::filesystem::path DirectorySstChunkStore::path_for(std::string_view chunk_id) const {
     return dir_ / std::string(chunk_id);
+}
+
+int DirectorySstChunkStore::acquire_fd(std::string_view chunk_id) const {
+    const std::string key(chunk_id);
+    {
+        std::lock_guard lock(fd_mu_);
+        if (const auto it = fds_.find(key); it != fds_.end()) {
+            return it->second;
+        }
+    }
+    const auto path = path_for(chunk_id);
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw Unavailable("FSST1: failed to open SST chunk for read: " + path.string());
+    }
+    std::lock_guard lock(fd_mu_);
+    if (const auto it = fds_.find(key); it != fds_.end()) {
+        ::close(fd);
+        return it->second;
+    }
+    constexpr std::size_t kMaxCachedFds = 256;
+    if (fds_.size() >= kMaxCachedFds) {
+        auto victim = fds_.begin();
+        ::close(victim->second);
+        fds_.erase(victim);
+    }
+    fds_.emplace(key, fd);
+    return fd;
+}
+
+void DirectorySstChunkStore::evict_fd(std::string_view chunk_id) const noexcept {
+    std::lock_guard lock(fd_mu_);
+    const auto it = fds_.find(std::string(chunk_id));
+    if (it != fds_.end()) {
+        ::close(it->second);
+        fds_.erase(it);
+    }
 }
 
 std::string DirectorySstChunkStore::write_chunk(std::uint64_t file_id, std::string_view data) {
@@ -154,27 +199,22 @@ std::string DirectorySstChunkStore::write_chunk(std::uint64_t file_id, std::stri
 }
 
 std::string DirectorySstChunkStore::read_range(std::string_view chunk_id, std::uint64_t offset, std::size_t length) const {
-    const auto path = path_for(chunk_id);
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        throw Unavailable("FSST1: failed to open SST chunk for read: " + path.string());
-    }
+    const int fd = acquire_fd(chunk_id);
     std::string buf(length, '\0');
     std::size_t done = 0;
     while (done < length) {
         const ssize_t n = ::pread(fd, buf.data() + done, length - done, static_cast<off_t>(offset + done));
         if (n < 0) {
             if (errno == EINTR) continue;
-            ::close(fd);
+            evict_fd(chunk_id);
             throw Unavailable("FSST1: pread failed on SST chunk");
         }
         if (n == 0) {
-            ::close(fd);
+            evict_fd(chunk_id);
             throw Corrupt("FSST1: unexpected EOF reading SST chunk");
         }
         done += static_cast<std::size_t>(n);
     }
-    ::close(fd);
     return buf;
 }
 
@@ -183,6 +223,7 @@ std::uint64_t DirectorySstChunkStore::chunk_size(std::string_view chunk_id) cons
 }
 
 void DirectorySstChunkStore::delete_chunk(std::string_view chunk_id) noexcept {
+    evict_fd(chunk_id);
     std::error_code ec;
     std::filesystem::remove(path_for(chunk_id), ec);
 }
@@ -199,7 +240,7 @@ std::size_t LruBlockCache::KeyHash::operator()(const Key& k) const noexcept {
 
 LruBlockCache::LruBlockCache(std::uint64_t max_bytes) : max_bytes_(max_bytes) {}
 
-std::shared_ptr<const std::string> LruBlockCache::get(std::uint64_t file_id, std::uint64_t block_offset) {
+DecodedBlockPtr LruBlockCache::get(std::uint64_t file_id, std::uint64_t block_offset) {
     if (max_bytes_ == 0) {
         std::lock_guard lock(mutex_);
         ++misses_;
@@ -216,25 +257,25 @@ std::shared_ptr<const std::string> LruBlockCache::get(std::uint64_t file_id, std
     return it->second->data;
 }
 
-void LruBlockCache::put(std::uint64_t file_id, std::uint64_t block_offset, std::shared_ptr<const std::string> block) {
-    if (max_bytes_ == 0 || !block || block->size() > max_bytes_) return;
+void LruBlockCache::put(std::uint64_t file_id, std::uint64_t block_offset, DecodedBlockPtr block, std::uint64_t byte_size) {
+    if (max_bytes_ == 0 || !block || byte_size > max_bytes_) return;
     std::lock_guard lock(mutex_);
     const Key key{file_id, block_offset};
     const auto existing = index_.find(key);
     if (existing != index_.end()) {
-        used_bytes_ -= existing->second->data->size();
+        used_bytes_ -= existing->second->bytes;
         existing->second->data = std::move(block);
-        used_bytes_ += existing->second->data->size();
+        existing->second->bytes = byte_size;
+        used_bytes_ += byte_size;
         lru_.splice(lru_.begin(), lru_, existing->second);
     } else {
-        const auto sz = block->size();
-        lru_.push_front(Entry{key, std::move(block)});
+        lru_.push_front(Entry{key, std::move(block), byte_size});
         index_[key] = lru_.begin();
-        used_bytes_ += sz;
+        used_bytes_ += byte_size;
     }
     while (used_bytes_ > max_bytes_ && !lru_.empty()) {
         const auto& victim = lru_.back();
-        used_bytes_ -= victim.data->size();
+        used_bytes_ -= victim.bytes;
         index_.erase(victim.key);
         lru_.pop_back();
     }
@@ -393,16 +434,19 @@ std::size_t SstTable::find_block_for_key(std::string_view key) const noexcept {
     return static_cast<std::size_t>((it - blocks_.begin()) - 1);
 }
 
-std::vector<SstRecord> SstTable::read_block(std::size_t block_idx) const {
+DecodedBlockPtr SstTable::read_block(std::size_t block_idx) const {
     const auto& bm = blocks_.at(block_idx);
-    std::shared_ptr<const std::string> raw;
-    if (cache_) raw = cache_->get(file_id_, bm.offset);
-    if (!raw) {
-        auto loaded = std::make_shared<std::string>(store_->read_range(chunk_id_, bm.offset, bm.size));
-        if (cache_) cache_->put(file_id_, bm.offset, loaded);
-        raw = std::move(loaded);
+    if (cache_) {
+        if (auto cached = cache_->get(file_id_, bm.offset)) {
+            return cached;
+        }
     }
-    return decode_data_block(*raw);
+    const std::string raw = store_->read_range(chunk_id_, bm.offset, bm.size);
+    auto decoded = std::make_shared<DecodedBlock>(decode_data_block(raw));
+    if (cache_) {
+        cache_->put(file_id_, bm.offset, decoded, bm.size);
+    }
+    return decoded;
 }
 
 SstLookupResult SstTable::get(std::string_view key) const {
@@ -411,9 +455,9 @@ SstLookupResult SstTable::get(std::string_view key) const {
     const std::size_t idx = find_block_for_key(key);
     if (idx >= blocks_.size()) return {};
     const auto recs = read_block(idx);
-    const auto it = std::lower_bound(recs.begin(), recs.end(), key,
+    const auto it = std::lower_bound(recs->begin(), recs->end(), key,
         [](const SstRecord& r, std::string_view k) { return r.key < k; });
-    if (it == recs.end() || it->key != key) return {};
+    if (it == recs->end() || it->key != key) return {};
     if (it->deleted) return {SstLookupStatus::Deleted, {}};
     return {SstLookupStatus::Found, it->value};
 }
@@ -445,12 +489,12 @@ void TieredSstEngine::Iterator::TableCursor::seek_forward(
         block_idx = bidx;
         block = table->read_block(block_idx);
         auto it = (exclusive_after && after_key >= lower)
-            ? std::upper_bound(block.begin(), block.end(), after_key,
+            ? std::upper_bound(block->begin(), block->end(), after_key,
                 [](std::string_view k, const SstRecord& r) { return k < r.key; })
-            : std::lower_bound(block.begin(), block.end(), lower,
+            : std::lower_bound(block->begin(), block->end(), lower,
                 [](const SstRecord& r, std::string_view k) { return r.key < k; });
-        if (it != block.end()) {
-            rec_idx = static_cast<std::size_t>(it - block.begin());
+        if (it != block->end()) {
+            rec_idx = static_cast<std::size_t>(it - block->begin());
             valid = true;
             return;
         }
@@ -487,12 +531,12 @@ void TieredSstEngine::Iterator::TableCursor::seek_reverse(
         block_idx = bidx;
         block = table->read_block(block_idx);
         auto it = excl_upper
-            ? std::lower_bound(block.begin(), block.end(), *excl_upper,
+            ? std::lower_bound(block->begin(), block->end(), *excl_upper,
                 [](const SstRecord& r, std::string_view k) { return r.key < k; })
-            : block.end();
-        if (it != block.begin()) {
+            : block->end();
+        if (it != block->begin()) {
             --it;
-            rec_idx = static_cast<std::size_t>(it - block.begin());
+            rec_idx = static_cast<std::size_t>(it - block->begin());
             valid = true;
             return;
         }
@@ -505,16 +549,16 @@ void TieredSstEngine::Iterator::TableCursor::step() {
     if (!valid) return;
     if (!reverse) {
         ++rec_idx;
-        if (rec_idx < block.size()) return;
+        if (rec_idx < block->size()) return;
         ++block_idx;
         if (block_idx >= table->block_count()) {
             valid = false;
-            block.clear();
+            block.reset();
             return;
         }
         block = table->read_block(block_idx);
         rec_idx = 0;
-        valid = !block.empty();
+        valid = block && !block->empty();
     } else {
         if (rec_idx > 0) {
             --rec_idx;
@@ -522,16 +566,16 @@ void TieredSstEngine::Iterator::TableCursor::step() {
         }
         if (block_idx == 0) {
             valid = false;
-            block.clear();
+            block.reset();
             return;
         }
         --block_idx;
         block = table->read_block(block_idx);
-        if (block.empty()) {
+        if (!block || block->empty()) {
             valid = false;
             return;
         }
-        rec_idx = block.size() - 1;
+        rec_idx = block->size() - 1;
     }
 }
 

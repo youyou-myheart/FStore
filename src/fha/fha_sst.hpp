@@ -22,6 +22,9 @@ struct SstRecord {
     bool deleted = false;
 };
 
+using DecodedBlock = std::vector<SstRecord>;
+using DecodedBlockPtr = std::shared_ptr<const DecodedBlock>;
+
 enum class SstLookupStatus { NotFound, Found, Deleted };
 
 struct SstLookupResult {
@@ -47,11 +50,12 @@ public:
 };
 
 // Local filesystem Chunk backend: writes atomic immutable .sst chunk files
-// with write-temp + rename, serves pread() range reads, and unlinks obsolete
-// chunks on compaction.
+// with write-temp + rename, caches read-only fds for fast pread() range reads,
+// and unlinks obsolete chunks on compaction.
 class DirectorySstChunkStore final : public SstChunkStore {
 public:
     explicit DirectorySstChunkStore(std::filesystem::path dir);
+    ~DirectorySstChunkStore() override;
     std::string write_chunk(std::uint64_t file_id, std::string_view data) override;
     std::string read_range(std::string_view chunk_id, std::uint64_t offset, std::size_t length) const override;
     std::uint64_t chunk_size(std::string_view chunk_id) const override;
@@ -60,16 +64,21 @@ public:
 
 private:
     std::filesystem::path path_for(std::string_view chunk_id) const;
+    int acquire_fd(std::string_view chunk_id) const;
+    void evict_fd(std::string_view chunk_id) const noexcept;
     std::filesystem::path dir_;
+    mutable std::mutex fd_mu_;
+    mutable std::unordered_map<std::string, int> fds_;
 };
 
-// Thread-safe LRU cache for decoded 16 KiB FSST1 Data Blocks.
+// Thread-safe LRU cache for already-decoded FSST1 Data Blocks (zero CRC32 and
+// zero deserialization on cache hits).
 class LruBlockCache {
 public:
     explicit LruBlockCache(std::uint64_t max_bytes);
 
-    std::shared_ptr<const std::string> get(std::uint64_t file_id, std::uint64_t block_offset);
-    void put(std::uint64_t file_id, std::uint64_t block_offset, std::shared_ptr<const std::string> block);
+    DecodedBlockPtr get(std::uint64_t file_id, std::uint64_t block_offset);
+    void put(std::uint64_t file_id, std::uint64_t block_offset, DecodedBlockPtr block, std::uint64_t byte_size);
     void clear();
 
     std::uint64_t hits() const noexcept;
@@ -88,7 +97,8 @@ private:
     };
     struct Entry {
         Key key;
-        std::shared_ptr<const std::string> data;
+        DecodedBlockPtr data;
+        std::uint64_t bytes = 0;
     };
 
     const std::uint64_t max_bytes_;
@@ -128,7 +138,7 @@ public:
     SstTable& operator=(const SstTable&) = delete;
 
     SstLookupResult get(std::string_view key) const;
-    std::vector<SstRecord> read_block(std::size_t block_idx) const;
+    DecodedBlockPtr read_block(std::size_t block_idx) const;
 
     std::uint64_t file_id() const noexcept { return file_id_; }
     unsigned level() const noexcept { return level_; }
@@ -215,14 +225,14 @@ public:
             std::shared_ptr<const SstTable> table;
             std::size_t block_idx = 0;
             std::size_t rec_idx = 0;
-            std::vector<SstRecord> block;
+            DecodedBlockPtr block;
             bool valid = false;
             bool reverse = false;
 
             void seek_forward(std::string_view lower, bool exclusive_after, std::string_view after_key);
             void seek_reverse(std::optional<std::string_view> upper_bound, bool has_after, std::string_view after_key);
             void step();
-            const SstRecord& current() const noexcept { return block[rec_idx]; }
+            const SstRecord& current() const noexcept { return (*block)[rec_idx]; }
         };
 
         bool key_in_bounds(std::string_view key) const noexcept;
