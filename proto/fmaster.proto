@@ -115,6 +115,8 @@ message MetaShardObservation {
   uint64 last_lsn = 5;
   uint64 last_applied = 6;
   string error = 7;
+  uint64 kv_logical_bytes = 8; // kv_key_bytes + kv_value_bytes reported by leader
+  uint64 kv_keys = 9;
 }
 message MetadataBucketRange { uint32 begin = 1; uint32 end = 2; }
 message MetadataShard {
@@ -357,6 +359,8 @@ service FMasterService {
   rpc ListSpaces(ListSpacesRequest) returns (ListSpacesResponse);
   rpc ResolveFHA(ResolveFHARequest) returns (ResolveFHAResponse);
   rpc CreatePool(CreatePoolRequest) returns (PoolResponse);
+  rpc SplitPoolShard(SplitPoolShardRequest) returns (SplitPoolShardResponse);
+  rpc MergePoolShards(MergePoolShardsRequest) returns (MergePoolShardsResponse);
   rpc ListPools(ListPoolsRequest) returns (ListPoolsResponse);
   rpc ListPGs(ListPGsRequest) returns (ListPGsResponse);
   rpc AllocateChunks(AllocateChunksRequest) returns (AllocateChunksResponse);
@@ -438,13 +442,25 @@ message CreateSpaceRequest {
   optional uint64 expected_revision = 4; // Space catalog revision, not topology revision.
   optional uint32 initial_pg_count = 6; // Default 200, allocated from globally free PGs.
 }
+message PoolBucketShard {
+  uint32 shard_id = 1;
+  uint32 bucket_begin = 2; // inclusive, [0, max_shards)
+  uint32 bucket_end = 3;   // exclusive, (bucket_begin, max_shards]
+}
 message Pool {
   string name = 1;
   uint64 id = 2;
   string space = 3;
   uint32 space_id = 4;
-  repeated uint32 shard_ids = 5; // Immutable ordered name/key hash destinations.
+  repeated uint32 shard_ids = 5; // Ordered hash destinations; for elastic pools length == max_shards (bucket lookup table).
   uint32 routing_version = 6;
+  uint32 min_shards = 7;         // 0 for legacy static pools; >= 1 for elastic virtual-bucket pools.
+  uint32 max_shards = 8;         // Fixed virtual bucket_count for elastic pools (divisible by min_shards).
+  repeated PoolBucketShard bucket_shards = 9; // Contiguous non-overlapping [bucket_begin, bucket_end) -> shard_id.
+  uint64 split_threshold_bytes = 10; // Auto-split trigger per shard (0 = manual split only).
+  uint64 merge_threshold_bytes = 11; // Auto-merge trigger for adjacent buddy pair (<= 0.4 * split_threshold_bytes).
+  uint64 routing_epoch = 12;     // Monotonically incremented on every Split or Merge cutover.
+  repeated uint32 provisioning_shard_ids = 13; // Child shards being provisioned/migrated before cutover.
 }
 // A managed application FHA shares the cluster Shard namespace with Pools.
 message ApplicationFHA { string name = 1; uint32 shard_id = 2; repeated string voters = 3; }
@@ -455,6 +471,38 @@ message CreatePoolRequest {
   string space = 2;
   uint32 shard_count = 3;
   optional uint64 expected_revision = 4; // Shared resource catalog revision.
+  optional uint32 min_shards = 5;
+  optional uint32 max_shards = 6;
+  optional uint64 split_threshold_bytes = 7;
+  optional uint64 merge_threshold_bytes = 8;
+}
+message SplitPoolShardRequest {
+  string pool = 1;
+  uint32 shard_id = 2;
+  optional uint64 expected_revision = 3;
+}
+message SplitPoolShardResponse {
+  Status status = 1;
+  uint64 revision = 2;
+  Pool pool = 3;
+  uint32 parent_shard_id = 4;
+  uint32 child_shard_id = 5;
+  uint32 split_bucket = 6;
+  uint64 migrated_keys = 7;
+}
+message MergePoolShardsRequest {
+  string pool = 1;
+  uint32 left_shard_id = 2;
+  uint32 right_shard_id = 3;
+  optional uint64 expected_revision = 4;
+}
+message MergePoolShardsResponse {
+  Status status = 1;
+  uint64 revision = 2;
+  Pool pool = 3;
+  uint32 merged_shard_id = 4;
+  uint32 retired_shard_id = 5;
+  uint64 migrated_keys = 6;
 }
 message PoolResponse { Status status = 1; uint64 revision = 2; Pool pool = 3; }
 message ListPoolsRequest { string name = 1; string space = 2; }
@@ -628,6 +676,7 @@ message SpaceCatalog {
   uint64 next_pool_id = 11;
   repeated VolumeFailure volume_failures = 12;
   repeated ApplicationFHA applications = 13;
+  uint32 next_shard_id = 14; // Monotonic shard ID high-water mark; never reuse retired/merged shard IDs.
 }
 
 // One atomic KV value covers topology, placement and durable recovery progress.

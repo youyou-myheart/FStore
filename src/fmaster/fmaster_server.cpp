@@ -2,6 +2,7 @@
 #include "common/topology/fmaster_store.hpp"
 #include "fmaster/fmaster_monitor.hpp"
 #include "fmaster/fmaster_recovery.hpp"
+#include "fmaster/fmaster_shard_scheduler.hpp"
 #include "shard/shard_service.hpp"
 #include "fmaster/fconfig_sync.hpp"
 
@@ -131,6 +132,14 @@ public:
     void CreatePool(google::protobuf::RpcController*, const wire::CreatePoolRequest* request,
                     wire::PoolResponse* response, google::protobuf::Closure* done) override {
         complete(done, response, [&] { store_.create_pool(*request, *response); });
+    }
+    void SplitPoolShard(google::protobuf::RpcController*, const wire::SplitPoolShardRequest* request,
+                        wire::SplitPoolShardResponse* response, google::protobuf::Closure* done) override {
+        complete(done, response, [&] { master::execute_pool_split(store_, fha_, *request, *response); });
+    }
+    void MergePoolShards(google::protobuf::RpcController*, const wire::MergePoolShardsRequest* request,
+                         wire::MergePoolShardsResponse* response, google::protobuf::Closure* done) override {
+        complete(done, response, [&] { master::execute_pool_merge(store_, fha_, *request, *response); });
     }
     void ListPools(google::protobuf::RpcController*, const wire::ListPoolsRequest* request,
                    wire::ListPoolsResponse* response, google::protobuf::Closure* done) override {
@@ -511,7 +520,8 @@ std::string build_fmaster_metrics(const master::Store& store, const chunkstore::
     return m.str();
 }
 
-void register_fmaster_admin(chunkstore::admin::Server& admin, master::Store& store, master::Monitor& monitor) {
+void register_fmaster_admin(chunkstore::admin::Server& admin, master::Store& store, master::Monitor& monitor,
+                            chunkstore::ShardService* fha) {
     using namespace chunkstore::admin;
     admin.route("GET", "/readyz", [&store](const HttpRequest&) {
         const bool ok = store.configuration_writable();
@@ -647,6 +657,120 @@ void register_fmaster_admin(chunkstore::admin::Server& admin, master::Store& sto
                              "scheduled=" + std::to_string(scheduled), true);
         return HttpResponse::json(200, "{\"ok\":true,\"scheduled_servers\":" + std::to_string(scheduled) + "}\n");
     });
+
+    admin.route("GET", "/v1/ops/pools", [&store](const HttpRequest&) {
+        wire::ListResponse listed;
+        store.list(listed);
+        wire::ListPoolsResponse pools;
+        store.list_pools(wire::ListPoolsRequest{}, pools);
+        std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> shard_obs;
+        for (const auto& m : listed.fmetas()) {
+            if (!m.online() || !m.ready()) continue;
+            for (const auto& sh : m.shards()) {
+                if (sh.leader() && sh.error().empty()) {
+                    shard_obs[sh.shard_id()] = {sh.kv_logical_bytes(), sh.kv_keys()};
+                }
+            }
+        }
+        std::ostringstream out;
+        out << "{\"pools\":[";
+        for (int i = 0; i < pools.pools_size(); ++i) {
+            const auto& p = pools.pools(i);
+            if (i > 0) out << ',';
+            out << "{\"name\":" << json_quote(p.name())
+                << ",\"id\":" << p.id()
+                << ",\"space\":" << json_quote(p.space())
+                << ",\"min_shards\":" << p.min_shards()
+                << ",\"max_shards\":" << p.max_shards()
+                << ",\"routing_epoch\":" << p.routing_epoch()
+                << ",\"split_threshold_bytes\":" << p.split_threshold_bytes()
+                << ",\"merge_threshold_bytes\":" << p.merge_threshold_bytes()
+                << ",\"bucket_shards\":[";
+            for (int j = 0; j < p.bucket_shards_size(); ++j) {
+                const auto& bs = p.bucket_shards(j);
+                const auto obs = shard_obs.count(bs.shard_id()) ? shard_obs[bs.shard_id()] : std::pair<std::uint64_t, std::uint64_t>{0, 0};
+                if (j > 0) out << ',';
+                out << "{\"shard_id\":" << bs.shard_id()
+                    << ",\"bucket_begin\":" << bs.bucket_begin()
+                    << ",\"bucket_end\":" << bs.bucket_end()
+                    << ",\"kv_logical_bytes\":" << obs.first
+                    << ",\"kv_keys\":" << obs.second << '}';
+            }
+            out << "]}";
+        }
+        out << "]}\n";
+        return HttpResponse::json(200, out.str());
+    });
+
+    admin.route("POST", "/v1/ops/pool/split", [&store, &admin, fha](const HttpRequest& req) {
+        const auto pool = json_get_string(req.body, "pool");
+        const auto shard_id = json_get_u64(req.body, "shard_id");
+        const auto expected_rev = json_get_u64(req.body, "expected_revision");
+        if (!pool || pool->empty() || !shard_id || *shard_id == 0 || *shard_id > UINT32_MAX) {
+            return HttpResponse::error(400, "pool and positive shard_id required");
+        }
+        try {
+            wire::SplitPoolShardRequest rpc_req;
+            rpc_req.set_pool(*pool);
+            rpc_req.set_shard_id(static_cast<std::uint32_t>(*shard_id));
+            if (expected_rev) rpc_req.set_expected_revision(*expected_rev);
+            wire::SplitPoolShardResponse rpc_resp;
+            master::execute_pool_split(store, fha, rpc_req, rpc_resp);
+            admin.audit().record(req.remote_addr, "pool_split", *pool,
+                                 "parent=" + std::to_string(rpc_resp.parent_shard_id()) +
+                                 ",child=" + std::to_string(rpc_resp.child_shard_id()) +
+                                 ",migrated=" + std::to_string(rpc_resp.migrated_keys()), true);
+            std::ostringstream out;
+            out << "{\"ok\":true,\"pool\":" << json_quote(*pool)
+                << ",\"parent_shard_id\":" << rpc_resp.parent_shard_id()
+                << ",\"child_shard_id\":" << rpc_resp.child_shard_id()
+                << ",\"split_bucket\":" << rpc_resp.split_bucket()
+                << ",\"migrated_keys\":" << rpc_resp.migrated_keys()
+                << ",\"revision\":" << rpc_resp.revision()
+                << ",\"routing_epoch\":" << rpc_resp.pool().routing_epoch() << "}\n";
+            return HttpResponse::json(200, out.str());
+        } catch (const std::exception& e) {
+            admin.audit().record(req.remote_addr, "pool_split", *pool,
+                                 "shard_id=" + std::to_string(*shard_id), false, e.what());
+            return HttpResponse::error(409, e.what());
+        }
+    });
+
+    admin.route("POST", "/v1/ops/pool/merge", [&store, &admin, fha](const HttpRequest& req) {
+        const auto pool = json_get_string(req.body, "pool");
+        const auto left_id = json_get_u64(req.body, "left_shard_id");
+        const auto right_id = json_get_u64(req.body, "right_shard_id");
+        const auto expected_rev = json_get_u64(req.body, "expected_revision");
+        if (!pool || pool->empty() || !left_id || !right_id ||
+            *left_id == 0 || *right_id == 0 || *left_id > UINT32_MAX || *right_id > UINT32_MAX) {
+            return HttpResponse::error(400, "pool, left_shard_id and right_shard_id required");
+        }
+        try {
+            wire::MergePoolShardsRequest rpc_req;
+            rpc_req.set_pool(*pool);
+            rpc_req.set_left_shard_id(static_cast<std::uint32_t>(*left_id));
+            rpc_req.set_right_shard_id(static_cast<std::uint32_t>(*right_id));
+            if (expected_rev) rpc_req.set_expected_revision(*expected_rev);
+            wire::MergePoolShardsResponse rpc_resp;
+            master::execute_pool_merge(store, fha, rpc_req, rpc_resp);
+            admin.audit().record(req.remote_addr, "pool_merge", *pool,
+                                 "merged=" + std::to_string(rpc_resp.merged_shard_id()) +
+                                 ",retired=" + std::to_string(rpc_resp.retired_shard_id()) +
+                                 ",migrated=" + std::to_string(rpc_resp.migrated_keys()), true);
+            std::ostringstream out;
+            out << "{\"ok\":true,\"pool\":" << json_quote(*pool)
+                << ",\"merged_shard_id\":" << rpc_resp.merged_shard_id()
+                << ",\"retired_shard_id\":" << rpc_resp.retired_shard_id()
+                << ",\"migrated_keys\":" << rpc_resp.migrated_keys()
+                << ",\"revision\":" << rpc_resp.revision()
+                << ",\"routing_epoch\":" << rpc_resp.pool().routing_epoch() << "}\n";
+            return HttpResponse::json(200, out.str());
+        } catch (const std::exception& e) {
+            admin.audit().record(req.remote_addr, "pool_merge", *pool,
+                                 "left=" + std::to_string(*left_id) + ",right=" + std::to_string(*right_id), false, e.what());
+            return HttpResponse::error(409, e.what());
+        }
+    });
 }
 }
 
@@ -675,7 +799,7 @@ int main(int argc, char** argv) {
         std::unique_ptr<chunkstore::admin::Server> admin;
         if (!config.admin_listen.empty()) {
             admin = std::make_unique<chunkstore::admin::Server>(config.admin_listen, "fmaster", "master", config.admin_token);
-            register_fmaster_admin(*admin, store, monitor);
+            register_fmaster_admin(*admin, store, monitor, fha.get());
             admin->start();
             std::cerr << "admin-http=" << admin->bound_address() << '\n';
         }

@@ -1,4 +1,4 @@
-add_library(shard_scheduler_policy STATIC shard_scheduler_policy.cpp)
+add_library(shard_scheduler_policy STATIC shard_scheduler_policy.cpp pool_elastic_policy.cpp)
 target_link_libraries(shard_scheduler_policy PUBLIC topology_configuration)
 add_library(fconfig_sync STATIC fconfig_sync.cpp fmaster_shard_scheduler.cpp)
 target_link_libraries(fconfig_sync PUBLIC fconfig_delta shard_service fmaster_store shard_scheduler_policy)

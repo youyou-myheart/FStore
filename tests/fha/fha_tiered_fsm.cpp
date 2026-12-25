@@ -410,7 +410,9 @@ void test_binary_keys_empty_values_and_0xff_prefix() {
             tiered.scan(ff_prefix, std::nullopt, 100, SIZE_MAX, &t_more, std::nullopt, std::nullopt, true) && m_more == t_more,
             "0xff prefix reverse scan mismatch");
 
-    std::filesystem::remove_all(dir);
+    tiered.wait_for_background();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
     std::cout << "[PASS] test_binary_keys_empty_values_and_0xff_prefix\n";
 }
 

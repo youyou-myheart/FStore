@@ -198,6 +198,14 @@ wire::PoolResponse Client::create_pool(const wire::CreatePoolRequest& request) c
     wire::PoolResponse response; brpc::Controller controller;
     impl_->stub.CreatePool(&controller, &request, &response, nullptr); check_response(controller, response); return response;
 }
+wire::SplitPoolShardResponse Client::split_pool_shard(const wire::SplitPoolShardRequest& request) const {
+    wire::SplitPoolShardResponse response; brpc::Controller controller;
+    impl_->stub.SplitPoolShard(&controller, &request, &response, nullptr); check_response(controller, response); return response;
+}
+wire::MergePoolShardsResponse Client::merge_pool_shards(const wire::MergePoolShardsRequest& request) const {
+    wire::MergePoolShardsResponse response; brpc::Controller controller;
+    impl_->stub.MergePoolShards(&controller, &request, &response, nullptr); check_response(controller, response); return response;
+}
 wire::ListPoolsResponse Client::list_pools(const wire::ListPoolsRequest& request) const { return list_pools_async(request).get(); }
 async::Task<wire::ListPoolsResponse> Client::list_pools_async(wire::ListPoolsRequest request) const {
     wire::ListPoolsResponse response; brpc::Controller controller;

@@ -106,6 +106,8 @@ public:
     FHA_RPC(Snapshot, ShardRequest, DataResponse)
     FHA_RPC(Checkpoint, DataRequest, DataResponse)
     FHA_RPC(RouteBlob, RouteBlobRequest, RouteBlobResponse)
+    FHA_RPC(ScanRaw, ScanRawRequest, ScanRawResponse)
+    FHA_RPC(MigrateBatch, MigrateBatchRequest, MigrateBatchResponse)
 #define FHA_DATA_RPC(Method, Request, Response) \
     void Method(google::protobuf::RpcController* controller, const control::Request* request, control::Response* response, google::protobuf::Closure* done) override { \
         bool acquired = false; \

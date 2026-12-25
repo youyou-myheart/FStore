@@ -262,7 +262,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
                 static_cast<std::uint64_t>(lease.remaining(now).count()), last_error.c_str(), attempts, successes};
         }
     };
-    enum class Operation { ConfigureRuntime, DrainPG, Bootstrap, Campaign, ChangeMember, StepDown, TransferLeader, Status, CollectGarbage, Append, Checkpoint, Propose, LocalGet, Snapshot, ConfigurationBarrier,
+    enum class Operation { ConfigureRuntime, DrainPG, Bootstrap, Campaign, ChangeMember, StepDown, TransferLeader, Status, CollectGarbage, Append, Checkpoint, Propose, LocalGet, Snapshot, ScanRaw, MigrateBatch, ConfigurationBarrier,
         CreateBlob, AllocateBlobs, AllocateChunks, GetBlob, ListBlobChunks, FinalizeChunk, FreezeBlobChunk, FinalizeBlob, DeleteBlob, GetBlobDeletion, LocateChunk, CommitConfiguration, PutKV, DeleteKV, WriteKV, ConditionalWriteKV, GetKV, ScanKV, Watch, GrantLease, KeepAlive, RevokeLease, BeginNotify, AckNotify, GetNotify };
     struct Job {
         Operation operation;
@@ -422,6 +422,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
             std::optional<meta_wire::WatchResponse> watched;
             std::optional<meta_wire::LeaseResponse> lease_result;
             std::optional<meta_wire::NotifyResponse> notify_result;
+            std::optional<control::ScanRawResponse> scan_raw_result;
             try {
                 // This internal control installs the fresh configuration that
                 // reauthorizes an expired/provisioning worker. It performs no IO,
@@ -531,6 +532,37 @@ struct ShardService::Impl : master::ConfigurationReplication {
                     case Operation::Snapshot:
                         if (!db) throw Conflict("KV Checkpoint requires kv_fsm:true");
                         co_await db->CheckpointAsync(); job.lsn = instance.status().local_checkpoint_lsn; break;
+                    case Operation::ScanRaw: {
+                        if (!db) throw Conflict("ScanRaw requires kv_fsm:true");
+                        const auto& req = *static_cast<const control::ScanRawRequest*>(job.blob_request);
+                        const std::size_t limit = req.limit() ? std::min<std::size_t>(req.limit(), 1024) : 256;
+                        std::optional<std::string> after;
+                        if (req.has_start_after()) after = req.start_after();
+                        const auto page = co_await db->ScanAsync(req.prefix(), std::move(after), limit, {kv::ReadConsistency::Linearizable});
+                        scan_raw_result.emplace();
+                        scan_raw_result->set_has_more(page.has_more);
+                        scan_raw_result->set_last_applied(db->GetState().last_applied);
+                        for (const auto& entry : page.entries) {
+                            auto* dst = scan_raw_result->add_entries();
+                            dst->set_key(entry.key);
+                            dst->set_value(entry.value);
+                        }
+                        job.blob_response = &*scan_raw_result;
+                        break;
+                    }
+                    case Operation::MigrateBatch: {
+                        if (!db) throw Conflict("MigrateBatch requires kv_fsm:true");
+                        const auto& req = *static_cast<const control::MigrateBatchRequest*>(job.blob_request);
+                        kv::WriteBatch batch;
+                        for (const auto& p : req.puts()) batch.Put(p.key(), p.value());
+                        for (const auto& d : req.deletes()) batch.Delete(d);
+                        if (!batch.Empty()) {
+                            job.lsn = co_await db->WriteAsync(batch);
+                        } else {
+                            job.lsn = db->GetState().last_applied;
+                        }
+                        break;
+                    }
                     case Operation::PutKV:
                         if (!catalog) throw Conflict("KV API requires a business shard");
                         kv_written = co_await catalog->put_kv_async(*static_cast<const meta_wire::KVPutRequest*>(job.blob_request));
@@ -1045,15 +1077,22 @@ struct ShardService::Impl : master::ConfigurationReplication {
         }
         return std::prev(found)->shard;
     }
-    std::uint32_t route_named(const std::string& space, const std::string& pool, std::string_view key) const {
+    std::uint32_t route_named(const std::string& space, const std::string& pool, std::string_view key,
+                              std::optional<std::uint32_t> expected_shard = std::nullopt) const {
         require_catalog();
         if (config.routing_version() != 2) throw master::Error(master_wire::INVALID_ARGUMENT, "named routing requires Space shard layout");
+        std::uint32_t target = 0;
         if (!pool.empty()) {
             const auto scope = store->pool_metadata(pool);
             if (!space.empty() && space != scope.space()) throw master::Error(master_wire::INVALID_ARGUMENT, "Pool/Space mismatch");
-            return meta::name_shard(scope, key);
+            target = meta::name_shard(scope, key);
+        } else {
+            target = meta::name_shard(store->space_metadata(space), key);
         }
-        return meta::name_shard(store->space_metadata(space), key);
+        if (expected_shard && *expected_shard != target) {
+            throw master::Error(master_wire::WRONG_SHARD, "routing shard mismatch between client and FMeta; retry after topology convergence");
+        }
+        return target;
     }
     std::uint32_t route_sequence(std::uint64_t seq_id) const {
         require_catalog();
@@ -1171,6 +1210,7 @@ struct ShardService::Impl : master::ConfigurationReplication {
         to->set_kv_keys(from.kv.keys);
         to->set_kv_key_bytes(from.kv.key_bytes);
         to->set_kv_value_bytes(from.kv.value_bytes);
+        to->set_kv_watch_bytes(from.kv.watch_bytes);
         to->set_kv_estimated_bytes(from.kv.estimated_bytes);
         to->set_kv_retry_identity_bytes(from.kv.retry_identity_bytes);
         to->set_dedup_keys(from.kv.dedup_keys);
@@ -1241,7 +1281,11 @@ void ShardService::reconfigure(const control::Config& input, const std::vector<s
     for (const auto& old : impl_->config.shards()) {
         const control::ShardConfig* next = nullptr;
         for (const auto& candidate : config.shards()) if (candidate.id() == old.id()) next = &candidate;
-        if (!next) throw std::invalid_argument("metadata shards cannot be deleted online");
+        if (!next) {
+            // Elastic Pool Merge retires the merged right shard online; its worker is stopped below.
+            if (old.has_pool_id()) continue;
+            throw std::invalid_argument("metadata shards cannot be deleted online");
+        }
         auto before = old, after = *next; before.clear_provisioning(); after.clear_provisioning();
         if (before.SerializeAsString() != after.SerializeAsString() || (!old.provisioning() && next->provisioning()))
             throw std::invalid_argument("metadata shard identity cannot change online");
@@ -1457,6 +1501,31 @@ void ShardService::Snapshot(google::protobuf::RpcController* controller, const c
                              control::DataResponse* response, google::protobuf::Closure* done) {
     complete(controller, done, response, [&] {
         Impl::Job job(Impl::Operation::Snapshot);
+        impl_->execute(request->shard_id(), job, response->mutable_status(), [&](const Impl::Job& completed) {
+            response->set_lsn(completed.lsn);
+        });
+    });
+}
+void ShardService::ScanRaw(google::protobuf::RpcController* controller, const control::ScanRawRequest* request,
+                           control::ScanRawResponse* response, google::protobuf::Closure* done) {
+    complete(controller, done, response, [&] {
+        Impl::Job job(Impl::Operation::ScanRaw);
+        job.blob_request = request;
+        impl_->execute(request->shard_id(), job, response->mutable_status(), [&](const Impl::Job& completed) {
+            if (completed.blob_response) {
+                const auto& src = *static_cast<const control::ScanRawResponse*>(completed.blob_response);
+                *response->mutable_entries() = src.entries();
+                response->set_has_more(src.has_more());
+                response->set_last_applied(src.last_applied());
+            }
+        });
+    });
+}
+void ShardService::MigrateBatch(google::protobuf::RpcController* controller, const control::MigrateBatchRequest* request,
+                                control::MigrateBatchResponse* response, google::protobuf::Closure* done) {
+    complete(controller, done, response, [&] {
+        Impl::Job job(Impl::Operation::MigrateBatch);
+        job.blob_request = request;
         impl_->execute(request->shard_id(), job, response->mutable_status(), [&](const Impl::Job& completed) {
             response->set_lsn(completed.lsn);
         });
@@ -1703,13 +1772,14 @@ void ShardService::get_blob_deletion_async(const meta_wire::DeleteBlobRequest& r
     completion.run();
 }
 void ShardService::put_kv(const meta_wire::KVPutRequest& request, meta_wire::KVWriteResponse& response) {
-    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
+    const auto expected = request.has_expected_shard_id() ? std::optional(request.expected_shard_id()) : std::nullopt;
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key(), expected);
     Impl::Job job(Impl::Operation::PutKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::put_kv_async(const meta_wire::KVPutRequest& request, meta_wire::KVWriteResponse& response, rpc::Completion completion) {
     try {
-
-    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
+        const auto expected = request.has_expected_shard_id() ? std::optional(request.expected_shard_id()) : std::nullopt;
+        const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key(), expected);
         impl_->submit_blob(target, Impl::Operation::PutKV, request, response, completion);
         return;
     } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
@@ -1719,13 +1789,14 @@ void ShardService::put_kv_async(const meta_wire::KVPutRequest& request, meta_wir
     completion.run();
 }
 void ShardService::delete_kv(const meta_wire::KVDeleteRequest& request, meta_wire::KVWriteResponse& response) {
-    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
+    const auto expected = request.has_expected_shard_id() ? std::optional(request.expected_shard_id()) : std::nullopt;
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key(), expected);
     Impl::Job job(Impl::Operation::DeleteKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::delete_kv_async(const meta_wire::KVDeleteRequest& request, meta_wire::KVWriteResponse& response, rpc::Completion completion) {
     try {
-
-    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
+        const auto expected = request.has_expected_shard_id() ? std::optional(request.expected_shard_id()) : std::nullopt;
+        const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key(), expected);
         impl_->submit_blob(target, Impl::Operation::DeleteKV, request, response, completion);
         return;
     } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
@@ -1736,14 +1807,15 @@ void ShardService::delete_kv_async(const meta_wire::KVDeleteRequest& request, me
 }
 void ShardService::write_kv(const meta_wire::KVWriteRequest& request, meta_wire::KVWriteResponse& response) {
     if (request.mutations().empty()) throw std::invalid_argument("KV batch is empty");
-    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.mutations(0).key());
+    const auto expected = request.has_expected_shard_id() ? std::optional(request.expected_shard_id()) : std::nullopt;
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.mutations(0).key(), expected);
     Impl::Job job(Impl::Operation::WriteKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::write_kv_async(const meta_wire::KVWriteRequest& request, meta_wire::KVWriteResponse& response, rpc::Completion completion) {
     try {
-
-    if (request.mutations().empty()) throw std::invalid_argument("KV batch is empty");
-    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.mutations(0).key());
+        if (request.mutations().empty()) throw std::invalid_argument("KV batch is empty");
+        const auto expected = request.has_expected_shard_id() ? std::optional(request.expected_shard_id()) : std::nullopt;
+        const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.mutations(0).key(), expected);
         impl_->submit_blob(target, Impl::Operation::WriteKV, request, response, completion);
         return;
     } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
@@ -1754,14 +1826,15 @@ void ShardService::write_kv_async(const meta_wire::KVWriteRequest& request, meta
 }
 void ShardService::conditional_write_kv(const meta_wire::ConditionalWriteKVRequest& request, meta_wire::ConditionalWriteKVResponse& response) {
     if (request.compares().empty()) throw std::invalid_argument("KV batch is empty");
-    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.compares(0).key());
+    const auto expected = request.has_expected_shard_id() ? std::optional(request.expected_shard_id()) : std::nullopt;
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.compares(0).key(), expected);
     Impl::Job job(Impl::Operation::ConditionalWriteKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::conditional_write_kv_async(const meta_wire::ConditionalWriteKVRequest& request, meta_wire::ConditionalWriteKVResponse& response, rpc::Completion completion) {
     try {
-
-    if (request.compares().empty()) throw std::invalid_argument("KV batch is empty");
-    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.compares(0).key());
+        if (request.compares().empty()) throw std::invalid_argument("KV batch is empty");
+        const auto expected = request.has_expected_shard_id() ? std::optional(request.expected_shard_id()) : std::nullopt;
+        const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.compares(0).key(), expected);
         impl_->submit_blob(target, Impl::Operation::ConditionalWriteKV, request, response, completion);
         return;
     } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }
@@ -1771,13 +1844,14 @@ void ShardService::conditional_write_kv_async(const meta_wire::ConditionalWriteK
     completion.run();
 }
 void ShardService::get_kv(const meta_wire::KVGetRequest& request, meta_wire::KVGetResponse& response) {
-    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
+    const auto expected = request.has_expected_shard_id() ? std::optional(request.expected_shard_id()) : std::nullopt;
+    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key(), expected);
     Impl::Job job(Impl::Operation::GetKV); job.blob_request = &request; impl_->execute_blob(target, job, response);
 }
 void ShardService::get_kv_async(const meta_wire::KVGetRequest& request, meta_wire::KVGetResponse& response, rpc::Completion completion) {
     try {
-
-    const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key());
+        const auto expected = request.has_expected_shard_id() ? std::optional(request.expected_shard_id()) : std::nullopt;
+        const auto target = impl_->route_named(request.space(), request.pool(), request.has_route_key()?request.route_key():request.key(), expected);
         impl_->submit_blob(target, Impl::Operation::GetKV, request, response, completion);
         return;
     } catch (const master::Error& error) { response.mutable_status()->set_code(error.code()); response.mutable_status()->set_message(error.what()); }

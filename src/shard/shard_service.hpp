@@ -68,6 +68,10 @@ public:
                     ::fstore::fha::control::v1::DataResponse*, google::protobuf::Closure*) override;
     void RouteBlob(google::protobuf::RpcController*, const ::fstore::fha::control::v1::RouteBlobRequest*,
                    ::fstore::fha::control::v1::RouteBlobResponse*, google::protobuf::Closure*) override;
+    void ScanRaw(google::protobuf::RpcController*, const ::fstore::fha::control::v1::ScanRawRequest*,
+                 ::fstore::fha::control::v1::ScanRawResponse*, google::protobuf::Closure*) override;
+    void MigrateBatch(google::protobuf::RpcController*, const ::fstore::fha::control::v1::MigrateBatchRequest*,
+                      ::fstore::fha::control::v1::MigrateBatchResponse*, google::protobuf::Closure*) override;
 
     // FMeta business dispatch (also used by legacy FMaster): borrow the request while the fixed shard owner
     // executes, then copy the owner's response before it releases allocations.

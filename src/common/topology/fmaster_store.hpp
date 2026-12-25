@@ -64,6 +64,26 @@ public:
     void resolve_fha(const wire::ResolveFHARequest&, wire::ResolveFHAResponse&);
     void create_pool(const wire::CreatePoolRequest&, wire::PoolResponse&);
     void list_pools(const wire::ListPoolsRequest&, wire::ListPoolsResponse&) const;
+    struct PreparedSplit {
+        std::uint64_t revision = 0;
+        std::uint64_t pool_id = 0;
+        std::uint32_t parent_shard_id = 0;
+        std::uint32_t child_shard_id = 0;
+        std::uint32_t bucket_begin = 0;
+        std::uint32_t split_bucket = 0;
+        std::uint32_t bucket_end = 0;
+        std::uint32_t max_shards = 0;
+        std::string child_root_chunk_id;
+    };
+    PreparedSplit prepare_pool_split(const std::string& pool, std::uint32_t parent_shard_id,
+                                     std::optional<std::uint64_t> expected_revision = std::nullopt);
+    wire::Pool commit_pool_split(const std::string& pool, std::uint32_t parent_shard_id,
+                                 std::uint32_t child_shard_id, std::uint64_t* out_revision = nullptr);
+    void abort_pool_split(const std::string& pool, std::uint32_t child_shard_id);
+    wire::Pool commit_pool_merge(const std::string& pool, std::uint32_t left_shard_id,
+                                 std::uint32_t right_shard_id,
+                                 std::optional<std::uint64_t> expected_revision = std::nullopt,
+                                 std::uint64_t* out_revision = nullptr);
     std::uint64_t complete_shard_provisioning(std::uint32_t id, std::uint64_t expected_revision);
     void create_space(const wire::CreateSpaceRequest&, wire::SpaceResponse&);
     void bind_pgs(const wire::BindPGsRequest&, wire::SpaceResponse&);

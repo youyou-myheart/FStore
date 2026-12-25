@@ -124,6 +124,10 @@ struct FConfigSync::Impl {
                                     report->set_leader(status.leader()); report->set_slot(status.slot());
                                     report->set_manifest_id(status.manifest_id()); report->set_last_lsn(status.last_lsn());
                                     report->set_last_applied(status.last_applied());
+                                    const std::uint64_t total_kv = status.kv_key_bytes() + status.kv_value_bytes();
+                                    const std::uint64_t overhead_kv = status.dedup_bytes() + status.kv_watch_bytes();
+                                    report->set_kv_logical_bytes(total_kv > overhead_kv ? (total_kv - overhead_kv) : 0);
+                                    report->set_kv_keys(status.kv_keys());
                                 }
                             }
                         }

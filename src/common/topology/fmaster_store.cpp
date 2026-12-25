@@ -1356,14 +1356,32 @@ void Store::create_pool(const wire::CreatePoolRequest& request, wire::PoolRespon
     auto guard = impl_->lock(); impl_->check_space_revision(request);
     validate_id(request.name()); validate_id(request.space());
     if (request.name() == "metaspace" || request.space() == "metaspace") throw Error(wire::INVALID_ARGUMENT, "metaspace is reserved for FHA");
-    if (!request.shard_count() || request.shard_count() > ChunkId::max_shard) throw Error(wire::INVALID_ARGUMENT, "Pool requires shard_count in 1..1048575");
+    const bool elastic = request.has_min_shards() || request.has_max_shards();
+    std::uint32_t min_shards = 0, max_shards = 0, initial_shards = request.shard_count();
+    if (elastic) {
+        min_shards = request.has_min_shards() ? request.min_shards() : (request.shard_count() ? request.shard_count() : 1);
+        max_shards = request.has_max_shards() ? request.max_shards() : min_shards;
+        if (!min_shards || max_shards < min_shards || max_shards > 4096 || (max_shards % min_shards != 0)) {
+            throw Error(wire::INVALID_ARGUMENT, "elastic Pool requires 1 <= min_shards <= max_shards <= 4096 and max_shards % min_shards == 0");
+        }
+        if (request.has_split_threshold_bytes() && request.has_merge_threshold_bytes() &&
+            request.split_threshold_bytes() > 0 && request.merge_threshold_bytes() > 0 &&
+            request.merge_threshold_bytes() * 5 > request.split_threshold_bytes() * 2) {
+            throw Error(wire::INVALID_ARGUMENT, "elastic Pool requires merge_threshold_bytes <= 0.4 * split_threshold_bytes");
+        }
+        initial_shards = min_shards;
+    } else {
+        if (!initial_shards || initial_shards > ChunkId::max_shard) throw Error(wire::INVALID_ARGUMENT, "Pool requires shard_count in 1..1048575");
+    }
     const auto& space = impl_->read_space(request.space()).space();
     if (space.system()) throw Error(wire::INVALID_ARGUMENT, "Pool cannot bind a system Space");
     if (impl_->topology.metadata().routing_version() != 2 || !impl_->fha_configuration)
         throw Error(wire::CONFLICT, "Pool creation requires named routing and replicated configuration");
     for (const auto& pool : impl_->catalog.pools()) if (pool.name() == request.name()) {
-        if (pool.space() != request.space() || pool.shard_ids_size() != static_cast<int>(request.shard_count()))
-            throw Error(wire::CONFLICT, "Pool already exists with different Space or Shard count");
+        const bool same = elastic
+            ? (pool.space() == request.space() && pool.min_shards() == min_shards && pool.max_shards() == max_shards)
+            : (pool.space() == request.space() && pool.max_shards() == 0 && pool.shard_ids_size() == static_cast<int>(initial_shards));
+        if (!same) throw Error(wire::CONFLICT, "Pool already exists with different Space or Shard layout");
         response.Clear(); response.mutable_status(); response.set_revision(impl_->catalog.revision()); *response.mutable_pool() = pool; return;
     }
     auto nodes = impl_->topology; auto candidate = impl_->catalog;
@@ -1373,19 +1391,37 @@ void Store::create_pool(const wire::CreatePoolRequest& request, wire::PoolRespon
     std::map<std::string, unsigned> load;
     for (const auto& meta : nodes.fmetas()) if (!meta.disabled() && !meta.draining()) load.emplace(meta.id(), 0);
     if (load.size() < copies) throw Error(wire::CONFLICT, "not enough enabled FMeta nodes for shard replicas");
-    std::uint32_t next_id = 1;
+    std::uint32_t next_id = std::max<std::uint32_t>(1, candidate.next_shard_id());
     for (const auto& shard : nodes.metadata().shards()) {
         next_id = std::max(next_id, shard.id() + 1);
         for (const auto& host : shard.fmeta_ids()) if (load.contains(host)) ++load.at(host);
     }
     for (const auto& app : candidate.applications()) next_id = std::max(next_id, app.shard_id() + 1);
-    if (next_id > ChunkId::max_shard + 1 - request.shard_count()) throw Error(wire::CONFLICT, "metadata shard ID namespace exhausted");
+    if (next_id > ChunkId::max_shard + 1 - initial_shards) throw Error(wire::CONFLICT, "metadata shard ID namespace exhausted");
+    candidate.set_next_shard_id(next_id + initial_shards);
     auto* pool = candidate.add_pools(); pool->set_name(request.name()); pool->set_id(candidate.next_pool_id());
     candidate.set_next_pool_id(candidate.next_pool_id() + 1); pool->set_space(space.name()); pool->set_space_id(space.id()); pool->set_routing_version(2);
-    for (unsigned i = 0; i < request.shard_count(); ++i) {
+    if (elastic) {
+        pool->set_min_shards(min_shards);
+        pool->set_max_shards(max_shards);
+        if (request.has_split_threshold_bytes()) pool->set_split_threshold_bytes(request.split_threshold_bytes());
+        if (request.has_merge_threshold_bytes()) pool->set_merge_threshold_bytes(request.merge_threshold_bytes());
+        pool->set_routing_epoch(1);
+    }
+    const std::uint32_t buckets_per_shard = elastic ? (max_shards / min_shards) : 1;
+    for (unsigned i = 0; i < initial_shards; ++i) {
         auto* shard = nodes.mutable_metadata()->add_shards(); shard->set_id(next_id++); shard->set_space_id(space.id()); shard->set_pool_id(pool->id());
         shard->set_root_chunk_id(metaspace::root(shard->id()));
-        shard->set_provisioning(true); pool->add_shard_ids(shard->id());
+        shard->set_provisioning(true);
+        if (elastic) {
+            auto* bs = pool->add_bucket_shards();
+            bs->set_shard_id(shard->id());
+            bs->set_bucket_begin(i * buckets_per_shard);
+            bs->set_bucket_end((i + 1) * buckets_per_shard);
+            for (std::uint32_t b = 0; b < buckets_per_shard; ++b) pool->add_shard_ids(shard->id());
+        } else {
+            pool->add_shard_ids(shard->id());
+        }
         std::set<std::string> selected;
         for (unsigned n = 0; n < copies; ++n) {
             auto best = load.end();
@@ -1398,6 +1434,227 @@ void Store::create_pool(const wire::CreatePoolRequest& request, wire::PoolRespon
     nodes.set_revision(nodes.revision() + 1); candidate.set_revision(candidate.revision() + 1);
     wire::PoolResponse result; result.mutable_status(); *result.mutable_pool() = *pool; result.set_revision(candidate.revision());
     impl_->commit_configuration(nodes, candidate); impl_->topology.Swap(&nodes); impl_->catalog.Swap(&candidate); response.Swap(&result);
+}
+
+Store::PreparedSplit Store::prepare_pool_split(const std::string& pool_name, std::uint32_t parent_shard_id,
+                                               std::optional<std::uint64_t> expected_revision) {
+    auto guard = impl_->lock(); impl_->ensure_available();
+    if (expected_revision && impl_->catalog.revision() != *expected_revision) {
+        throw Error(wire::CONFLICT, "Pool catalog revision mismatch");
+    }
+    auto nodes = impl_->topology; auto candidate = impl_->catalog;
+    wire::Pool* target_pool = nullptr;
+    for (auto& p : *candidate.mutable_pools()) if (p.name() == pool_name) { target_pool = &p; break; }
+    if (!target_pool) throw Error(wire::NOT_FOUND, "Pool not found");
+    if (target_pool->max_shards() == 0) throw Error(wire::INVALID_ARGUMENT, "Pool is not an elastic virtual-bucket Pool");
+    if (!target_pool->provisioning_shard_ids().empty()) throw Error(wire::CONFLICT, "another Pool split is already in progress");
+
+    const wire::PoolBucketShard* parent_bs = nullptr;
+    for (const auto& bs : target_pool->bucket_shards()) if (bs.shard_id() == parent_shard_id) { parent_bs = &bs; break; }
+    if (!parent_bs) throw Error(wire::NOT_FOUND, "parent Shard not found in Pool");
+    if (parent_bs->bucket_end() - parent_bs->bucket_begin() < 2) {
+        throw Error(wire::CONFLICT, "Shard already owns a single virtual bucket and cannot split further");
+    }
+
+    const auto copies = nodes.scheduling().has_replicas() ? nodes.scheduling().replicas() : 2;
+    std::map<std::string, unsigned> load;
+    for (const auto& meta : nodes.fmetas()) if (!meta.disabled() && !meta.draining()) load.emplace(meta.id(), 0);
+    if (load.size() < copies) throw Error(wire::CONFLICT, "not enough enabled FMeta nodes for split child shard");
+
+    std::uint32_t next_id = std::max<std::uint32_t>(1, candidate.next_shard_id());
+    for (const auto& shard : nodes.metadata().shards()) {
+        next_id = std::max(next_id, shard.id() + 1);
+        for (const auto& host : shard.fmeta_ids()) if (load.contains(host)) ++load.at(host);
+    }
+    for (const auto& app : candidate.applications()) next_id = std::max(next_id, app.shard_id() + 1);
+    if (next_id > ChunkId::max_shard) throw Error(wire::CONFLICT, "metadata shard ID namespace exhausted");
+    candidate.set_next_shard_id(next_id + 1);
+
+    auto* child = nodes.mutable_metadata()->add_shards();
+    child->set_id(next_id);
+    child->set_space_id(target_pool->space_id());
+    child->set_pool_id(target_pool->id());
+    child->set_root_chunk_id(metaspace::root(child->id()));
+    child->set_provisioning(true);
+    std::set<std::string> selected;
+    for (unsigned n = 0; n < copies; ++n) {
+        auto best = load.end();
+        for (auto it = load.begin(); it != load.end(); ++it)
+            if (!selected.contains(it->first) && (best == load.end() || it->second < best->second)) best = it;
+        child->add_fmeta_ids(best->first); selected.insert(best->first); ++best->second;
+    }
+    target_pool->add_provisioning_shard_ids(child->id());
+
+    normalize(nodes, false); impl_->validate_reserved_root(nodes);
+    nodes.set_revision(nodes.revision() + 1); candidate.set_revision(candidate.revision() + 1);
+    PreparedSplit info;
+    info.revision = candidate.revision();
+    info.pool_id = target_pool->id();
+    info.parent_shard_id = parent_shard_id;
+    info.child_shard_id = child->id();
+    info.bucket_begin = parent_bs->bucket_begin();
+    info.bucket_end = parent_bs->bucket_end();
+    info.split_bucket = parent_bs->bucket_begin() + (parent_bs->bucket_end() - parent_bs->bucket_begin()) / 2;
+    info.max_shards = target_pool->max_shards();
+    info.child_root_chunk_id = child->root_chunk_id();
+
+    impl_->commit_configuration(nodes, candidate);
+    impl_->topology.Swap(&nodes); impl_->catalog.Swap(&candidate);
+    return info;
+}
+
+wire::Pool Store::commit_pool_split(const std::string& pool_name, std::uint32_t parent_shard_id,
+                                    std::uint32_t child_shard_id, std::uint64_t* out_revision) {
+    auto guard = impl_->lock(); impl_->ensure_available();
+    auto nodes = impl_->topology; auto candidate = impl_->catalog;
+    wire::Pool* target_pool = nullptr;
+    for (auto& p : *candidate.mutable_pools()) if (p.name() == pool_name) { target_pool = &p; break; }
+    if (!target_pool) throw Error(wire::NOT_FOUND, "Pool not found");
+
+    // Verify child is in provisioning_shard_ids.
+    int prov_idx = -1;
+    for (int i = 0; i < target_pool->provisioning_shard_ids_size(); ++i) {
+        if (target_pool->provisioning_shard_ids(i) == child_shard_id) { prov_idx = i; break; }
+    }
+    if (prov_idx < 0) throw Error(wire::CONFLICT, "child Shard is not pending split in Pool");
+
+    // Replace {parent, begin, end} with {parent, begin, mid} + {child, mid, end}.
+    std::vector<wire::PoolBucketShard> updated;
+    updated.reserve(target_pool->bucket_shards_size() + 1);
+    bool split_done = false;
+    std::uint32_t mid = 0, end = 0;
+    for (const auto& bs : target_pool->bucket_shards()) {
+        if (bs.shard_id() == parent_shard_id) {
+            if (bs.bucket_end() - bs.bucket_begin() < 2) throw Error(wire::CONFLICT, "parent Shard cannot split");
+            mid = bs.bucket_begin() + (bs.bucket_end() - bs.bucket_begin()) / 2;
+            end = bs.bucket_end();
+            wire::PoolBucketShard left;
+            left.set_shard_id(parent_shard_id); left.set_bucket_begin(bs.bucket_begin()); left.set_bucket_end(mid);
+            wire::PoolBucketShard right;
+            right.set_shard_id(child_shard_id); right.set_bucket_begin(mid); right.set_bucket_end(end);
+            updated.push_back(left);
+            updated.push_back(right);
+            split_done = true;
+        } else {
+            updated.push_back(bs);
+        }
+    }
+    if (!split_done) throw Error(wire::NOT_FOUND, "parent Shard not found in Pool");
+
+    target_pool->clear_bucket_shards();
+    for (const auto& bs : updated) *target_pool->add_bucket_shards() = bs;
+    for (std::uint32_t b = mid; b < end; ++b) {
+        target_pool->set_shard_ids(static_cast<int>(b), child_shard_id);
+    }
+    auto* prov = target_pool->mutable_provisioning_shard_ids();
+    prov->erase(prov->begin() + prov_idx);
+    target_pool->set_routing_epoch(target_pool->routing_epoch() + 1);
+
+    normalize(nodes, false); impl_->validate_reserved_root(nodes);
+    nodes.set_revision(nodes.revision() + 1); candidate.set_revision(candidate.revision() + 1);
+    wire::Pool result = *target_pool;
+    const auto rev = candidate.revision();
+    impl_->commit_configuration(nodes, candidate);
+    impl_->topology.Swap(&nodes); impl_->catalog.Swap(&candidate);
+    if (out_revision) *out_revision = rev;
+    return result;
+}
+
+void Store::abort_pool_split(const std::string& pool_name, std::uint32_t child_shard_id) {
+    auto guard = impl_->lock(); impl_->ensure_available();
+    auto nodes = impl_->topology; auto candidate = impl_->catalog;
+    wire::Pool* target_pool = nullptr;
+    for (auto& p : *candidate.mutable_pools()) if (p.name() == pool_name) { target_pool = &p; break; }
+    if (!target_pool) return;
+    auto* prov = target_pool->mutable_provisioning_shard_ids();
+    bool found = false;
+    for (auto it = prov->begin(); it != prov->end(); ++it) {
+        if (*it == child_shard_id) { prov->erase(it); found = true; break; }
+    }
+    if (!found) return;
+    auto* shards = nodes.mutable_metadata()->mutable_shards();
+    for (auto it = shards->begin(); it != shards->end(); ++it) {
+        if (it->id() == child_shard_id) { shards->erase(it); break; }
+    }
+    normalize(nodes, false); impl_->validate_reserved_root(nodes);
+    nodes.set_revision(nodes.revision() + 1); candidate.set_revision(candidate.revision() + 1);
+    impl_->commit_configuration(nodes, candidate);
+    impl_->topology.Swap(&nodes); impl_->catalog.Swap(&candidate);
+}
+
+wire::Pool Store::commit_pool_merge(const std::string& pool_name, std::uint32_t left_shard_id,
+                                    std::uint32_t right_shard_id,
+                                    std::optional<std::uint64_t> expected_revision,
+                                    std::uint64_t* out_revision) {
+    auto guard = impl_->lock(); impl_->ensure_available();
+    if (expected_revision && impl_->catalog.revision() != *expected_revision) {
+        throw Error(wire::CONFLICT, "Pool catalog revision mismatch");
+    }
+    auto nodes = impl_->topology; auto candidate = impl_->catalog;
+    wire::Pool* target_pool = nullptr;
+    for (auto& p : *candidate.mutable_pools()) if (p.name() == pool_name) { target_pool = &p; break; }
+    if (!target_pool) throw Error(wire::NOT_FOUND, "Pool not found");
+    if (target_pool->max_shards() == 0) throw Error(wire::INVALID_ARGUMENT, "Pool is not an elastic virtual-bucket Pool");
+    if (!target_pool->provisioning_shard_ids().empty()) throw Error(wire::CONFLICT, "cannot merge while a split is in progress");
+    if (target_pool->bucket_shards_size() <= static_cast<int>(target_pool->min_shards())) {
+        throw Error(wire::CONFLICT, "Pool is already at min_shards and cannot merge further");
+    }
+
+    int left_idx = -1;
+    for (int i = 0; i + 1 < target_pool->bucket_shards_size(); ++i) {
+        if (target_pool->bucket_shards(i).shard_id() == left_shard_id &&
+            target_pool->bucket_shards(i + 1).shard_id() == right_shard_id) {
+            left_idx = i;
+            break;
+        }
+    }
+    if (left_idx < 0) {
+        throw Error(wire::INVALID_ARGUMENT, "left_shard_id and right_shard_id must be adjacent shards in Pool");
+    }
+    const auto& left_bs = target_pool->bucket_shards(left_idx);
+    const auto& right_bs = target_pool->bucket_shards(left_idx + 1);
+    if (left_bs.bucket_end() != right_bs.bucket_begin()) {
+        throw Error(wire::CONFLICT, "shards are not contiguous bucket neighbors");
+    }
+    const std::uint32_t merged_begin = left_bs.bucket_begin();
+    const std::uint32_t right_begin = right_bs.bucket_begin();
+    const std::uint32_t merged_end = right_bs.bucket_end();
+
+    std::vector<wire::PoolBucketShard> updated;
+    updated.reserve(target_pool->bucket_shards_size() - 1);
+    for (int i = 0; i < target_pool->bucket_shards_size(); ++i) {
+        if (i == left_idx) {
+            wire::PoolBucketShard merged;
+            merged.set_shard_id(left_shard_id);
+            merged.set_bucket_begin(merged_begin);
+            merged.set_bucket_end(merged_end);
+            updated.push_back(merged);
+        } else if (i == left_idx + 1) {
+            continue;
+        } else {
+            updated.push_back(target_pool->bucket_shards(i));
+        }
+    }
+    target_pool->clear_bucket_shards();
+    for (const auto& bs : updated) *target_pool->add_bucket_shards() = bs;
+    for (std::uint32_t b = right_begin; b < merged_end; ++b) {
+        target_pool->set_shard_ids(static_cast<int>(b), left_shard_id);
+    }
+    target_pool->set_routing_epoch(target_pool->routing_epoch() + 1);
+
+    auto* shards = nodes.mutable_metadata()->mutable_shards();
+    for (auto it = shards->begin(); it != shards->end(); ++it) {
+        if (it->id() == right_shard_id) { shards->erase(it); break; }
+    }
+
+    normalize(nodes, false); impl_->validate_reserved_root(nodes);
+    nodes.set_revision(nodes.revision() + 1); candidate.set_revision(candidate.revision() + 1);
+    wire::Pool result = *target_pool;
+    const auto rev = candidate.revision();
+    impl_->commit_configuration(nodes, candidate);
+    impl_->topology.Swap(&nodes); impl_->catalog.Swap(&candidate);
+    if (out_revision) *out_revision = rev;
+    return result;
 }
 wire::Pool Store::pool_metadata(const std::string& name) const {
     auto guard = impl_->lock(); impl_->ensure_available(); validate_id(name);

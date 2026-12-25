@@ -728,7 +728,7 @@ void KvFsm::validate(std::string_view command) const { check_owner(); validate_s
 KvFsm::Capacity KvFsm::capacity() const {
     check_owner();
     return {size_, key_bytes_, value_bytes_, dedup_keys_, dedup_bytes_,
-            physical_bytes_ + (frozen_ ? frozen_->physical_bytes_ : 0), last_command_.size()};
+            physical_bytes_ + (frozen_ ? frozen_->physical_bytes_ : 0), last_command_.size(), watch_bytes_};
 }
 std::uint64_t KvFsm::reservation(std::string_view command, bool pending) const {
     check_owner();

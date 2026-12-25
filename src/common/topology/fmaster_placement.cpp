@@ -232,8 +232,40 @@ void validate_catalog(const wire::SpaceCatalog& catalog) {
         const auto found = std::find_if(catalog.spaces().begin(), catalog.spaces().end(), [&](const auto& state) { return state.space().name() == pool.space(); });
         require(found != catalog.spaces().end() && found->space().id() == pool.space_id() && !found->space().system() && pool.space() != "metaspace", "Pool references an invalid/system Space");
         require(pool.routing_version() == 2 && !pool.shard_ids().empty(), "invalid Pool routing layout");
-        std::uint32_t prior = 0;
-        for (auto id : pool.shard_ids()) { require(id > prior && id <= ChunkId::max_shard && all_shards.insert(id).second, "duplicate or invalid Pool shard"); prior = id; }
+        if (pool.max_shards() > 0 || pool.min_shards() > 0 || !pool.bucket_shards().empty()) {
+            require(pool.min_shards() >= 1 && pool.max_shards() >= pool.min_shards() &&
+                    pool.max_shards() <= 4096 && (pool.max_shards() % pool.min_shards() == 0),
+                    "invalid elastic Pool min_shards/max_shards");
+            require(pool.shard_ids_size() == static_cast<int>(pool.max_shards()),
+                    "elastic Pool shard_ids length must equal max_shards");
+            require(pool.bucket_shards_size() >= static_cast<int>(pool.min_shards()) &&
+                    pool.bucket_shards_size() <= static_cast<int>(pool.max_shards()),
+                    "elastic Pool active shard count out of [min_shards, max_shards]");
+            if (pool.split_threshold_bytes() > 0 && pool.merge_threshold_bytes() > 0) {
+                require(pool.merge_threshold_bytes() * 5 <= pool.split_threshold_bytes() * 2,
+                        "elastic Pool requires merge_threshold_bytes <= 0.4 * split_threshold_bytes");
+            }
+            std::uint32_t cursor = 0;
+            for (const auto& bs : pool.bucket_shards()) {
+                require(bs.shard_id() > 0 && bs.shard_id() <= ChunkId::max_shard &&
+                        all_shards.insert(bs.shard_id()).second, "duplicate or invalid elastic Pool shard");
+                require(bs.bucket_begin() == cursor && bs.bucket_end() > bs.bucket_begin() &&
+                        bs.bucket_end() <= pool.max_shards(), "elastic Pool bucket_shards gap or overlap");
+                for (std::uint32_t b = bs.bucket_begin(); b < bs.bucket_end(); ++b) {
+                    require(pool.shard_ids(static_cast<int>(b)) == bs.shard_id(),
+                            "elastic Pool shard_ids table disagrees with bucket_shards");
+                }
+                cursor = bs.bucket_end();
+            }
+            require(cursor == pool.max_shards(), "elastic Pool bucket_shards does not cover [0, max_shards)");
+            for (auto pid : pool.provisioning_shard_ids()) {
+                require(pid > 0 && pid <= ChunkId::max_shard && all_shards.insert(pid).second,
+                        "duplicate or invalid provisioning Pool shard");
+            }
+        } else {
+            std::uint32_t prior = 0;
+            for (auto id : pool.shard_ids()) { require(id > prior && id <= ChunkId::max_shard && all_shards.insert(id).second, "duplicate or invalid Pool shard"); prior = id; }
+        }
     }
     std::set<std::string> applications;
     for (const auto& app : catalog.applications()) {
@@ -330,7 +362,16 @@ void validate_topology(const wire::SpaceCatalog& catalog, const wire::Topology& 
     }
     for (const auto& pool : catalog.pools()) {
         require(topology.metadata().routing_version() == 2, "Pool requires named metadata layout");
-        for (auto id : pool.shard_ids()) require(assigned.emplace(id, Owner{pool.space_id(), pool.id()}).second, "Shard has multiple owners");
+        if (pool.max_shards() > 0) {
+            for (const auto& bs : pool.bucket_shards()) {
+                require(assigned.emplace(bs.shard_id(), Owner{pool.space_id(), pool.id()}).second, "Shard has multiple owners");
+            }
+            for (auto pid : pool.provisioning_shard_ids()) {
+                require(assigned.emplace(pid, Owner{pool.space_id(), pool.id()}).second, "Provisioning shard has multiple owners");
+            }
+        } else {
+            for (auto id : pool.shard_ids()) require(assigned.emplace(id, Owner{pool.space_id(), pool.id()}).second, "Shard has multiple owners");
+        }
     }
     if (topology.metadata().routing_version() == 2) {
         require(assigned.size() == static_cast<std::size_t>(topology.metadata().shards_size()), "Pool/Shard ownership incomplete");

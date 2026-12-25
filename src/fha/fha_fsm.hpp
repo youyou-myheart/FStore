@@ -104,6 +104,7 @@ public:
         std::uint64_t keys = 0, key_bytes = 0, value_bytes = 0;
         std::uint64_t dedup_keys = 0, dedup_bytes = 0;
         std::uint64_t estimated_bytes = 0, retry_identity_bytes = 0;
+        std::uint64_t watch_bytes = 0;
     };
     // An admission estimate, not allocator RSS: payload plus 128 bytes/key.
     static constexpr std::uint64_t estimated_entry_overhead = 128;

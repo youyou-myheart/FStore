@@ -52,6 +52,8 @@ public:
     wire::ListRecoveriesResponse list_recoveries(const wire::ListRecoveriesRequest& request) const;
     wire::ResolveFHAResponse resolve_fha(const wire::ResolveFHARequest&) const;
     wire::PoolResponse create_pool(const wire::CreatePoolRequest&) const;
+    wire::SplitPoolShardResponse split_pool_shard(const wire::SplitPoolShardRequest&) const;
+    wire::MergePoolShardsResponse merge_pool_shards(const wire::MergePoolShardsRequest&) const;
     wire::ListPoolsResponse list_pools(const wire::ListPoolsRequest&) const;
     wire::SpaceResponse create_space(const wire::CreateSpaceRequest& request) const;
     wire::SpaceResponse bind_pgs(const wire::BindPGsRequest& request) const;

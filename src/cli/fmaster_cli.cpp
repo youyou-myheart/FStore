@@ -61,7 +61,9 @@ constexpr std::string_view usage =
     "  spaces | space NAME\n"
     "  space-create NAME REPLICAS CHUNK_BYTES [--initial-pgs=200]\n"
     "       [--placement=single-dc|balanced-dc|distinct-dc] [--min-datacenters=N] [--datacenters=DC1,DC2]\n"
-    "  pool-create NAME SPACE --shards=N\n"
+    "  pool-create NAME SPACE [--shards=N] [--min-shards=N --max-shards=M --split-bytes=B --merge-bytes=B]\n"
+    "  pool-split NAME SHARD_ID\n"
+    "  pool-merge NAME LEFT_SHARD_ID RIGHT_SHARD_ID\n"
     "  pools [SPACE] | pool NAME\n"
     "  pg-bind NAME START COUNT | pg-unbind NAME START COUNT\n"
     "  pg-pool [START=0 [LIMIT=100]]       Global PG ownership and free slots\n"
@@ -84,7 +86,7 @@ enum class Command {
     List, Status, Servers, Server, Disks, Disk, Capacity, Storage, Errors, Config, Validate,
     Probe, Watch, ServerSet, ServerEnable, ServerDisable, ServerRemove,
     VolumeSet, StorageSet, VolumePolicy, TrafficSet, RecoverySet, DiskSet, DiskEnable, DiskDisable, DiskRemove, Apply,
-    Recoveries, Pools, Pool, PoolCreate, Spaces, Space, SpaceCreate, PGBind, PGUnbind, PGPool, PGs, PG, BlobCreate, BlobAllocate,
+    Recoveries, Pools, Pool, PoolCreate, PoolSplit, PoolMerge, Spaces, Space, SpaceCreate, PGBind, PGUnbind, PGPool, PGs, PG, BlobCreate, BlobAllocate,
     BlobGet, BlobChunks, Allocate, Locate
 };
 enum Option : unsigned { Json = 1, Revision = 2, Online = 4, Enabled = 8, Health = 16, Watch = 32,
@@ -137,6 +139,8 @@ constexpr std::array specifications{
     Specification{"apply", Command::Apply, 1, 1, Revision},
     Specification{"recoveries", Command::Recoveries, 0, 3, Json},
     Specification{"pool-create", Command::PoolCreate, 2, 2, Revision | PoolShards | Json},
+    Specification{"pool-split", Command::PoolSplit, 2, 2, Revision | Json},
+    Specification{"pool-merge", Command::PoolMerge, 3, 3, Revision | Json},
     Specification{"pools", Command::Pools, 0, 1, Json},
     Specification{"pool", Command::Pool, 1, 1, Json},
     Specification{"spaces", Command::Spaces, 0, 0, Json},
@@ -208,7 +212,8 @@ struct Arguments {
     std::optional<wire::PlacementPolicy::Mode> placement;
     std::optional<std::string> datacenters;
     bool include_inactive = false;
-    std::optional<std::uint32_t> shard_id, shard_count, initial_pgs;
+    std::optional<std::uint32_t> shard_id, shard_count, min_shards, max_shards, initial_pgs;
+    std::optional<std::uint64_t> split_bytes, merge_bytes;
     std::optional<std::string> request_id;
     std::optional<std::uint64_t> after_cursor;
     std::optional<std::uint32_t> page_limit;
@@ -255,6 +260,14 @@ Arguments parse(int argc, char** argv) {
             category = Location;
         } else if (value.starts_with("--shards=")) {
             once(args.shard_count, number32(value.substr(9)), value); category = PoolShards;
+        } else if (value.starts_with("--min-shards=")) {
+            once(args.min_shards, number32(value.substr(13)), value); category = PoolShards;
+        } else if (value.starts_with("--max-shards=")) {
+            once(args.max_shards, number32(value.substr(13)), value); category = PoolShards;
+        } else if (value.starts_with("--split-bytes=")) {
+            once(args.split_bytes, number(value.substr(14), "--split-bytes"), value); category = PoolShards;
+        } else if (value.starts_with("--merge-bytes=")) {
+            once(args.merge_bytes, number(value.substr(14), "--merge-bytes"), value); category = PoolShards;
         } else if (value.starts_with("--initial-pgs=")) {
             once(args.initial_pgs, number32(value.substr(14)), value); category = InitialPGs;
         } else if (value.starts_with("--placement=")) {
@@ -724,10 +737,32 @@ void execute(const master::Client& client, const Arguments& args) {
         json(client.list_recoveries(request)); return;
     }
     if (command == Command::PoolCreate) {
-        if (!args.shard_count) throw std::invalid_argument("pool-create requires --shards=N");
-        wire::CreatePoolRequest request; request.set_name(p[0]); request.set_space(p[1]); request.set_shard_count(*args.shard_count);
+        if (!args.shard_count && !args.min_shards && !args.max_shards) {
+            throw std::invalid_argument("pool-create requires --shards=N or --min-shards=N --max-shards=M");
+        }
+        wire::CreatePoolRequest request; request.set_name(p[0]); request.set_space(p[1]);
+        if (args.shard_count) request.set_shard_count(*args.shard_count);
+        if (args.min_shards) request.set_min_shards(*args.min_shards);
+        if (args.max_shards) request.set_max_shards(*args.max_shards);
+        if (args.split_bytes) request.set_split_threshold_bytes(*args.split_bytes);
+        if (args.merge_bytes) request.set_merge_threshold_bytes(*args.merge_bytes);
         if (args.revision) request.set_expected_revision(*args.revision);
         json(client.create_pool(request)); return;
+    }
+    if (command == Command::PoolSplit) {
+        wire::SplitPoolShardRequest request;
+        request.set_pool(p[0]);
+        request.set_shard_id(number32(p[1]));
+        if (args.revision) request.set_expected_revision(*args.revision);
+        json(client.split_pool_shard(request)); return;
+    }
+    if (command == Command::PoolMerge) {
+        wire::MergePoolShardsRequest request;
+        request.set_pool(p[0]);
+        request.set_left_shard_id(number32(p[1]));
+        request.set_right_shard_id(number32(p[2]));
+        if (args.revision) request.set_expected_revision(*args.revision);
+        json(client.merge_pool_shards(request)); return;
     }
     if (command == Command::Pools || command == Command::Pool) {
         wire::ListPoolsRequest request;

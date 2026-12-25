@@ -1,5 +1,6 @@
 #include "sdk/fmeta_distributed_client.hpp"
 #include "common/routing/space_shard.hpp"
+#include <bthread/bthread.h>
 #include <atomic>
 #include <cerrno>
 #include <map>
@@ -32,6 +33,7 @@ struct DistributedClient::Impl {
         if (next->pool.routing_version() != 2 || next->pool.shard_ids().empty()) throw std::invalid_argument("distributed client requires Pool routing version 2");
         const auto previous = cached.load();
         for (auto id : next->pool.shard_ids()) {
+            if (next->hosts.contains(id)) continue;
             const data::MetadataShard* placement = nullptr;
             for (const auto& shard : nodes.topology().metadata().shards()) if (shard.id() == id) placement = &shard;
             if (!placement || !placement->has_space_id() || placement->space_id() != next->pool.space_id() || !placement->has_pool_id() || placement->pool_id() != next->pool.id())
@@ -69,10 +71,11 @@ struct DistributedClient::Impl {
         } catch(...) { /* A cache optimization cannot turn a committed write into an error. */ }
     }
     template<class Route, class Call> auto invoke_async(Route route, bool mutation, Call call, bool replay_safe = false) const -> decltype(call(std::declval<Client&>())) {
-        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        for (unsigned attempt = 0; attempt < 6; ++attempt) {
             const auto view = co_await routes_async(); const auto id = route(view->pool);
             const auto found = view->hosts.find(id);
             if (found == view->hosts.end()) throw std::invalid_argument("Shard does not belong to this Pool");
+            bool saw_wrong_shard = false;
             for (const auto& host : found->second) {
                 try {
                     auto result=co_await call(*host);
@@ -82,6 +85,7 @@ struct DistributedClient::Impl {
                 }
                 catch (const master::RemoteError& error) {
                     if (error.code() != data::NOT_LEADER && error.code() != data::WRONG_SHARD) throw;
+                    if (error.code() == data::WRONG_SHARD) saw_wrong_shard = true;
                 } catch (const master::RpcError& error) {
                     // Only explicit, idempotent operations may follow an
                     // ambiguous transport failure to a different replica.
@@ -92,7 +96,10 @@ struct DistributedClient::Impl {
                     }
                 }
             }
-            if (!attempt) co_await refresh_async();
+            if (attempt < 5) {
+                if (attempt > 0 || saw_wrong_shard) bthread_usleep(50 * 1000 * (attempt + 1));
+                co_await refresh_async();
+            }
         }
         throw master::RemoteError(data::NOT_LEADER, "No serving Shard leader found; retry after election/configuration convergence");
     }
@@ -105,16 +112,23 @@ async::Task<void> DistributedClient::RefreshAsync() const { return impl_->refres
 std::uint32_t DistributedClient::ShardFor(std::string_view key) const { return ShardForAsync(std::string(key)).get(); }
 async::Task<std::uint32_t> DistributedClient::ShardForAsync(std::string key) const { co_return name_shard((co_await impl_->routes_async())->pool, key); }
 std::vector<std::uint32_t> DistributedClient::Shards() const { return ShardsAsync().get(); }
-async::Task<std::vector<std::uint32_t>> DistributedClient::ShardsAsync() const { const auto r = co_await impl_->routes_async(); co_return std::vector<std::uint32_t>(r->pool.shard_ids().begin(), r->pool.shard_ids().end()); }
+async::Task<std::vector<std::uint32_t>> DistributedClient::ShardsAsync() const {
+    const auto r = co_await impl_->routes_async();
+    std::vector<std::uint32_t> unique;
+    for (auto id : r->pool.shard_ids()) {
+        if (std::find(unique.begin(), unique.end(), id) == unique.end()) unique.push_back(id);
+    }
+    co_return unique;
+}
 std::uint64_t DistributedClient::Put(std::string_view key, std::string_view value, std::string_view token) const { return PutAsync(std::string(key), std::string(value), std::string(token)).get(); }
 async::Task<std::uint64_t> DistributedClient::PutAsync(std::string key, std::string value, std::string token) const {
     wire::KVPutRequest r; r.set_pool(impl_->pool); r.set_key(std::string(key)); r.set_value(std::string(value)); r.set_request_id(std::string(token));
-    co_return (co_await impl_->invoke_async([&](const auto& s) { return name_shard(s, key); }, true, [&](const auto& c) { return c.put_kv_async(r); })).lsn();
+    co_return (co_await impl_->invoke_async([&](const auto& s) { const auto id = name_shard(s, key); r.set_expected_shard_id(id); return id; }, true, [&](const auto& c) { return c.put_kv_async(r); })).lsn();
 }
 std::uint64_t DistributedClient::Delete(std::string_view key, std::string_view token) const { return DeleteAsync(std::string(key), std::string(token)).get(); }
 async::Task<std::uint64_t> DistributedClient::DeleteAsync(std::string key, std::string token) const {
     wire::KVDeleteRequest r; r.set_pool(impl_->pool); r.set_key(std::string(key)); r.set_request_id(std::string(token));
-    co_return (co_await impl_->invoke_async([&](const auto& s) { return name_shard(s, key); }, true, [&](const auto& c) { return c.delete_kv_async(r); })).lsn();
+    co_return (co_await impl_->invoke_async([&](const auto& s) { const auto id = name_shard(s, key); r.set_expected_shard_id(id); return id; }, true, [&](const auto& c) { return c.delete_kv_async(r); })).lsn();
 }
 std::uint64_t DistributedClient::Write(const std::vector<wire::KVMutation>& mutations, std::string_view token) const { return WriteAsync(mutations, std::string(token)).get(); }
 async::Task<std::uint64_t> DistributedClient::WriteAsync(std::vector<wire::KVMutation> mutations, std::string token) const {
@@ -124,6 +138,7 @@ async::Task<std::uint64_t> DistributedClient::WriteAsync(std::vector<wire::KVMut
     const auto route = [&](const auto& space) {
         const auto id = name_shard(space, mutations.front().key());
         for (const auto& item : mutations) if (name_shard(space, item.key()) != id) throw std::invalid_argument("atomic WriteBatch cannot cross shards");
+        r.set_expected_shard_id(id);
         return id;
     };
     co_return (co_await impl_->invoke_async(route, true, [&](const auto& c) { return c.write_kv_async(r); })).lsn();
@@ -131,7 +146,7 @@ async::Task<std::uint64_t> DistributedClient::WriteAsync(std::vector<wire::KVMut
 std::optional<std::string> DistributedClient::Get(std::string_view key, bool stale) const { return GetAsync(std::string(key), stale).get(); }
 async::Task<std::optional<std::string>> DistributedClient::GetAsync(std::string key, bool stale) const {
     wire::KVGetRequest r; r.set_pool(impl_->pool); r.set_key(std::string(key)); r.set_allow_stale(stale);
-    const auto response = co_await impl_->invoke_async([&](const auto& s) { return name_shard(s, key); }, false, [&](const auto& c) { return c.get_kv_async(r); });
+    const auto response = co_await impl_->invoke_async([&](const auto& s) { const auto id = name_shard(s, key); r.set_expected_shard_id(id); return id; }, false, [&](const auto& c) { return c.get_kv_async(r); });
     if (!response.found()) co_return std::nullopt;
     co_return response.value();
 }
@@ -203,9 +218,10 @@ async::Task<wire::KVWriteResponse> DistributedClient::WriteKVAsync(wire::KVWrite
     if(!request.mutations_size())throw std::invalid_argument("KV batch is empty");
     request.set_pool(impl_->pool);
     auto route=[&](const auto& pool){
-        if(request.has_route_key())return name_shard(pool,request.route_key());
+        if(request.has_route_key()) { const auto shard = name_shard(pool,request.route_key()); request.set_expected_shard_id(shard); return shard; }
         const auto shard=name_shard(pool,request.mutations(0).key());
         for(const auto& item:request.mutations())if(name_shard(pool,item.key())!=shard)throw std::invalid_argument("atomic batch cannot cross shards");
+        request.set_expected_shard_id(shard);
         return shard;
     };
     co_return co_await impl_->invoke_async(route,true,[&](const auto& c){return c.write_kv_async(request);});
@@ -226,6 +242,7 @@ async::Task<wire::ConditionalWriteKVResponse> DistributedClient::ConditionalWrit
             if(request.lease_guard().shard_id() && request.lease_guard().shard_id()!=shard)throw std::invalid_argument("guard belongs to another Shard");
             request.mutable_lease_guard()->set_pool(impl_->pool);request.mutable_lease_guard()->set_shard_id(shard);
         }
+        request.set_expected_shard_id(shard);
         return shard;
     };
     co_return co_await impl_->invoke_async(route,true,[&](const auto& c){return c.conditional_write_kv_async(request);});
@@ -234,7 +251,7 @@ wire::KVGetResponse DistributedClient::GetKV(wire::KVGetRequest request) const {
 async::Task<wire::KVGetResponse> DistributedClient::GetKVAsync(wire::KVGetRequest request) const {
     if(!request.pool().empty() && request.pool()!=impl_->pool)throw std::invalid_argument("KV request belongs to another Pool");
     request.set_pool(impl_->pool);
-    co_return co_await impl_->invoke_async([&](const auto& pool){return name_shard(pool,request.has_route_key()?request.route_key():request.key());},false,[&](const auto& c){return c.get_kv_async(request);});
+    co_return co_await impl_->invoke_async([&](const auto& pool){ const auto shard = name_shard(pool,request.has_route_key()?request.route_key():request.key()); request.set_expected_shard_id(shard); return shard; },false,[&](const auto& c){return c.get_kv_async(request);});
 }
 wire::KVScanResponse DistributedClient::ScanKV(wire::KVScanRequest request) const {return ScanKVAsync(std::move(request)).get();}
 async::Task<wire::KVScanResponse> DistributedClient::ScanKVAsync(wire::KVScanRequest request) const {

@@ -52,9 +52,9 @@ service FConfigSyncService {
   rpc PushConfiguration(PushConfigurationRequest) returns (MetaStatus);
 }
 message KVMutation { enum Operation { PUT = 0; DELETE = 1; } Operation operation = 1; bytes key = 2; bytes value = 3; }
-message KVPutRequest { string space = 1; bytes key = 2; bytes value = 3; string request_id = 4; string pool = 5; optional bytes route_key = 6; }
-message KVDeleteRequest { string space = 1; bytes key = 2; string request_id = 3; string pool = 4; optional bytes route_key = 5; }
-message KVWriteRequest { string space = 1; repeated KVMutation mutations = 2; string request_id = 3; string pool = 4; optional bytes route_key = 5; }
+message KVPutRequest { string space = 1; bytes key = 2; bytes value = 3; string request_id = 4; string pool = 5; optional bytes route_key = 6; optional uint32 expected_shard_id = 7; }
+message KVDeleteRequest { string space = 1; bytes key = 2; string request_id = 3; string pool = 4; optional bytes route_key = 5; optional uint32 expected_shard_id = 6; }
+message KVWriteRequest { string space = 1; repeated KVMutation mutations = 2; string request_id = 3; string pool = 4; optional bytes route_key = 5; optional uint32 expected_shard_id = 6; }
 message KVWriteResponse { fstore.master.v1.Status status = 1; uint32 shard_id = 2; uint64 lsn = 3; }
 // All comparisons and mutations share one Shard; a present route_key is part
 // of the key identity (including an empty route_key). Failures are also deduped.
@@ -67,13 +67,14 @@ message ConditionalWriteKVRequest {
   string pool = 1; string space = 2; optional bytes route_key = 3;
   string request_id = 4; repeated KVCompare compares = 5;
   repeated KVMutation mutations = 6; LeaseRequest lease_guard = 7;
+  optional uint32 expected_shard_id = 8;
 }
 message ConditionalWriteKVResponse {
   fstore.master.v1.Status status = 1; uint32 shard_id = 2; uint64 lsn = 3;
   bool matched = 4; optional uint32 failed_compare = 5;
 }
 message ConditionalReceipt { bytes signature = 1; ConditionalWriteKVResponse result = 2; }
-message KVGetRequest { string space = 1; bytes key = 2; bool allow_stale = 3; string pool = 4; optional bytes route_key = 5; }
+message KVGetRequest { string space = 1; bytes key = 2; bool allow_stale = 3; string pool = 4; optional bytes route_key = 5; optional uint32 expected_shard_id = 6; }
 message KVGetResponse { fstore.master.v1.Status status = 1; bool found = 2; bytes value = 3; uint32 shard_id = 4; uint64 applied_lsn = 5; bool leader = 6; }
 message KVEntry { bytes key = 1; bytes value = 2; }
 // Scan is ordered within one shard, not a cross-shard transaction/snapshot.
