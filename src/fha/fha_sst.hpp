@@ -22,7 +22,33 @@ struct SstRecord {
     bool deleted = false;
 };
 
-using DecodedBlock = std::vector<SstRecord>;
+// Zero-copy decoded data block: takes ownership of the single pread() buffer
+// and stores compact byte offsets per entry (1 buffer + 1 vector allocation
+// instead of 2*N std::string allocations).
+struct DecodedBlock {
+    struct Entry {
+        std::uint32_t key_off = 0;
+        std::uint32_t key_len = 0;
+        std::uint32_t val_off = 0;
+        std::uint32_t val_len = 0;
+        bool deleted = false;
+    };
+    std::string raw;
+    std::vector<Entry> entries;
+
+    std::size_t size() const noexcept { return entries.size(); }
+    bool empty() const noexcept { return entries.empty(); }
+    std::string_view key_at(std::size_t i) const noexcept {
+        const auto& e = entries[i];
+        return std::string_view(raw.data() + e.key_off, e.key_len);
+    }
+    std::string_view value_at(std::size_t i) const noexcept {
+        const auto& e = entries[i];
+        return std::string_view(raw.data() + e.val_off, e.val_len);
+    }
+    bool deleted_at(std::size_t i) const noexcept { return entries[i].deleted; }
+};
+
 using DecodedBlockPtr = std::shared_ptr<const DecodedBlock>;
 
 enum class SstLookupStatus { NotFound, Found, Deleted };
@@ -116,7 +142,7 @@ private:
 // last reference drops if marked retired.
 class SstTable {
 public:
-    static constexpr std::size_t kDefaultBlockSize = 16 * 1024;
+    static constexpr std::size_t kDefaultBlockSize = 4 * 1024;
     static constexpr std::string_view kMagic = "FSST1\0\0\0"; // 8 bytes
 
     struct BlockMeta {
@@ -216,8 +242,10 @@ public:
                  std::optional<std::string_view> end = {},
                  bool reverse = false);
 
-        bool empty() const noexcept { return !current_.has_value(); }
-        const std::pair<std::string, std::string>& front() const noexcept { return *current_; }
+        bool empty() const noexcept { return !current_block_; }
+        std::pair<std::string_view, std::string_view> front() const noexcept {
+            return {current_block_->key_at(current_rec_idx_), current_block_->value_at(current_rec_idx_)};
+        }
         void advance();
 
     private:
@@ -232,7 +260,8 @@ public:
             void seek_forward(std::string_view lower, bool exclusive_after, std::string_view after_key);
             void seek_reverse(std::optional<std::string_view> upper_bound, bool has_after, std::string_view after_key);
             void step();
-            const SstRecord& current() const noexcept { return (*block)[rec_idx]; }
+            std::string_view current_key() const noexcept { return block->key_at(rec_idx); }
+            bool current_deleted() const noexcept { return block->deleted_at(rec_idx); }
         };
 
         bool key_in_bounds(std::string_view key) const noexcept;
@@ -245,7 +274,8 @@ public:
         bool reverse_ = false;
         // Ordered by precedence: index 0 is newest L0, followed by older L0, then L1.
         std::vector<TableCursor> cursors_;
-        std::optional<std::pair<std::string, std::string>> current_;
+        DecodedBlockPtr current_block_;
+        std::size_t current_rec_idx_ = 0;
     };
 
     explicit TieredSstEngine(Options opts);

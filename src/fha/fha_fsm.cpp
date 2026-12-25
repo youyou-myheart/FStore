@@ -306,11 +306,18 @@ struct KvFsm::MergedCursor {
     std::optional<TieredSstEngine::Iterator> sst;
     const KvFsm& fsm;
     bool reverse;
+    bool check_active_shadow = false;
+    bool check_tomb_shadow = false;
+    bool check_frozen_shadow = false;
     MergedCursor(const KvFsm& state, std::string_view prefix = {},
         std::optional<std::string_view> after = {}, std::optional<std::string_view> start = {},
         std::optional<std::string_view> end = {}, bool backwards = false)
-        : active(state.buckets_, prefix, after, start, end, backwards), fsm(state), reverse(backwards) {
+        : active(state.buckets_, prefix, after, start, end, backwards), fsm(state), reverse(backwards),
+          check_active_shadow(!active.empty()), check_frozen_shadow(bool(state.frozen_)) {
         if (fsm.frozen_) old.emplace(fsm.frozen_->buckets_, prefix, after, start, end, backwards);
+        for (std::size_t i = 0; i < bucket_count; ++i) {
+            if (!fsm.tombstones_[i].empty()) { check_tomb_shadow = true; break; }
+        }
         if (fsm.tiered_snapshot_) {
             sst.emplace(fsm.tiered_snapshot_, prefix, after, start, end, backwards);
         } else if (fsm.tiered_ && !fsm.tiered_->empty()) {
@@ -320,17 +327,23 @@ struct KvFsm::MergedCursor {
     }
     void skip() {
         while (old && !old->empty()) {
+            if (!check_active_shadow && !check_tomb_shadow) break;
             const auto& key = old->front().first; const auto i = bucket_index(key);
-            if (!fsm.buckets_[i].contains(key) && !fsm.tombstones_[i].contains(key)) break;
+            if ((!check_active_shadow || !fsm.buckets_[i].contains(key)) &&
+                (!check_tomb_shadow || !fsm.tombstones_[i].contains(key))) break;
             old->advance();
         }
-        while (sst && !sst->empty()) {
-            const auto& key = sst->front().first; const auto i = bucket_index(key);
-            const bool shadowed_active = fsm.buckets_[i].contains(key) || fsm.tombstones_[i].contains(key);
-            const bool shadowed_frozen = fsm.frozen_ &&
-                (fsm.frozen_->buckets_[i].contains(key) || fsm.frozen_->tombstones_[i].contains(key));
-            if (!shadowed_active && !shadowed_frozen) break;
-            sst->advance();
+        if (sst && (check_active_shadow || check_tomb_shadow || check_frozen_shadow)) {
+            while (!sst->empty()) {
+                const auto key = sst->front().first; const auto i = bucket_index(key);
+                const bool shadowed_active =
+                    (check_active_shadow && fsm.buckets_[i].contains(key)) ||
+                    (check_tomb_shadow && fsm.tombstones_[i].contains(key));
+                const bool shadowed_frozen = check_frozen_shadow &&
+                    (fsm.frozen_->buckets_[i].contains(key) || fsm.frozen_->tombstones_[i].contains(key));
+                if (!shadowed_active && !shadowed_frozen) break;
+                sst->advance();
+            }
         }
     }
     // 0 = active, 1 = old, 2 = sst

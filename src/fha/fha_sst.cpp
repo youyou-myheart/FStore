@@ -14,24 +14,48 @@
 namespace chunkstore::fha {
 namespace {
 
-constexpr auto kCrcTable = [] {
-    std::array<std::uint32_t, 256> table{};
-    for (unsigned i = 0; i < table.size(); ++i) {
+// Slice-by-8 IEEE CRC32 table (bit-exact with standard 0xedb88320 CRC32, ~8x faster).
+constexpr auto kCrcSliceTable = [] {
+    std::array<std::array<std::uint32_t, 256>, 8> t{};
+    for (unsigned i = 0; i < 256; ++i) {
         auto v = i;
         for (unsigned b = 0; b < 8; ++b) {
             v = (v >> 1) ^ (0xedb88320U & (0U - (v & 1U)));
         }
-        table[i] = v;
+        t[0][i] = v;
     }
-    return table;
+    for (unsigned s = 1; s < 8; ++s) {
+        for (unsigned i = 0; i < 256; ++i) {
+            t[s][i] = (t[s - 1][i] >> 8) ^ t[0][t[s - 1][i] & 255U];
+        }
+    }
+    return t;
 }();
 
 std::uint32_t crc32_bytes(std::string_view data) noexcept {
-    std::uint32_t v = ~0U;
-    for (unsigned char byte : data) {
-        v = kCrcTable[(v ^ byte) & 255U] ^ (v >> 8);
+    std::uint32_t crc = ~0U;
+    const auto* p = reinterpret_cast<const unsigned char*>(data.data());
+    std::size_t len = data.size();
+    while (len >= 8) {
+        std::uint32_t lo = 0, hi = 0;
+        std::memcpy(&lo, p, 4);
+        std::memcpy(&hi, p + 4, 4);
+        lo ^= crc;
+        crc = kCrcSliceTable[7][lo & 255U] ^
+              kCrcSliceTable[6][(lo >> 8) & 255U] ^
+              kCrcSliceTable[5][(lo >> 16) & 255U] ^
+              kCrcSliceTable[4][(lo >> 24) & 255U] ^
+              kCrcSliceTable[3][hi & 255U] ^
+              kCrcSliceTable[2][(hi >> 8) & 255U] ^
+              kCrcSliceTable[1][(hi >> 16) & 255U] ^
+              kCrcSliceTable[0][(hi >> 24) & 255U];
+        p += 8;
+        len -= 8;
     }
-    return ~v;
+    while (len--) {
+        crc = kCrcSliceTable[0][(crc ^ *p++) & 255U] ^ (crc >> 8);
+    }
+    return ~crc;
 }
 
 void put32(std::string& out, std::uint32_t v) {
@@ -88,18 +112,20 @@ std::string encode_data_block(const std::vector<SstRecord>& records, std::size_t
     return block;
 }
 
-std::vector<SstRecord> decode_data_block(std::string_view raw) {
+DecodedBlock decode_data_block(std::string raw) {
     if (raw.size() < 8) throw Corrupt("FSST1: data block too small");
-    const auto payload = raw.substr(0, raw.size() - 4);
-    auto trailer = raw.substr(raw.size() - 4);
+    const std::string_view all(raw);
+    const auto payload = all.substr(0, all.size() - 4);
+    auto trailer = all.substr(all.size() - 4);
     const auto expected_crc = take32(trailer);
     if (crc32_bytes(payload) != expected_crc) {
         throw Corrupt("FSST1: data block CRC32 mismatch");
     }
     std::string_view in = payload;
     const auto count = take32(in);
-    std::vector<SstRecord> out;
-    out.reserve(count);
+    DecodedBlock out;
+    out.entries.reserve(count);
+    const char* const base = raw.data();
     for (std::uint32_t i = 0; i < count; ++i) {
         if (in.empty()) throw Corrupt("FSST1: truncated record flags");
         const bool deleted = static_cast<unsigned char>(in.front()) != 0;
@@ -108,9 +134,16 @@ std::vector<SstRecord> decode_data_block(std::string_view raw) {
         const auto vlen = take32(in);
         const auto key = take_slice(in, klen);
         const auto val = take_slice(in, vlen);
-        out.push_back({std::string(key), std::string(val), deleted});
+        out.entries.push_back(DecodedBlock::Entry{
+            static_cast<std::uint32_t>(key.data() - base),
+            klen,
+            static_cast<std::uint32_t>(val.data() - base),
+            vlen,
+            deleted,
+        });
     }
     if (!in.empty()) throw Corrupt("FSST1: trailing bytes in data block");
+    out.raw = std::move(raw);
     return out;
 }
 
@@ -441,8 +474,8 @@ DecodedBlockPtr SstTable::read_block(std::size_t block_idx) const {
             return cached;
         }
     }
-    const std::string raw = store_->read_range(chunk_id_, bm.offset, bm.size);
-    auto decoded = std::make_shared<DecodedBlock>(decode_data_block(raw));
+    std::string raw = store_->read_range(chunk_id_, bm.offset, bm.size);
+    auto decoded = std::make_shared<DecodedBlock>(decode_data_block(std::move(raw)));
     if (cache_) {
         cache_->put(file_id_, bm.offset, decoded, bm.size);
     }
@@ -454,12 +487,16 @@ SstLookupResult SstTable::get(std::string_view key) const {
     if (!bloom_may_contain(key)) return {};
     const std::size_t idx = find_block_for_key(key);
     if (idx >= blocks_.size()) return {};
-    const auto recs = read_block(idx);
-    const auto it = std::lower_bound(recs->begin(), recs->end(), key,
-        [](const SstRecord& r, std::string_view k) { return r.key < k; });
-    if (it == recs->end() || it->key != key) return {};
-    if (it->deleted) return {SstLookupStatus::Deleted, {}};
-    return {SstLookupStatus::Found, it->value};
+    const auto blk = read_block(idx);
+    std::size_t lo = 0, hi = blk->size();
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (blk->key_at(mid) < key) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo >= blk->size() || blk->key_at(lo) != key) return {};
+    if (blk->deleted_at(lo)) return {SstLookupStatus::Deleted, {}};
+    return {SstLookupStatus::Found, std::string(blk->value_at(lo))};
 }
 
 // ---------------------------------------------------------------------------
@@ -471,8 +508,9 @@ void TieredSstEngine::Iterator::TableCursor::seek_forward(
     reverse = false;
     valid = false;
     if (!table || table->block_count() == 0) return;
-    const std::string_view target = (exclusive_after && after_key >= lower) ? after_key : lower;
-    if (target > table->max_key() || (exclusive_after && target == table->max_key())) return;
+    const bool use_after = exclusive_after && after_key >= lower;
+    const std::string_view target = use_after ? after_key : lower;
+    if (target > table->max_key() || (use_after && target == table->max_key())) return;
 
     std::size_t bidx = 0;
     if (target > table->min_key()) {
@@ -488,13 +526,22 @@ void TieredSstEngine::Iterator::TableCursor::seek_forward(
     while (bidx < table->block_count()) {
         block_idx = bidx;
         block = table->read_block(block_idx);
-        auto it = (exclusive_after && after_key >= lower)
-            ? std::upper_bound(block->begin(), block->end(), after_key,
-                [](std::string_view k, const SstRecord& r) { return k < r.key; })
-            : std::lower_bound(block->begin(), block->end(), lower,
-                [](const SstRecord& r, std::string_view k) { return r.key < k; });
-        if (it != block->end()) {
-            rec_idx = static_cast<std::size_t>(it - block->begin());
+        std::size_t lo = 0, hi = block->size();
+        if (use_after) {
+            while (lo < hi) {
+                const std::size_t mid = lo + (hi - lo) / 2;
+                if (block->key_at(mid) <= after_key) lo = mid + 1;
+                else hi = mid;
+            }
+        } else {
+            while (lo < hi) {
+                const std::size_t mid = lo + (hi - lo) / 2;
+                if (block->key_at(mid) < lower) lo = mid + 1;
+                else hi = mid;
+            }
+        }
+        if (lo < block->size()) {
+            rec_idx = lo;
             valid = true;
             return;
         }
@@ -530,13 +577,18 @@ void TieredSstEngine::Iterator::TableCursor::seek_reverse(
     for (;;) {
         block_idx = bidx;
         block = table->read_block(block_idx);
-        auto it = excl_upper
-            ? std::lower_bound(block->begin(), block->end(), *excl_upper,
-                [](const SstRecord& r, std::string_view k) { return r.key < k; })
-            : block->end();
-        if (it != block->begin()) {
-            --it;
-            rec_idx = static_cast<std::size_t>(it - block->begin());
+        std::size_t pos = block->size();
+        if (excl_upper) {
+            std::size_t lo = 0, hi = block->size();
+            while (lo < hi) {
+                const std::size_t mid = lo + (hi - lo) / 2;
+                if (block->key_at(mid) < *excl_upper) lo = mid + 1;
+                else hi = mid;
+            }
+            pos = lo;
+        }
+        if (pos > 0) {
+            rec_idx = pos - 1;
             valid = true;
             return;
         }
@@ -604,10 +656,18 @@ TieredSstEngine::Iterator::Iterator(
     }
     if (!snapshot_) return;
 
+    // Effective bounds incorporating start_after for early SST pruning.
+    const bool fwd_use_after = !reverse_ && start_after.has_value() && *start_after >= lower_;
+    const std::string_view eff_lower = fwd_use_after ? *start_after : std::string_view(lower_);
+    std::optional<std::string_view> eff_upper = upper_ ? std::optional<std::string_view>(*upper_) : std::nullopt;
+    if (reverse_ && start_after.has_value() && (!eff_upper || *start_after < *eff_upper)) {
+        eff_upper = *start_after;
+    }
+
     auto add_table = [&](const std::shared_ptr<const SstTable>& t) {
         if (!t || t->block_count() == 0) return;
-        if (t->max_key() < lower_) return;
-        if (upper_ && t->min_key() >= *upper_) return;
+        if (t->max_key() < eff_lower || (fwd_use_after && t->max_key() == eff_lower)) return;
+        if (eff_upper && t->min_key() >= *eff_upper) return;
         TableCursor tc;
         tc.table = t;
         if (reverse_) {
@@ -621,7 +681,7 @@ TieredSstEngine::Iterator::Iterator(
                 start_after.has_value(),
                 start_after.value_or(std::string_view{}));
         }
-        if (tc.valid && key_in_bounds(tc.current().key)) {
+        if (tc.valid && key_in_bounds(tc.current_key())) {
             cursors_.push_back(std::move(tc));
         }
     };
@@ -640,44 +700,44 @@ bool TieredSstEngine::Iterator::key_in_bounds(std::string_view key) const noexce
 }
 
 void TieredSstEngine::Iterator::refill() {
-    current_.reset();
+    current_block_.reset();
+    current_rec_idx_ = 0;
     while (true) {
         std::size_t best = cursors_.size();
+        std::string_view best_key;
         for (std::size_t i = 0; i < cursors_.size(); ++i) {
             if (!cursors_[i].valid) continue;
-            if (!key_in_bounds(cursors_[i].current().key)) {
+            const std::string_view cur_k = cursors_[i].current_key();
+            if (!key_in_bounds(cur_k)) {
                 cursors_[i].valid = false;
                 continue;
             }
-            if (best == cursors_.size()) {
+            if (best == cursors_.size() || (reverse_ ? (cur_k > best_key) : (cur_k < best_key))) {
                 best = i;
-            } else {
-                const auto& cur_k = cursors_[i].current().key;
-                const auto& best_k = cursors_[best].current().key;
-                // Strictly better key wins; ties keep the lower index (higher precedence).
-                if (reverse_ ? (cur_k > best_k) : (cur_k < best_k)) {
-                    best = i;
-                }
+                best_key = cur_k;
             }
         }
         if (best == cursors_.size()) return;
 
-        const std::string chosen_key = cursors_[best].current().key;
-        const bool chosen_deleted = cursors_[best].current().deleted;
-        std::string chosen_value = chosen_deleted ? std::string{} : cursors_[best].current().value;
+        // Retain zero-copy reference to the winning block + entry index before stepping cursors.
+        DecodedBlockPtr win_block = cursors_[best].block;
+        const std::size_t win_idx = cursors_[best].rec_idx;
+        const bool chosen_deleted = win_block->deleted_at(win_idx);
+        const std::string_view chosen_key = win_block->key_at(win_idx);
 
         // Advance every cursor positioned on chosen_key.
         for (auto& tc : cursors_) {
-            if (tc.valid && tc.current().key == chosen_key) {
+            if (tc.valid && tc.current_key() == chosen_key) {
                 tc.step();
-                if (tc.valid && !key_in_bounds(tc.current().key)) {
+                if (tc.valid && !key_in_bounds(tc.current_key())) {
                     tc.valid = false;
                 }
             }
         }
 
         if (!chosen_deleted) {
-            current_.emplace(std::move(chosen_key), std::move(chosen_value));
+            current_block_ = std::move(win_block);
+            current_rec_idx_ = win_idx;
             return;
         }
     }
@@ -712,35 +772,63 @@ void TieredSstEngine::flush(const std::vector<SstRecord>& sorted_records) {
 
 void TieredSstEngine::compact_l0_to_l1() {
     if (l0_.empty()) return;
-    auto snap = capture_snapshot();
-    Iterator it(snap);
 
-    std::vector<std::shared_ptr<SstTable>> new_l1;
+    // Range-aware partial L0 -> L1 compaction: only merge L1 tables whose key
+    // range overlaps [l0_min, l0_max]. Non-overlapping left/right L1 tables are
+    // preserved untouched with zero IO!
+    std::string l0_min = l0_.front()->min_key();
+    std::string l0_max = l0_.front()->max_key();
+    for (const auto& t : l0_) {
+        if (t->min_key() < l0_min) l0_min = t->min_key();
+        if (t->max_key() > l0_max) l0_max = t->max_key();
+    }
+
+    std::vector<std::shared_ptr<SstTable>> l1_left, l1_overlap, l1_right;
+    for (const auto& t : l1_) {
+        if (t->max_key() < l0_min) l1_left.push_back(t);
+        else if (t->min_key() > l0_max) l1_right.push_back(t);
+        else l1_overlap.push_back(t);
+    }
+
+    auto sub_snap = std::make_shared<SstSnapshot>();
+    sub_snap->l0.reserve(l0_.size());
+    for (const auto& t : l0_) sub_snap->l0.push_back(t);
+    sub_snap->l1.reserve(l1_overlap.size());
+    for (const auto& t : l1_overlap) sub_snap->l1.push_back(t);
+
+    Iterator it(sub_snap);
+    std::vector<std::shared_ptr<SstTable>> new_mid;
     std::vector<SstRecord> batch;
     std::uint64_t batch_bytes = 0;
     const std::uint64_t target_bytes = std::max<std::uint64_t>(64 * 1024, opts_.l1_target_file_bytes);
 
     auto emit_batch = [&] {
         if (batch.empty()) return;
-        new_l1.push_back(SstTable::create(next_file_id_++, 1, batch, store_, cache_));
+        new_mid.push_back(SstTable::create(next_file_id_++, 1, batch, store_, cache_));
         batch.clear();
         batch_bytes = 0;
     };
 
     while (!it.empty()) {
-        const auto& [k, v] = it.front();
+        const auto [k, v] = it.front();
         batch_bytes += 9 + k.size() + v.size();
-        batch.push_back({k, v, false});
+        batch.push_back({std::string(k), std::string(v), false});
         it.advance();
         if (batch_bytes >= target_bytes) emit_batch();
     }
     emit_batch();
 
-    // Retire old SSTs (their chunks will be unlinked once all snapshot readers release them).
+    // Retire only L0 and overlapping L1 tables.
     for (const auto& t : l0_) t->mark_retired();
-    for (const auto& t : l1_) t->mark_retired();
+    for (const auto& t : l1_overlap) t->mark_retired();
     l0_.clear();
-    l1_ = std::move(new_l1);
+
+    std::vector<std::shared_ptr<SstTable>> merged_l1;
+    merged_l1.reserve(l1_left.size() + new_mid.size() + l1_right.size());
+    for (auto& t : l1_left) merged_l1.push_back(std::move(t));
+    for (auto& t : new_mid) merged_l1.push_back(std::move(t));
+    for (auto& t : l1_right) merged_l1.push_back(std::move(t));
+    l1_ = std::move(merged_l1);
     ++compactions_total_;
 }
 
